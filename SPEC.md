@@ -12,7 +12,7 @@
 | **Rust Toolchain** | `edition = "2024"`, `resolver = "3"` (`rust-toolchain.toml` pins `1.101.0`) | Matches `gpui 0.3` / `gpui-macros 0.3` requirement (`str::trim_prefix`) without changing global default |
 | **UI Framework** | `gpui = "0.3"`, `gpui_platform = "0.3"` | GPU-accelerated 120Hz+ rendering, `uniform_list`, `BackgroundExecutor` |
 | **Windowing Features** | **`wayland` default**, `x11` opt-in Cargo feature | Compiles cleanly out-of-the-box on Wayland; `x11` requires `libxkbcommon-x11-dev` |
-| **Visual Aesthetic** | **Zed-style dense dark UI** | 26px compact rows, crisp 1px dividers, monospace metadata columns, subtle focus borders |
+| **Visual Aesthetic** | **Dense minimalist dark UI** | 26px compact rows, crisp 1px dividers, monospace metadata columns, subtle focus borders |
 | **GLib / GVfs** | `gio = "0.22"`, `gio-unix = "0.22"`, `glib = "0.22"` (headless, zero GTK) | Full GVfs support (`smb://`, `sftp://`, `dav://`, `mtp://`, `google-drive://`, `admin://`, `trash://`) without pulling in GTK widgets |
 | **Async Stack** | `smol = "2.0"`, `async-channel = "2.5"`, `zbus = "6.8"` | Zero-Tokio runtime alignment across GPUI and `zbus` |
 
@@ -66,10 +66,10 @@ Scriba/
     │       ├── dbus_service/          # Phase 3: org.freedesktop.FileManager1 + single-instance
     │       └── portal/                # Phase 4: org.freedesktop.portal.Settings
     │
-    ├── scriba-ui/                     # Pure GPUI 0.3 Zed-style dense frontend
+    ├── scriba-ui/                     # Pure GPUI 0.3 minimalist dense frontend
     │   └── src/
     │       ├── lib.rs
-    │       ├── theme.rs               # Zed-style dense dark palette & sizing tokens
+    │       ├── theme.rs               # Dense minimalist dark/light palettes & sizing tokens
     │       ├── keymap.rs              # Context-aware actions + Vim & standard bindings
     │       ├── format.rs              # Byte size, timestamp, and Unix mode formatters
     │       ├── state/                 # DirModel, TabState, PaneState, InputMode
@@ -167,7 +167,7 @@ Two real-world constraints govern file clipboard interop on Ubuntu GNOME Wayland
 - 5-crate workspace + `SPEC.md` + core trait contracts in `scriba-core`.
 - `LocalFsProvider` with batched streaming `read_dir`, Unix metadata, CRUD operations, and non-recursive `notify` (`inotify`) watching.
 - Real `~/.config/user-dirs.dirs` & `~/.config/gtk-3.0/bookmarks` parsing, atomic save, and live watch.
-- Zed-style dense dark GPUI 0.3 shell: collapsible sidebar, multi-tab bar, native Dual-Pane split view (`Ctrl+\` / `F3`), clickable breadcrumbs + `Ctrl+L` path input, `uniform_list` virtualized table with background sort/filter (`/`), Vim + standard navigation (`j`/`k`/`h`/`l`/`g`/`G`/`.`), inline New Folder (`Ctrl+Shift+N`) & Rename (`F2`).
+- Dense minimalist dark GPUI 0.3 shell: collapsible sidebar, multi-tab bar, native Dual-Pane split view (`Ctrl+\` / `F3`), clickable breadcrumbs + `Ctrl+L` path input, `uniform_list` virtualized table with background sort/filter (`/`), Vim + standard navigation (`j`/`k`/`h`/`l`/`g`/`G`/`.`), inline New Folder (`Ctrl+Shift+N`) & Rename (`F2`).
 - **Exit Criteria:** `cargo check`, `cargo test`, `cargo clippy` pass; synthetic 50,000-file directory streams & sorts smoothly; live `inotify` updates appear automatically.
 
 ### Phase 2 — XDG Compliance, Clipboard, Trash, Thumbnails & Operations Queue *(Implemented)*

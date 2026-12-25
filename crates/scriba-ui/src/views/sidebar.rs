@@ -14,7 +14,7 @@ use crate::icons::{
 use crate::theme::SIDEBAR_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
 
-/// Clean, deduplicated Nautilus-style sidebar separated by crisp 1px dividers.
+/// Clean, deduplicated sidebar separated by crisp 1px dividers.
 ///
 /// Group 1: Home, Recent, Network, Trash.
 /// Group 2: GTK bookmarks (or XDG user dirs fallback), deduplicated against Group 1.

@@ -527,7 +527,7 @@ pub fn render_auth_modal(
     )
 }
 
-/// Renders a clean GNOME/Nautilus-style popup dialog for New Folder and Rename.
+/// Renders a clean GNOME-style popup dialog for New Folder and Rename.
 pub fn render_name_dialog(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
@@ -721,7 +721,7 @@ pub fn render_name_dialog(
     )
 }
 
-/// Renders a floating Nautilus-style auto-dismissing toast pill at the bottom of the pane.
+/// Renders a floating auto-dismissing toast pill at the bottom of the pane.
 pub fn render_toast(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,

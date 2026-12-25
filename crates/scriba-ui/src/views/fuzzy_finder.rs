@@ -7,7 +7,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use scriba_core::{ScribaUri, VfsEntry};
 
-use crate::icons::{FALLBACK_FILE_SVG, render_zed_folder_svg};
+use crate::icons::{FALLBACK_FILE_SVG, render_folder_svg};
 use crate::views::workspace_view::WorkspaceView;
 
 /// Ranked match displayed inside the `Ctrl+P` fuzzy finder overlay.
@@ -95,7 +95,7 @@ pub fn render_fuzzy_finder(
             let uri = m.uri.clone();
             let is_dir = m.is_dir;
             let icon_el: AnyElement = if is_dir {
-                render_zed_folder_svg(15.0, false, t.accent_dir)
+                render_folder_svg(15.0, false, t.accent_dir)
             } else if let Some(path) = view.services.interop.resolve_file_icon_path(&m.name, None) {
                 img(path)
                     .w(px(15.0))

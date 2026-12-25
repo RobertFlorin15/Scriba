@@ -24,7 +24,7 @@ const ZOOM_MIN: f32 = 0.22;
 const ZOOM_MAX: f32 = 3.2;
 const FALLBACK_CHILD_CAP: usize = 120;
 
-/// Renderable node inside the Obsidian-style file & folder graph.
+/// Renderable node inside the interactive file & folder graph.
 #[derive(Clone, Debug)]
 pub struct GraphNodeVis {
     pub entry: VfsEntry,
@@ -584,7 +584,7 @@ struct GraphPaintData {
     last_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
-/// Renders the interactive Obsidian-style file & folder graph view for `pane_id`.
+/// Renders the interactive file & folder graph view for `pane_id`.
 pub fn render_graph(
     view: &WorkspaceView,
     pane_id: PaneId,

@@ -131,7 +131,7 @@ pub struct GitHubCloneModalState {
     pub error: Option<String>,
 }
 
-/// Transient Nautilus-style pill notification shown at the bottom of the active pane.
+/// Transient floating pill notification shown at the bottom of the active pane.
 #[derive(Clone, Debug)]
 pub struct ToastState {
     pub id: u64,
@@ -797,14 +797,14 @@ impl WorkspaceView {
             PaletteCommandId::ToggleHidden => self.on_toggle_hidden(&ToggleHidden, w, cx),
             PaletteCommandId::ToggleTheme => {
                 if self.theme.is_dark {
-                    self.set_theme(ThemeMode::ZedLight, cx);
+                    self.set_theme(ThemeMode::PureLight, cx);
                 } else {
-                    self.set_theme(ThemeMode::DeltaDark, cx);
+                    self.set_theme(ThemeMode::CarbonDark, cx);
                 }
             }
-            PaletteCommandId::ThemeDeltaDark => self.set_theme(ThemeMode::DeltaDark, cx),
-            PaletteCommandId::ThemeZedDark => self.set_theme(ThemeMode::ZedDark, cx),
-            PaletteCommandId::ThemeZedLight => self.set_theme(ThemeMode::ZedLight, cx),
+            PaletteCommandId::ThemeCarbonDark => self.set_theme(ThemeMode::CarbonDark, cx),
+            PaletteCommandId::ThemeSlateDark => self.set_theme(ThemeMode::SlateDark, cx),
+            PaletteCommandId::ThemePureLight => self.set_theme(ThemeMode::PureLight, cx),
             PaletteCommandId::ThemePaperLight => self.set_theme(ThemeMode::PaperLight, cx),
             PaletteCommandId::ViewList => self.on_set_view_list(&SetViewList, w, cx),
             PaletteCommandId::ViewGrid => self.on_set_view_grid(&SetViewGrid, w, cx),
@@ -5742,16 +5742,16 @@ impl WorkspaceView {
             )
             .children(
                 [
-                    ("menu-theme-delta", "Delta Dark", ThemeMode::DeltaDark, Theme::delta_dark()),
-                    ("menu-theme-zed-dark", "Zed Dark", ThemeMode::ZedDark, Theme::zed_dark()),
-                    ("menu-theme-zed-light", "Zed Light", ThemeMode::ZedLight, Theme::zed_light()),
+                    ("menu-theme-carbon", "Carbon Dark", ThemeMode::CarbonDark, Theme::carbon_dark()),
+                    ("menu-theme-slate", "Slate Dark", ThemeMode::SlateDark, Theme::slate_dark()),
+                    ("menu-theme-pure-light", "Pure Light", ThemeMode::PureLight, Theme::pure_light()),
                     ("menu-theme-paper", "Paper Light", ThemeMode::PaperLight, Theme::paper_light()),
                 ]
                 .into_iter()
                 .map(|(id, label, mode, swatch)| {
                     let is_active = active_theme_mode == mode
-                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::DeltaDark && t.is_dark)
-                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::ZedLight && !t.is_dark);
+                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::CarbonDark && t.is_dark)
+                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::PureLight && !t.is_dark);
                     theme_menu_row(
                         id,
                         label,
@@ -6623,9 +6623,9 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
 fn resolve_theme(mode: ThemeMode, appearance: PortalAppearance) -> Theme {
     let base = match mode {
         ThemeMode::Auto => match appearance.color_scheme {
-            PortalThemePreference::PreferLight => Theme::zed_light(),
+            PortalThemePreference::PreferLight => Theme::pure_light(),
             PortalThemePreference::PreferDark | PortalThemePreference::Default => {
-                Theme::delta_dark()
+                Theme::carbon_dark()
             }
         },
         other => Theme::for_mode(other),

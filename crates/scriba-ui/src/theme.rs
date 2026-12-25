@@ -3,7 +3,7 @@ use scriba_core::RgbColor;
 
 use crate::config::ThemeMode;
 
-/// Delta Dark, Zed Dark (Ayu Dark), Zed Light, and Paper Light theme palettes.
+/// Carbon Dark, Slate Dark, Pure Light, and Paper Light theme palettes.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub is_dark: bool,
@@ -50,9 +50,9 @@ fn contrasting_foreground(bg: Hsla) -> Hsla {
 impl Theme {
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
-            ThemeMode::Auto | ThemeMode::DeltaDark => Self::delta_dark(),
-            ThemeMode::ZedDark => Self::zed_dark(),
-            ThemeMode::ZedLight => Self::zed_light(),
+            ThemeMode::Auto | ThemeMode::CarbonDark => Self::carbon_dark(),
+            ThemeMode::SlateDark => Self::slate_dark(),
+            ThemeMode::PureLight => Self::pure_light(),
             ThemeMode::PaperLight => Self::paper_light(),
         }
     }
@@ -110,8 +110,8 @@ impl Theme {
         self
     }
 
-    /// Delta-inspired deep carbon dark theme.
-    pub fn delta_dark() -> Self {
+    /// Deep carbon dark theme.
+    pub fn carbon_dark() -> Self {
         let accent: Hsla = rgb(0x61afef).into();
         Self {
             is_dark: true,
@@ -139,8 +139,8 @@ impl Theme {
         }
     }
 
-    /// Zed dark theme sampled from the user's screenshot (Ayu Dark).
-    pub fn zed_dark() -> Self {
+    /// Slate dark theme with crisp cool contrast.
+    pub fn slate_dark() -> Self {
         let accent: Hsla = rgb(0x59c2ff).into();
         Self {
             is_dark: true,
@@ -168,8 +168,8 @@ impl Theme {
         }
     }
 
-    /// Crisp pure white Zed-style light theme.
-    pub fn zed_light() -> Self {
+    /// Crisp pure white light theme.
+    pub fn pure_light() -> Self {
         let accent: Hsla = rgb(0x2563eb).into();
         Self {
             is_dark: false,
@@ -244,17 +244,17 @@ mod tests {
     #[test]
     fn applies_gnome_purple_system_accent_on_dark_and_light_themes() {
         let purple = RgbColor::new(0x91, 0x41, 0xac);
-        let dark = Theme::delta_dark().with_system_accent(Some(purple));
+        let dark = Theme::carbon_dark().with_system_accent(Some(purple));
         assert!((0.75..=0.85).contains(&dark.accent.h));
         assert!(dark.border_focused.l > dark.accent.l);
         assert!(dark.on_accent.l > 0.95);
 
-        let light = Theme::zed_light().with_system_accent(Some(purple));
+        let light = Theme::pure_light().with_system_accent(Some(purple));
         assert!((0.75..=0.85).contains(&light.accent.h));
         assert!(light.on_accent.l > 0.95);
 
         let yellow = RgbColor::new(0xff, 0xe0, 0x40);
-        let dark_yellow = Theme::delta_dark().with_system_accent(Some(yellow));
+        let dark_yellow = Theme::carbon_dark().with_system_accent(Some(yellow));
         assert!(dark_yellow.on_accent.l < 0.15);
     }
 }

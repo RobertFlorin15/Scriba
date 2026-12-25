@@ -4,7 +4,7 @@
 
 <h1 align="center">Scriba</h1>
 
-**Scriba** (*Latin: scribe, clerk*) is a high-performance, GPU-accelerated Linux file manager written in **Rust** with **GPUI** (`0.3`), combining Zed-style dense ergonomics with native **Ubuntu / GNOME (Wayland & X11)** desktop integration.
+**Scriba** (*Latin: scribe, clerk*) is a high-performance, GPU-accelerated Linux file manager written in **Rust** with **GPUI** (`0.3`), combining dense, keyboard-first ergonomics with native **Ubuntu / GNOME (Wayland & X11)** desktop integration.
 
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-orange?logo=rust)
 ![GPUI](https://img.shields.io/badge/UI-GPUI%200.3%20(GPU)-blueviolet)
@@ -12,16 +12,16 @@
 ![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue)
 
 <p align="center">
-  <img src="assets/screenshots/grid-dark.png" alt="Scriba Grid View (Delta Dark theme)" width="100%" />
+  <img src="assets/screenshots/grid-dark.png" alt="Scriba Grid View (Carbon Dark theme)" width="100%" />
 </p>
 
 ## Screenshots
 
-| Obsidian-Style Graph View (`Ctrl+3`) | Dense List View (`Ctrl+2`) |
+| Interactive Graph View (`Ctrl+3`) | Dense List View (`Ctrl+2`) |
 | :---: | :---: |
 | ![Scriba Graph View](assets/screenshots/graph-view.png) | ![Scriba List View](assets/screenshots/list-view.png) |
 
-| Light Theme (`zed-light`) with GNOME System Accent |
+| Light Theme (`pure-light`) with GNOME System Accent |
 | :---: |
 | ![Scriba Light Theme](assets/screenshots/light-theme.png) |
 
@@ -111,14 +111,14 @@ To include the X11 cold window-map latency benchmark, pass `--scriba-x11 <path-t
 ## Features
 
 - **3 GPU-Accelerated View Modes:**
-  - **Grid View (`Ctrl+1`, default):** Zoomable (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), rubber-band marquee drag selection, Zed outline folders, Nautilus MIME icons, and shared Freedesktop image thumbnails.
+  - **Grid View (`Ctrl+1`, default):** Zoomable (`Ctrl++` / `Ctrl+-` / `Ctrl+0`), rubber-band marquee drag selection, minimalist outline folders, system MIME icons, and shared Freedesktop image thumbnails.
   - **List View (`Ctrl+2`):** Virtualized 26 px compact rows (`uniform_list`) with progressive streaming (`256` → `2,048` batch sizes), off-thread sorting, and monospace metadata columns.
-  - **Obsidian-Style Graph View (`Ctrl+3`):** Interactive radial + force-directed tree visualization of the current folder and subfolders with cursor-centered zoom, pan, draggable nodes, neighbor highlighting, category & Git status coloring, smart LOD labels, and floating `Depth (1–3)` / `Files` / `Fit` controls.
-- **Themes & Live Desktop Accent:** 4 built-in themes (`delta-dark`, `zed-dark`, `zed-light`, `paper-light`) with live color-scheme and system accent color synchronization via `org.freedesktop.portal.Settings`.
-- **Power-User Ergonomics:** Multi-tab browsing, Dual-Pane split view (`Ctrl+\` / `F3`), clickable breadcrumb + `Ctrl+L` editable URI bar, two-tier Nautilus-style live search (type directly to filter current folder + async recursive subfolder matches), fuzzy finder (`Ctrl+P`, `nucleo-matcher`), Command Palette (`Ctrl+Shift+P`), quick-preview pane (`F4`), and smart anti-tarbomb archive extraction on double-click or `Ctrl+E` with auto-highlight.
+  - **Interactive Graph View (`Ctrl+3`):** Radial + force-directed tree visualization of the current folder and subfolders with cursor-centered zoom, pan, draggable nodes, neighbor highlighting, category & Git status coloring, smart LOD labels, and floating `Depth (1–3)` / `Files` / `Fit` controls.
+- **Themes & Live Desktop Accent:** 4 built-in themes (`carbon-dark`, `slate-dark`, `pure-light`, `paper-light`) with live color-scheme and system accent color synchronization via `org.freedesktop.portal.Settings`.
+- **Power-User Ergonomics:** Multi-tab browsing, Dual-Pane split view (`Ctrl+\` / `F3`), clickable breadcrumb + `Ctrl+L` editable URI bar, two-tier live search (type directly to filter current folder + async recursive subfolder matches), fuzzy finder (`Ctrl+P`, `nucleo-matcher`), Command Palette (`Ctrl+Shift+P`), quick-preview pane (`F4`), and smart anti-tarbomb archive extraction on double-click or `Ctrl+E` with auto-highlight.
 - **Git, GitHub & Google Drive:** Built-in **Git Inspector (`Ctrl+G`)** with branch switching, staging, commit, push/pull, diffs, and history; native **GitHub (`github://`)** repo browsing, file copy, and full or partial sparse-checkout clone; native **Google Drive (`gdrive://`)** integration (OAuth2 PKCE / GNOME Online Accounts, preview, upload, download, Trash, quota).
 - **Async Operations Queue:** Linux fast-path copy (`ioctl_ficlone` reflink → `copy_file_range` → buffered fallback), pause/resume/cancel drawer, and interactive conflict resolution modal (`Overwrite`, `Skip`, `Keep Both`, `Apply All`).
-- **Nautilus-Level Linux Integration:**
+- **Native Ubuntu / GNOME Integration:**
   - **GVfs (`gio` headless worker):** `smb://`, `sftp://`, `dav://`, `mtp://`, `google-drive://`, `admin://` (Polkit) on a dedicated `glib::MainContext` thread; local `file://` uses the zero-GLib `LocalFsProvider` fast-path.
   - **UDisks2 + LUKS (`zbus`):** Real-time removable drive listing, mount, unmount, safe eject, and encrypted LUKS passphrase unlock.
   - **XDG Compliance:** Full Freedesktop Trash 1.0 (`trash:///`, restore, empty), MIME detection & `gio::AppInfo` ("Open With…" + Set Default), shared thumbnail cache (`~/.cache/thumbnails/{normal,large}`), `~/.config/user-dirs.dirs`, and live `~/.config/gtk-3.0/bookmarks` sync.
@@ -157,7 +157,7 @@ cargo build --release -p scriba-app --features x11
 Optional TOML config at `~/.config/scriba/config.toml`:
 
 ```toml
-theme_mode = "auto" # "auto" | "delta-dark" | "zed-dark" | "zed-light" | "paper-light"
+theme_mode = "auto" # "auto" | "carbon-dark" | "slate-dark" | "pure-light" | "paper-light"
 show_hidden = false
 directories_first = true
 default_view = "grid" # "grid" | "list" | "graph"
@@ -192,3 +192,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p scriba-vfs -- --ignored --nocapture bench_50k_dir
 ```
+
+## Trademarks & Disclaimer
+
+Scriba is an independent open-source project built with **GPUI** (`Apache-2.0`). It is not affiliated with, sponsored by, or endorsed by **Zed Industries, Inc.** or **The GNOME Project**. References to GNOME Files (Nautilus) are solely for factual interoperability and benchmark comparison.

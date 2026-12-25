@@ -10,11 +10,12 @@ use crate::state::ViewMode;
 pub enum ThemeMode {
     #[default]
     Auto,
-    #[serde(alias = "dark")]
-    DeltaDark,
-    ZedDark,
-    #[serde(alias = "light")]
-    ZedLight,
+    #[serde(alias = "dark", alias = "delta-dark")]
+    CarbonDark,
+    #[serde(alias = "zed-dark")]
+    SlateDark,
+    #[serde(alias = "light", alias = "zed-light")]
+    PureLight,
     PaperLight,
 }
 
@@ -112,7 +113,7 @@ default_view = "list"
 "#,
         )
         .unwrap();
-        assert_eq!(cfg.theme_mode, ThemeMode::ZedLight);
+        assert_eq!(cfg.theme_mode, ThemeMode::PureLight);
         assert!(cfg.show_hidden);
         assert!(cfg.directories_first);
         assert_eq!(cfg.default_view, ConfigViewMode::List);
@@ -120,11 +121,14 @@ default_view = "list"
 
         for (raw, expected) in [
             ("auto", ThemeMode::Auto),
-            ("dark", ThemeMode::DeltaDark),
-            ("delta-dark", ThemeMode::DeltaDark),
-            ("zed-dark", ThemeMode::ZedDark),
-            ("light", ThemeMode::ZedLight),
-            ("zed-light", ThemeMode::ZedLight),
+            ("carbon-dark", ThemeMode::CarbonDark),
+            ("dark", ThemeMode::CarbonDark),
+            ("delta-dark", ThemeMode::CarbonDark),
+            ("slate-dark", ThemeMode::SlateDark),
+            ("zed-dark", ThemeMode::SlateDark),
+            ("pure-light", ThemeMode::PureLight),
+            ("light", ThemeMode::PureLight),
+            ("zed-light", ThemeMode::PureLight),
             ("paper-light", ThemeMode::PaperLight),
         ] {
             let c: ScribaConfig = toml::from_str(&format!("theme_mode = \"{raw}\"\n")).unwrap();

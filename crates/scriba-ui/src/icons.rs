@@ -9,13 +9,13 @@ use scriba_core::{FileKind, VfsEntry};
 
 use crate::theme::Theme;
 
-/// Minimalist Zed-style closed folder outline SVG (tinted dynamically via `text_color`).
-pub const ZED_FOLDER_OUTLINE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+/// Minimalist closed folder outline SVG (tinted dynamically via `text_color`).
+pub const FOLDER_OUTLINE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <path d="M1.75 4.25C1.75 3.42157 2.42157 2.75 3.25 2.75H5.92893C6.32676 2.75 6.70829 2.90804 6.98959 3.18934L7.81066 4.01041C8.09196 4.29171 8.47349 4.44975 8.87132 4.44975H12.75C13.5784 4.44975 14.25 5.12132 14.25 5.94975V11.75C14.25 12.5784 13.5784 13.25 12.75 13.25H3.25C2.42157 13.25 1.75 12.5784 1.75 11.75V4.25Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
 </svg>"#;
 
-/// Minimalist Zed-style open folder outline SVG for active sidebar items.
-pub const ZED_FOLDER_OPEN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+/// Minimalist open folder outline SVG for active sidebar items.
+pub const FOLDER_OPEN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <path d="M1.75 12.25V4.25C1.75 3.42157 2.42157 2.75 3.25 2.75H5.87868C6.2765 2.75 6.65804 2.90804 6.93934 3.18934L7.76066 4.01066C8.04196 4.29196 8.4235 4.45 8.82132 4.45H12.25C13.0784 4.45 13.75 5.12157 13.75 5.95V6.75" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M1.75 12.25L3.12 7.82C3.31 7.21 3.88 6.79 4.52 6.79H13.38C14.22 6.79 14.81 7.62 14.52 8.41L13.11 12.26C12.9 12.85 12.34 13.25 11.71 13.25H3.25C2.42157 13.25 1.75 12.5784 1.75 11.75V12.25Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
 </svg>"#;
@@ -26,8 +26,8 @@ pub const FALLBACK_FILE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
   <path d="M9.25 1.5V4.75H12.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
 </svg>"#;
 
-/// Ultra-minimal Zed-style monochrome outline folder SVG scaled for Grid View.
-pub const ZED_FOLDER_GRID_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+/// Ultra-minimal monochrome outline folder SVG scaled for Grid View.
+pub const FOLDER_GRID_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
   <path d="M2.5 6.25C2.5 5.00736 3.50736 4 4.75 4H8.85C9.52 4 10.16 4.3 10.58 4.82L11.72 6.18C12.14 6.7 12.78 7 13.45 7H19.25C20.4926 7 21.5 8.00736 21.5 9.25V17.75C21.5 18.9926 20.4926 20 19.25 20H4.75C3.50736 20 2.5 18.9926 2.5 17.75V6.25Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"#;
 
@@ -94,7 +94,7 @@ pub const ICON_EJECT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
   <path d="M3.5 11.75H12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
 </svg>"#;
 
-/// Delta-style minimalist top-right window control SVGs.
+/// Minimalist top-right window control SVGs.
 pub const ICON_WIN_MIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none">
   <path d="M2.25 6.25H9.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
 </svg>"#;
@@ -266,16 +266,16 @@ pub fn render_sidebar_folder_icon(
     } else if user_dirs.downloads.as_ref() == Some(uri) {
         render_mono_svg(ICON_DOWNLOADS_SVG, 15.0, color)
     } else {
-        render_zed_folder_svg(15.0, is_active, color)
+        render_folder_svg(15.0, is_active, color)
     }
 }
 
-/// Renders a crisp Zed-style outline folder SVG tinted with `color`.
-pub fn render_zed_folder_svg(size_px: f32, open: bool, color: gpui::Hsla) -> AnyElement {
+/// Renders a crisp outline folder SVG tinted with `color`.
+pub fn render_folder_svg(size_px: f32, open: bool, color: gpui::Hsla) -> AnyElement {
     let data = if open {
-        ZED_FOLDER_OPEN_SVG
+        FOLDER_OPEN_SVG
     } else {
-        ZED_FOLDER_OUTLINE_SVG
+        FOLDER_OUTLINE_SVG
     };
     svg()
         .data(data)
@@ -286,7 +286,7 @@ pub fn render_zed_folder_svg(size_px: f32, open: bool, color: gpui::Hsla) -> Any
         .into_any_element()
 }
 
-/// Renders a Zed folder icon (for directories) or Nautilus full-color MIME icon /
+/// Renders a minimalist outline folder icon (for directories) or system full-color MIME icon /
 /// shared thumbnail (for files) in either Grid View or List View.
 pub fn render_entry_icon(
     entry: &VfsEntry,
@@ -306,14 +306,14 @@ pub fn render_entry_icon(
         };
         if is_grid {
             return svg()
-                .data(ZED_FOLDER_GRID_SVG)
+                .data(FOLDER_GRID_SVG)
                 .w(px(grid_icon_px))
                 .h(px(grid_icon_px))
                 .flex_shrink_0()
                 .text_color(color)
                 .into_any_element();
         }
-        return render_zed_folder_svg(16.0, false, color);
+        return render_folder_svg(16.0, false, color);
     }
 
     if let Some(path) = thumb_path {
