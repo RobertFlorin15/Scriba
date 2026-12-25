@@ -1,0 +1,102 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::state::ViewMode;
+
+/// Theme mode selection persisted in `~/.config/scriba/config.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+/// View mode serialized in TOML config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigViewMode {
+    #[default]
+    List,
+    Grid,
+}
+
+impl From<ConfigViewMode> for ViewMode {
+    fn from(value: ConfigViewMode) -> Self {
+        match value {
+            ConfigViewMode::List => Self::List,
+            ConfigViewMode::Grid => Self::Grid,
+        }
+    }
+}
+
+/// User-facing Scriba configuration (`~/.config/scriba/config.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScribaConfig {
+    pub theme_mode: ThemeMode,
+    pub show_hidden: bool,
+    pub directories_first: bool,
+    pub default_view: ConfigViewMode,
+    pub sidebar_visible: bool,
+    pub preview_visible: bool,
+}
+
+impl Default for ScribaConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Auto,
+            show_hidden: false,
+            directories_first: true,
+            default_view: ConfigViewMode::List,
+            sidebar_visible: true,
+            preview_visible: false,
+        }
+    }
+}
+
+impl ScribaConfig {
+    pub fn config_path() -> PathBuf {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                home.join(".config")
+            });
+        base.join("scriba").join("config.toml")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        toml::from_str(&raw).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_partial_toml_with_defaults() {
+        let cfg: ScribaConfig = toml::from_str(
+            r#"
+theme_mode = "light"
+show_hidden = true
+default_view = "grid"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.theme_mode, ThemeMode::Light);
+        assert!(cfg.show_hidden);
+        assert!(cfg.directories_first);
+        assert_eq!(cfg.default_view, ConfigViewMode::Grid);
+        assert!(cfg.sidebar_visible);
+    }
+}

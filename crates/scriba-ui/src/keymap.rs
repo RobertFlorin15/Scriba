@@ -22,6 +22,9 @@ actions!(
         ToggleSplitPane,
         FocusNextPane,
         ToggleSidebar,
+        TogglePreview,
+        OpenFuzzyFinder,
+        OpenCommandPalette,
         FocusPathBar,
         NewTab,
         CloseTab,
@@ -56,8 +59,11 @@ pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         // Workspace-wide shortcuts
         KeyBinding::new("ctrl-q", Quit, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-p", OpenFuzzyFinder, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-shift-p", OpenCommandPalette, Some("ScribaWorkspace")),
         KeyBinding::new("ctrl-\\", ToggleSplitPane, Some("ScribaWorkspace")),
         KeyBinding::new("f3", ToggleSplitPane, Some("ScribaWorkspace")),
+        KeyBinding::new("f4", TogglePreview, Some("ScribaWorkspace")),
         KeyBinding::new("ctrl-b", ToggleSidebar, Some("ScribaWorkspace")),
         KeyBinding::new("ctrl-l", FocusPathBar, Some("ScribaWorkspace")),
         KeyBinding::new("ctrl-t", NewTab, Some("ScribaWorkspace")),

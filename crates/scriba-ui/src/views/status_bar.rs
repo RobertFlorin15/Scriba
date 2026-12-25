@@ -74,7 +74,7 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
                 .flex_shrink_0()
                 .text_color(t.text_muted)
                 .font_family("monospace")
-                .child("j/k Nav  h/l Dir  Ctrl+L Path  Ctrl+\\ Split  / Filter  . Hidden  F2 Rename"),
+                .child("Ctrl+P Find  Ctrl+Shift+P Cmds  F4 Preview  Ctrl+\\ Split  / Filter  . Hidden"),
         )
         .into_any_element()
 }

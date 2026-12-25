@@ -1,0 +1,230 @@
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+};
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use scriba_core::{ScribaUri, VfsEntry};
+
+use crate::views::workspace_view::WorkspaceView;
+
+/// Ranked match displayed inside the `Ctrl+P` fuzzy finder overlay.
+#[derive(Clone, Debug)]
+pub struct FuzzyMatch {
+    pub uri: ScribaUri,
+    pub name: String,
+    pub is_dir: bool,
+    pub score: u32,
+}
+
+/// State of the instant fuzzy finder overlay.
+#[derive(Clone, Debug, Default)]
+pub struct FuzzyFinderState {
+    pub query: String,
+    pub matches: Vec<FuzzyMatch>,
+    pub selected: usize,
+    pub search_gen: u64,
+}
+
+/// Ranks directory entries on a background thread using `nucleo-matcher`.
+pub fn rank_entries(entries: &[VfsEntry], query: &str, limit: usize) -> Vec<FuzzyMatch> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return entries
+            .iter()
+            .take(limit)
+            .map(|e| FuzzyMatch {
+                uri: e.uri.clone(),
+                name: e.name.clone(),
+                is_dir: e.is_dir_like(),
+                score: 0,
+            })
+            .collect();
+    }
+
+    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
+    let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored = Vec::new();
+
+    for entry in entries {
+        buf.clear();
+        let hay = Utf32Str::new(&entry.name, &mut buf);
+        if let Some(score) = pattern.score(hay, &mut matcher) {
+            scored.push(FuzzyMatch {
+                uri: entry.uri.clone(),
+                name: entry.name.clone(),
+                is_dir: e_is_dir(entry),
+                score,
+            });
+        }
+    }
+
+    scored.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    scored.truncate(limit);
+    scored
+}
+
+fn e_is_dir(e: &VfsEntry) -> bool {
+    e.is_dir_like()
+}
+
+pub fn render_fuzzy_finder(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let state = view.fuzzy_finder.as_ref()?;
+    let t = view.theme;
+
+    let mut rows = div().flex().flex_col().gap_0p5().max_h(px(320.0)).overflow_hidden();
+    if state.matches.is_empty() {
+        rows = rows.child(
+            div()
+                .px_3()
+                .py_3()
+                .text_xs()
+                .text_color(t.text_muted)
+                .child("No matching files"),
+        );
+    } else {
+        for (ix, m) in state.matches.iter().take(12).enumerate() {
+            let selected = ix == state.selected;
+            let uri = m.uri.clone();
+            let is_dir = m.is_dir;
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("fuzzy-{ix}")))
+                    .h(px(26.0))
+                    .px_2p5()
+                    .rounded(px(3.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(selected, |el| el.bg(t.bg_selected).text_color(t.text_primary))
+                    .when(!selected, |el| {
+                        el.text_color(t.text_secondary)
+                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                    })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.accept_fuzzy_match(uri.clone(), is_dir, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_color(if is_dir { t.accent_dir } else { t.text_muted })
+                                    .child(if is_dir { "DIR" } else { "FIL" }),
+                            )
+                            .child(div().truncate().child(m.name.clone())),
+                    ),
+            );
+        }
+    }
+
+    Some(
+        div()
+            .id("fuzzy-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000077))
+            .flex()
+            .justify_center()
+            .pt(px(72.0))
+            .child(
+                div()
+                    .w(px(520.0))
+                    .p_2()
+                    .rounded(px(6.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border_focused)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded(px(4.0))
+                            .bg(t.bg_input)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .font_family("monospace")
+                            .child(
+                                div()
+                                    .text_color(t.text_primary)
+                                    .child(format!("{}▏", state.query)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.text_muted)
+                                    .child(format!("{} matches", state.matches.len())),
+                            ),
+                    )
+                    .child(rows),
+            )
+            .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use scriba_core::FileKind;
+
+    use super::*;
+
+    fn entry(name: &str, kind: FileKind) -> VfsEntry {
+        VfsEntry {
+            uri: ScribaUri::from_local_path(Path::new("/tmp")).join(name),
+            name: name.into(),
+            display_name: None,
+            kind,
+            size: 0,
+            modified: None,
+            accessed: None,
+            created: None,
+            mime_type: None,
+            icon_name: None,
+            is_hidden: false,
+            is_readable: true,
+            is_writable: true,
+            unix_mode: None,
+            symlink_target: None,
+            trash_orig_path: None,
+            trash_deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn ranks_fuzzy_matches_and_handles_empty_query() {
+        let entries = vec![
+            entry("workspace_view.rs", FileKind::File),
+            entry("notes.md", FileKind::File),
+            entry("Cargo.toml", FileKind::File),
+        ];
+
+        let all = rank_entries(&entries, "", 10);
+        assert_eq!(all.len(), 3);
+
+        let matched = rank_entries(&entries, "wkv", 10);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].name, "workspace_view.rs");
+
+        let ci = rank_entries(&entries, "cargo", 10);
+        assert_eq!(ci.len(), 1);
+        assert_eq!(ci[0].name, "Cargo.toml");
+    }
+}

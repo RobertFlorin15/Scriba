@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Scriba
+GenericName=File Manager
+Comment=GPU-accelerated Linux file manager built with Rust and GPUI
+Exec=scriba %U
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=io.github.scriba.Scriba
+Keywords=files;folders;explorer;nautilus;manager;

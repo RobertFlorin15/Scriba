@@ -16,20 +16,27 @@ use scriba_core::{
 };
 
 use crate::AppServices;
+use crate::config::{ScribaConfig, ThemeMode};
 use crate::keymap::{
     CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
     FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, JumpBottom, JumpTop, MoveDown,
-    MoveUp, NewFolder, NewTab, NextTab, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere,
-    PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectUp,
-    SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter, ToggleHidden,
-    ToggleSelect, ToggleSidebar, ToggleSplitPane, TrashSelected,
+    MoveUp, NewFolder, NewTab, NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenSelected,
+    OpenWithModal, PageDown, PageUp, PasteHere, PinBookmark, PrevTab, Quit, Refresh,
+    RenameSelected, SelectAll, SelectDown, SelectUp, SetViewGrid, SetViewList, SortByModified,
+    SortByName, SortBySize, StartFilter, ToggleHidden, TogglePreview, ToggleSelect, ToggleSidebar,
+    ToggleSplitPane, TrashSelected,
 };
 use crate::state::{InputMode, PaneId, PaneState, TabState, ViewMode};
 use crate::theme::{TAB_BAR_HEIGHT_PX, Theme};
+use crate::views::command_palette::{
+    CommandPaletteState, PaletteCommandId, render_command_palette,
+};
+use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::ops_ui::{
     render_auth_modal, render_conflict_modal, render_open_with_modal, render_ops_drawer,
 };
 use crate::views::pane_view::render_pane;
+use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
 use crate::views::sidebar::render_sidebar;
 use crate::views::status_bar::render_status_bar;
 
@@ -66,7 +73,11 @@ pub struct WorkspaceView {
     pub theme: Theme,
     pub focus_handle: FocusHandle,
     pub sidebar_visible: bool,
+    pub preview_visible: bool,
+    pub preview_state: Option<PreviewState>,
+    pub preview_gen: u64,
     pub split_enabled: bool,
+    pub theme_mode: ThemeMode,
     pub active_pane: PaneId,
     pub left_pane: PaneState,
     pub right_pane: PaneState,
@@ -83,6 +94,8 @@ pub struct WorkspaceView {
     pub active_conflict: Option<ConflictRequest>,
     pub open_with_modal: Option<OpenWithState>,
     pub auth_modal: Option<AuthModalState>,
+    pub fuzzy_finder: Option<FuzzyFinderState>,
+    pub command_palette: Option<CommandPaletteState>,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -238,13 +251,15 @@ impl WorkspaceView {
         let theme_watch_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(pref) = theme_rx.recv().await {
                 let ok = this.update(cx, |view, cx| {
-                    match pref {
-                        PortalThemePreference::PreferLight => view.theme = Theme::zed_light(),
-                        PortalThemePreference::PreferDark | PortalThemePreference::Default => {
-                            view.theme = Theme::zed_dark();
+                    if view.theme_mode == ThemeMode::Auto {
+                        match pref {
+                            PortalThemePreference::PreferLight => view.theme = Theme::zed_light(),
+                            PortalThemePreference::PreferDark | PortalThemePreference::Default => {
+                                view.theme = Theme::zed_dark();
+                            }
                         }
+                        cx.notify();
                     }
-                    cx.notify();
                 });
                 if ok.is_err() {
                     break;
@@ -252,14 +267,28 @@ impl WorkspaceView {
             }
         });
 
+        let cfg = ScribaConfig::load();
+        let initial_theme = match cfg.theme_mode {
+            ThemeMode::Light => Theme::zed_light(),
+            ThemeMode::Dark | ThemeMode::Auto => Theme::zed_dark(),
+        };
+        let mut left_pane = PaneState::new(PaneId::Left, initial_uri.clone());
+        left_pane.tab_mut().model.filter.show_hidden = cfg.show_hidden;
+        left_pane.tab_mut().model.sort.directories_first = cfg.directories_first;
+        left_pane.tab_mut().view_mode = cfg.default_view.into();
+
         let mut view = Self {
             services,
-            theme: Theme::zed_dark(),
+            theme: initial_theme,
             focus_handle: cx.focus_handle(),
-            sidebar_visible: true,
+            sidebar_visible: cfg.sidebar_visible,
+            preview_visible: cfg.preview_visible,
+            preview_state: None,
+            preview_gen: 0,
             split_enabled: false,
+            theme_mode: cfg.theme_mode,
             active_pane: PaneId::Left,
-            left_pane: PaneState::new(PaneId::Left, initial_uri.clone()),
+            left_pane,
             right_pane: PaneState::new(PaneId::Right, initial_uri.clone()),
             user_dirs,
             bookmarks,
@@ -274,6 +303,8 @@ impl WorkspaceView {
             active_conflict: None,
             open_with_modal: None,
             auth_modal: None,
+            fuzzy_finder: None,
+            command_palette: None,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -408,6 +439,141 @@ impl WorkspaceView {
             let _ = req.reply.try_send(AuthResponse::Cancelled);
         }
         cx.notify();
+    }
+
+    pub fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_visible {
+            return;
+        }
+        let Some(entry) = self
+            .active_pane_state()
+            .tab()
+            .model
+            .selected_entry()
+            .cloned()
+        else {
+            self.preview_state = None;
+            return;
+        };
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let gen_id = self.preview_gen;
+        let uri = entry.uri.clone();
+        let is_dir = entry.is_dir_like();
+        let vfs = self.services.vfs.clone();
+        let interop = self.services.interop.clone();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mime = interop.detect_mime(&uri).await.ok();
+            let content = if is_dir {
+                PreviewContent::Directory
+            } else if mime.as_deref().is_some_and(|m| m.starts_with("image/"))
+                && let Some(local) = uri.to_local_path()
+            {
+                PreviewContent::Image(local)
+            } else {
+                match vfs.read_preview(&uri, 64 * 1024).await {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => PreviewContent::Text(text),
+                        Err(_) => PreviewContent::Binary,
+                    },
+                    Err(_) => PreviewContent::Binary,
+                }
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.preview_gen == gen_id {
+                    view.preview_state = Some(PreviewState { uri, mime, content });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn update_fuzzy_results(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.fuzzy_finder else {
+            return;
+        };
+        state.search_gen = state.search_gen.wrapping_add(1);
+        let gen_id = state.search_gen;
+        let query = state.query.clone();
+        let entries = self.active_pane_state().tab().model.entries.clone();
+        let bg = cx.background_executor().clone();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let matches = bg
+                .spawn(async move { rank_entries(&entries, &query, 50) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(st) = &mut view.fuzzy_finder
+                    && st.search_gen == gen_id
+                {
+                    st.matches = matches;
+                    st.selected = 0;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn accept_fuzzy_match(&mut self, uri: ScribaUri, is_dir: bool, cx: &mut Context<Self>) {
+        self.fuzzy_finder = None;
+        let pane = self.active_pane;
+        if is_dir {
+            self.navigate_pane(pane, uri, true, cx);
+        } else {
+            self.pane_state_mut(pane).tab_mut().model.select_uri(&uri);
+            self.refresh_preview(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn run_palette_command(
+        &mut self,
+        cmd: PaletteCommandId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            PaletteCommandId::FuzzyFinder => self.on_open_fuzzy_finder(&OpenFuzzyFinder, w, cx),
+            PaletteCommandId::ToggleSplit => self.on_toggle_split(&ToggleSplitPane, w, cx),
+            PaletteCommandId::ToggleSidebar => self.on_toggle_sidebar(&ToggleSidebar, w, cx),
+            PaletteCommandId::TogglePreview => self.on_toggle_preview(&TogglePreview, w, cx),
+            PaletteCommandId::ToggleHidden => self.on_toggle_hidden(&ToggleHidden, w, cx),
+            PaletteCommandId::ToggleTheme => {
+                if self.theme.is_dark {
+                    self.theme = Theme::zed_light();
+                    self.theme_mode = ThemeMode::Light;
+                } else {
+                    self.theme = Theme::zed_dark();
+                    self.theme_mode = ThemeMode::Dark;
+                }
+                cx.notify();
+            }
+            PaletteCommandId::ViewList => self.on_set_view_list(&SetViewList, w, cx),
+            PaletteCommandId::ViewGrid => self.on_set_view_grid(&SetViewGrid, w, cx),
+            PaletteCommandId::NewTab => self.on_new_tab(&NewTab, w, cx),
+            PaletteCommandId::CloseTab => self.on_close_tab(&CloseTab, w, cx),
+            PaletteCommandId::NewFolder => self.on_new_folder(&NewFolder, w, cx),
+            PaletteCommandId::Rename => self.on_rename_selected(&RenameSelected, w, cx),
+            PaletteCommandId::Copy => self.on_copy_selected(&CopySelected, w, cx),
+            PaletteCommandId::Cut => self.on_cut_selected(&CutSelected, w, cx),
+            PaletteCommandId::Paste => self.on_paste_here(&PasteHere, w, cx),
+            PaletteCommandId::Trash => self.on_trash_selected(&TrashSelected, w, cx),
+            PaletteCommandId::Extract => self.on_extract_selected(&ExtractSelected, w, cx),
+            PaletteCommandId::OpenWith => self.on_open_with_modal(&OpenWithModal, w, cx),
+            PaletteCommandId::PinBookmark => self.on_pin_bookmark(&PinBookmark, w, cx),
+            PaletteCommandId::OpenTrash => {
+                if let Ok(u) = ScribaUri::parse("trash:///") {
+                    let pane = self.active_pane;
+                    self.navigate_pane(pane, u, true, cx);
+                }
+            }
+            PaletteCommandId::SortName => self.on_sort_by_name(&SortByName, w, cx),
+            PaletteCommandId::SortSize => self.on_sort_by_size(&SortBySize, w, cx),
+            PaletteCommandId::SortModified => self.on_sort_by_modified(&SortByModified, w, cx),
+            PaletteCommandId::Refresh => self.on_refresh(&Refresh, w, cx),
+        }
     }
 
     pub fn refresh_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
@@ -729,6 +895,7 @@ impl WorkspaceView {
         };
         tab.scroll_handle
             .scroll_to_item(scroll_ix, ScrollStrategy::Nearest);
+        self.refresh_preview(cx);
         cx.notify();
     }
 
@@ -747,6 +914,7 @@ impl WorkspaceView {
         };
         tab.scroll_handle
             .scroll_to_item(scroll_ix, ScrollStrategy::Nearest);
+        self.refresh_preview(cx);
         cx.notify();
     }
 
@@ -866,9 +1034,117 @@ impl WorkspaceView {
     fn on_input_key_down(
         &mut self,
         ev: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.fuzzy_finder.is_some() {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => {
+                    self.fuzzy_finder = None;
+                    cx.notify();
+                }
+                "down" => {
+                    if let Some(st) = &mut self.fuzzy_finder {
+                        let max = st.matches.len().min(12).saturating_sub(1);
+                        st.selected = (st.selected + 1).min(max);
+                        cx.notify();
+                    }
+                }
+                "up" => {
+                    if let Some(st) = &mut self.fuzzy_finder {
+                        st.selected = st.selected.saturating_sub(1);
+                        cx.notify();
+                    }
+                }
+                "enter" => {
+                    let chosen = self
+                        .fuzzy_finder
+                        .as_ref()
+                        .and_then(|st| st.matches.get(st.selected).cloned());
+                    if let Some(m) = chosen {
+                        self.accept_fuzzy_match(m.uri, m.is_dir, cx);
+                    } else {
+                        self.fuzzy_finder = None;
+                        cx.notify();
+                    }
+                }
+                "backspace" => {
+                    if let Some(st) = &mut self.fuzzy_finder {
+                        st.query.pop();
+                        self.update_fuzzy_results(cx);
+                    }
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && let Some(st) = &mut self.fuzzy_finder
+                    {
+                        st.query.push_str(ch);
+                        self.update_fuzzy_results(cx);
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.command_palette.is_some() {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => {
+                    self.command_palette = None;
+                    cx.notify();
+                }
+                "down" => {
+                    if let Some(st) = &mut self.command_palette {
+                        let max = st.filtered().len().min(12).saturating_sub(1);
+                        st.selected = (st.selected + 1).min(max);
+                        cx.notify();
+                    }
+                }
+                "up" => {
+                    if let Some(st) = &mut self.command_palette {
+                        st.selected = st.selected.saturating_sub(1);
+                        cx.notify();
+                    }
+                }
+                "enter" => {
+                    let chosen = self
+                        .command_palette
+                        .as_ref()
+                        .and_then(|st| st.filtered().get(st.selected).copied());
+                    self.command_palette = None;
+                    if let Some(cmd) = chosen {
+                        self.run_palette_command(cmd.id, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                "backspace" => {
+                    if let Some(st) = &mut self.command_palette {
+                        st.query.pop();
+                        st.selected = 0;
+                        cx.notify();
+                    }
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && let Some(st) = &mut self.command_palette
+                    {
+                        st.query.push_str(ch);
+                        st.selected = 0;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.auth_modal.is_some() {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
@@ -1142,6 +1418,37 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn on_toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
+        self.preview_visible = !self.preview_visible;
+        if self.preview_visible {
+            self.refresh_preview(cx);
+        }
+        cx.notify();
+    }
+
+    fn on_open_fuzzy_finder(
+        &mut self,
+        _: &OpenFuzzyFinder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_palette = None;
+        self.fuzzy_finder = Some(FuzzyFinderState::default());
+        self.update_fuzzy_results(cx);
+        cx.notify();
+    }
+
+    fn on_open_command_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fuzzy_finder = None;
+        self.command_palette = Some(CommandPaletteState::default());
+        cx.notify();
+    }
+
     fn on_focus_path_bar(&mut self, _: &FocusPathBar, _: &mut Window, cx: &mut Context<Self>) {
         let buf = self.active_pane_state().tab().uri.display_path();
         self.input_mode = InputMode::PathEdit { buffer: buf };
@@ -1196,7 +1503,13 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.open_with_modal.is_some() {
+        if self.fuzzy_finder.is_some() {
+            self.fuzzy_finder = None;
+            cx.notify();
+        } else if self.command_palette.is_some() {
+            self.command_palette = None;
+            cx.notify();
+        } else if self.open_with_modal.is_some() {
             self.open_with_modal = None;
             cx.notify();
         } else if self.active_conflict.is_some() {
@@ -1492,6 +1805,13 @@ impl WorkspaceView {
                 cx.listener(|this, _ev, _w, cx| this.on_toggle_split(&ToggleSplitPane, _w, cx)),
             ))
             .child(toolbar_btn(
+                "btn-preview",
+                "Preview",
+                self.preview_visible,
+                t,
+                cx.listener(|this, _ev, _w, cx| this.on_toggle_preview(&TogglePreview, _w, cx)),
+            ))
+            .child(toolbar_btn(
                 "btn-refresh",
                 "Reload",
                 false,
@@ -1530,7 +1850,11 @@ fn toolbar_btn(
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let inner_context = if self.input_mode.is_active() || self.auth_modal.is_some() {
+        let inner_context = if self.input_mode.is_active()
+            || self.auth_modal.is_some()
+            || self.fuzzy_finder.is_some()
+            || self.command_palette.is_some()
+        {
             "ScribaInput"
         } else {
             "FilePane"
@@ -1546,11 +1870,16 @@ impl Render for WorkspaceView {
                 .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(t.border))
                 .child(render_pane(self, PaneId::Right, cx));
         }
+        if let Some(preview) = render_preview_pane(self) {
+            content = content.child(preview);
+        }
 
         let ops_drawer = render_ops_drawer(self, cx);
         let conflict_modal = render_conflict_modal(self, cx);
         let open_with_modal = render_open_with_modal(self, cx);
         let auth_modal = render_auth_modal(self, cx);
+        let fuzzy_overlay = render_fuzzy_finder(self, cx);
+        let palette_overlay = render_command_palette(self, cx);
 
         div()
             .id("scriba-workspace")
@@ -1566,6 +1895,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_split))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_preview))
+            .on_action(cx.listener(Self::on_open_fuzzy_finder))
+            .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_focus_path_bar))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_close_tab))
@@ -1622,5 +1954,7 @@ impl Render for WorkspaceView {
             .when_some(conflict_modal, |el, m| el.child(m))
             .when_some(open_with_modal, |el, m| el.child(m))
             .when_some(auth_modal, |el, m| el.child(m))
+            .when_some(fuzzy_overlay, |el, m| el.child(m))
+            .when_some(palette_overlay, |el, m| el.child(m))
     }
 }

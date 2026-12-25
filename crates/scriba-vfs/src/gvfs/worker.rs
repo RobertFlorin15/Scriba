@@ -161,6 +161,7 @@ async fn handle_command(
                 }
             };
             let (tx, rx) = async_channel::bounded(64);
+            let tx_check = tx.clone();
             let dir_uri = uri.clone();
             let _handler = monitor.connect_changed(move |_mon, changed, other, event| {
                 let changed_uri = ScribaUri::parse(&changed.uri()).unwrap_or_else(|_| dir_uri.clone());
@@ -184,11 +185,12 @@ async fn handle_command(
                 let _ = tx.try_send(mapped);
             });
             let _ = reply.try_send(Ok(rx));
-            // Keep monitor alive while receiver exists.
+            // Keep monitor alive while receiver exists, cancel immediately once dropped.
             let keep_alive = monitor;
             loop {
                 glib::timeout_future(Duration::from_secs(2)).await;
-                if keep_alive.is_cancelled() {
+                if keep_alive.is_cancelled() || tx_check.is_closed() {
+                    keep_alive.cancel();
                     break;
                 }
             }

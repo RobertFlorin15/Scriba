@@ -277,6 +277,7 @@ fn render_list(
                                         this.open_selected(cx);
                                     }
                                 } else {
+                                    this.refresh_preview(cx);
                                     cx.notify();
                                 }
                             }),
@@ -447,6 +448,7 @@ fn render_grid(
                                             this.open_selected(cx);
                                         }
                                     } else {
+                                        this.refresh_preview(cx);
                                         cx.notify();
                                     }
                                 }),

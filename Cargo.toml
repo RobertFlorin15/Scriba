@@ -45,8 +45,10 @@ flate2 = "1.1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
-# Data, errors, formatting
+# Fuzzy search & Data, errors, formatting
+nucleo-matcher = "0.3"
 serde = { version = "1", features = ["derive"] }
+toml = "1.2"
 thiserror = "2"
 percent-encoding = "2.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

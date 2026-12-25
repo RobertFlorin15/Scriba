@@ -1,0 +1,172 @@
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+};
+
+use crate::views::workspace_view::WorkspaceView;
+
+/// Identifiers for every command exposed in the `Ctrl+Shift+P` Command Palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteCommandId {
+    ToggleSplit,
+    ToggleSidebar,
+    TogglePreview,
+    ToggleHidden,
+    ToggleTheme,
+    ViewList,
+    ViewGrid,
+    NewTab,
+    CloseTab,
+    NewFolder,
+    Rename,
+    PinBookmark,
+    OpenTrash,
+    OpenWith,
+    Refresh,
+    Copy,
+    Cut,
+    Paste,
+    Trash,
+    Extract,
+    SortName,
+    SortSize,
+    SortModified,
+    FuzzyFinder,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PaletteCommand {
+    pub id: PaletteCommandId,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+}
+
+pub const COMMANDS: &[PaletteCommand] = &[
+    PaletteCommand { id: PaletteCommandId::FuzzyFinder, label: "Find File in Folder", shortcut: "Ctrl+P" },
+    PaletteCommand { id: PaletteCommandId::ToggleSplit, label: "Toggle Dual-Pane Split", shortcut: "Ctrl+\\" },
+    PaletteCommand { id: PaletteCommandId::ToggleSidebar, label: "Toggle Sidebar", shortcut: "Ctrl+B" },
+    PaletteCommand { id: PaletteCommandId::TogglePreview, label: "Toggle Quick Preview", shortcut: "F4" },
+    PaletteCommand { id: PaletteCommandId::ToggleHidden, label: "Toggle Hidden Files", shortcut: "Ctrl+H / ." },
+    PaletteCommand { id: PaletteCommandId::ToggleTheme, label: "Toggle Dark / Light Theme", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::ViewList, label: "View: List Mode", shortcut: "Ctrl+1" },
+    PaletteCommand { id: PaletteCommandId::ViewGrid, label: "View: Grid Mode", shortcut: "Ctrl+2" },
+    PaletteCommand { id: PaletteCommandId::NewTab, label: "New Tab", shortcut: "Ctrl+T" },
+    PaletteCommand { id: PaletteCommandId::CloseTab, label: "Close Tab", shortcut: "Ctrl+W" },
+    PaletteCommand { id: PaletteCommandId::NewFolder, label: "Create New Folder", shortcut: "Ctrl+Shift+N" },
+    PaletteCommand { id: PaletteCommandId::Rename, label: "Rename Selected", shortcut: "F2" },
+    PaletteCommand { id: PaletteCommandId::Copy, label: "Copy Selected", shortcut: "Ctrl+C" },
+    PaletteCommand { id: PaletteCommandId::Cut, label: "Cut Selected", shortcut: "Ctrl+X" },
+    PaletteCommand { id: PaletteCommandId::Paste, label: "Paste Here", shortcut: "Ctrl+V" },
+    PaletteCommand { id: PaletteCommandId::Trash, label: "Move to Trash", shortcut: "Delete" },
+    PaletteCommand { id: PaletteCommandId::Extract, label: "Extract Archive Here", shortcut: "Ctrl+E" },
+    PaletteCommand { id: PaletteCommandId::OpenWith, label: "Open With Application…", shortcut: "Shift+Enter" },
+    PaletteCommand { id: PaletteCommandId::PinBookmark, label: "Pin / Unpin GTK Bookmark", shortcut: "Ctrl+Shift+D" },
+    PaletteCommand { id: PaletteCommandId::OpenTrash, label: "Open Trash", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortName, label: "Sort by Name", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortSize, label: "Sort by Size", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortModified, label: "Sort by Modified Date", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::Refresh, label: "Refresh Directory", shortcut: "F5 / Ctrl+R" },
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct CommandPaletteState {
+    pub query: String,
+    pub selected: usize,
+}
+
+impl CommandPaletteState {
+    pub fn filtered(&self) -> Vec<PaletteCommand> {
+        let q = self.query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return COMMANDS.to_vec();
+        }
+        COMMANDS
+            .iter()
+            .copied()
+            .filter(|c| c.label.to_ascii_lowercase().contains(&q))
+            .collect()
+    }
+}
+
+pub fn render_command_palette(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let state = view.command_palette.as_ref()?;
+    let t = view.theme;
+    let items = state.filtered();
+
+    let mut rows = div().flex().flex_col().gap_0p5().max_h(px(340.0)).overflow_hidden();
+    for (ix, cmd) in items.iter().take(12).enumerate() {
+        let selected = ix == state.selected;
+        let cmd_id = cmd.id;
+        rows = rows.child(
+            div()
+                .id(SharedString::from(format!("cmd-{ix}")))
+                .h(px(26.0))
+                .px_2p5()
+                .rounded(px(3.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .text_xs()
+                .when(selected, |el| el.bg(t.bg_selected).text_color(t.text_primary))
+                .when(!selected, |el| {
+                    el.text_color(t.text_secondary)
+                        .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                })
+                .on_click(cx.listener(move |this, _e, w, cx| {
+                    this.command_palette = None;
+                    this.run_palette_command(cmd_id, w, cx);
+                }))
+                .child(cmd.label)
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_color(t.text_muted)
+                        .child(cmd.shortcut),
+                ),
+        );
+    }
+
+    Some(
+        div()
+            .id("palette-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000077))
+            .flex()
+            .justify_center()
+            .pt(px(72.0))
+            .child(
+                div()
+                    .w(px(520.0))
+                    .p_2()
+                    .rounded(px(6.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border_focused)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded(px(4.0))
+                            .bg(t.bg_input)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(t.text_primary)
+                            .child(format!("> {}▏", state.query)),
+                    )
+                    .child(rows),
+            )
+            .into_any_element(),
+    )
+}

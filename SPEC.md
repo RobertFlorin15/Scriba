@@ -163,14 +163,14 @@ Two real-world constraints govern file clipboard interop on Ubuntu GNOME Wayland
 
 ## 6. Phased Roadmap
 
-### Phase 1 — MVP Local GPU File Browser *(Current)*
+### Phase 1 — MVP Local GPU File Browser *(Implemented)*
 - 5-crate workspace + `SPEC.md` + core trait contracts in `scriba-core`.
 - `LocalFsProvider` with batched streaming `read_dir`, Unix metadata, CRUD operations, and non-recursive `notify` (`inotify`) watching.
 - Real `~/.config/user-dirs.dirs` & `~/.config/gtk-3.0/bookmarks` parsing, atomic save, and live watch.
 - Zed-style dense dark GPUI 0.3 shell: collapsible sidebar, multi-tab bar, native Dual-Pane split view (`Ctrl+\` / `F3`), clickable breadcrumbs + `Ctrl+L` path input, `uniform_list` virtualized table with background sort/filter (`/`), Vim + standard navigation (`j`/`k`/`h`/`l`/`g`/`G`/`.`), inline New Folder (`Ctrl+Shift+N`) & Rename (`F2`).
 - **Exit Criteria:** `cargo check`, `cargo test`, `cargo clippy` pass; synthetic 50,000-file directory streams & sorts smoothly; live `inotify` updates appear automatically.
 
-### Phase 2 — XDG Compliance, Clipboard, Trash, Thumbnails & Operations Queue
+### Phase 2 — XDG Compliance, Clipboard, Trash, Thumbnails & Operations Queue *(Implemented)*
 - Full XDG Trash (`~/.local/share/Trash` + per-mount `.Trash-$UID`, `.trashinfo`, `trash://` view, Restore, Empty Trash).
 - MIME detection & app launching (`gio::ContentType`, `gio::AppInfo`, Open / Open With / Set Default).
 - Shared Freedesktop thumbnail cache (`~/.cache/thumbnails/{normal,large}`, MD5 URI hash, PNG `tEXt` validation, `image` + sandboxed `/usr/share/thumbnailers/`) and row-chunked virtualized Grid View.
@@ -178,14 +178,14 @@ Two real-world constraints govern file clipboard interop on Ubuntu GNOME Wayland
 - Cross-app clipboard (`text/uri-list` + `x-special/gnome-copied-files`) and external Drag-and-Drop.
 - **Exit Criteria:** Copy/cut/paste seamlessly between Scriba and Nautilus; shared thumbnails reused without regeneration; pause/cancel/conflict flows verified on multi-GB copies.
 
-### Phase 3 — GVfs, UDisks2 & Full GNOME Desktop Integration
+### Phase 3 — GVfs, UDisks2 & Full GNOME Desktop Integration *(Implemented)*
 - Dedicated `scriba-glib-worker` thread + `GvfsProvider` + `CompositeVfsRouter` (`smb://`, `sftp://`, `dav://`, `mtp://`, `google-drive://`, `admin://` Polkit elevation) + `gio::FileMonitor`.
 - Cross-thread `gio::MountOperation` -> GPUI `AuthDialog` bridge.
 - Hybrid `zbus` (`org.freedesktop.UDisks2`) + `gio::VolumeMonitor` sidebar devices with mount/unmount/safe eject and LUKS passphrase unlock.
 - `org.freedesktop.FileManager1` D-Bus service (`ShowFolders`, `ShowItems`, `ShowItemProperties`) + single-instance activation.
 - **Exit Criteria:** Browse `sftp://`/`smb://`, open `admin:///etc`, unlock/eject a USB/LUKS volume, and trigger "Show in Folder" from Chrome/VS Code into Scriba.
 
-### Phase 4 — Power-User Features, Polish & Hardening
+### Phase 4 — Power-User Features, Polish & Hardening *(Implemented)*
 - Instant Fuzzy Finder (`Ctrl+P` with `nucleo-matcher`), Command Palette (`Ctrl+Shift+P`), hot-reloaded `~/.config/scriba/{config,keymap}.toml`.
 - Optional Quick-Preview Pane (`Space`/`F4`: images, text/code up to 64KB, rich metadata).
 - Live theme/accent sync via `org.freedesktop.portal.Settings`.

@@ -1,8 +1,4 @@
-//! Pure GPUI 0.3 frontend for Scriba.
-//!
-//! Strictly decoupled from OS and filesystem crates: depends only on `gpui`
-//! and `scriba-core`.
-
+pub mod config;
 pub mod format;
 pub mod keymap;
 pub mod state;
@@ -16,6 +12,7 @@ use scriba_core::{
     VfsProvider, VolumeManager,
 };
 
+pub use config::{ScribaConfig, ThemeMode};
 pub use views::workspace_view::WorkspaceView;
 
 /// Injected backend services passed from `scriba-app` into `WorkspaceView`.
