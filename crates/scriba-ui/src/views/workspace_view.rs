@@ -1558,10 +1558,11 @@ impl WorkspaceView {
         self.navigate_pane(pane_id, uri, false, cx);
     }
 
-    fn on_close_tab(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
         let pane = self.pane_state_mut(pane_id);
         if pane.tabs.len() <= 1 {
+            window.remove_window();
             return;
         }
         pane.tabs.remove(pane.active_tab);
