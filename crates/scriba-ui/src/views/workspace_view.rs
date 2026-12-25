@@ -2310,12 +2310,13 @@ impl WorkspaceView {
             .id("app-menu-panel")
             .mt(px(HEADER_BAR_HEIGHT_PX + 2.0))
             .ml(px(12.0))
-            .w(px(224.0))
+            .w(px(268.0))
             .p_1p5()
             .rounded(px(8.0))
             .bg(t.bg_panel)
             .border_1()
             .border_color(t.border)
+            .overflow_hidden()
             .shadow_lg()
             .flex()
             .flex_col()
@@ -2613,6 +2614,8 @@ fn theme_menu_row(
         .on_click(on_click)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2620,15 +2623,17 @@ fn theme_menu_row(
                     div()
                         .w(px(6.0))
                         .h(px(6.0))
+                        .flex_shrink_0()
                         .rounded(px(3.0))
                         .when(checked, |el| el.bg(t.accent)),
                 )
-                .child(label),
+                .child(div().min_w_0().truncate().child(label)),
         )
         .child(
             div()
                 .w(px(22.0))
                 .h(px(14.0))
+                .flex_shrink_0()
                 .rounded(px(3.0))
                 .overflow_hidden()
                 .border_1()
@@ -2664,6 +2669,8 @@ fn menu_row(
         .on_click(on_click)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -2671,14 +2678,17 @@ fn menu_row(
                     div()
                         .w(px(6.0))
                         .h(px(6.0))
+                        .flex_shrink_0()
                         .rounded(px(3.0))
                         .when(checked, |el| el.bg(t.accent)),
                 )
-                .child(label),
+                .child(div().min_w_0().truncate().child(label)),
         )
         .when(!shortcut.is_empty(), |el| {
             el.child(
                 div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
                     .font_family(mono)
                     .text_color(t.text_muted)
                     .child(shortcut),
