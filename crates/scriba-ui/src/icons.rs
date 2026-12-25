@@ -1,9 +1,7 @@
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Styled, StyledImage,
-    div, img, px, svg,
+    AnyElement, IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px, svg,
 };
 use scriba_core::{FileKind, VfsEntry};
 
@@ -26,43 +24,10 @@ pub const FALLBACK_FILE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
   <path d="M9.25 1.5V4.75H12.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
 </svg>"#;
 
-/// Large crisp duotone Zed-style folder rendered in Grid View (dark theme).
-const ZED_GRID_FOLDER_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
-  <path d="M14 34C14 27.3726 19.3726 22 26 22H47.03C50.21 22 53.26 23.26 55.51 25.51L62.49 32.49C64.74 34.74 67.79 36 70.97 36H102C108.627 36 114 41.3726 114 48V94C114 100.627 108.627 106 102 106H26C19.3726 106 14 100.627 14 94V34Z" fill="#1a222b" stroke="#61afef" stroke-width="5" stroke-linejoin="round"/>
-  <path d="M16 50H112" stroke="#31455c" stroke-width="3.5" stroke-linecap="round"/>
-  <path d="M26 30H45.5C47.62 30 49.65 30.84 51.15 32.34L54 35.2" stroke="#85c4f7" stroke-width="2.5" stroke-linecap="round" opacity="0.5"/>
-</svg>"##;
-
-/// Large crisp duotone Zed-style folder rendered in Grid View (light theme).
-const ZED_GRID_FOLDER_LIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
-  <path d="M14 34C14 27.3726 19.3726 22 26 22H47.03C50.21 22 53.26 23.26 55.51 25.51L62.49 32.49C64.74 34.74 67.79 36 70.97 36H102C108.627 36 114 41.3726 114 48V94C114 100.627 108.627 106 102 106H26C19.3726 106 14 100.627 14 94V34Z" fill="#e2eaf6" stroke="#3b6cb0" stroke-width="5" stroke-linejoin="round"/>
-  <path d="M16 50H112" stroke="#adc2e0" stroke-width="3.5" stroke-linecap="round"/>
-  <path d="M26 30H45.5C47.62 30 49.65 30.84 51.15 32.34L54 35.2" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" opacity="0.8"/>
-</svg>"##;
-
-/// Returns a cached `Arc<Image>` for the duotone Zed-style Grid View folder.
-pub fn zed_grid_folder_image(is_dark: bool) -> Arc<Image> {
-    static DARK: OnceLock<Arc<Image>> = OnceLock::new();
-    static LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
-    if is_dark {
-        DARK.get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Svg,
-                ZED_GRID_FOLDER_DARK_SVG.to_vec(),
-            ))
-        })
-        .clone()
-    } else {
-        LIGHT
-            .get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    ZED_GRID_FOLDER_LIGHT_SVG.to_vec(),
-                ))
-            })
-            .clone()
-    }
-}
+/// Ultra-minimal Zed-style monochrome outline folder SVG scaled for Grid View.
+pub const ZED_FOLDER_GRID_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <path d="M2.5 6.25C2.5 5.00736 3.50736 4 4.75 4H8.85C9.52 4 10.16 4.3 10.58 4.82L11.72 6.18C12.14 6.7 12.78 7 13.45 7H19.25C20.4926 7 21.5 8.00736 21.5 9.25V17.75C21.5 18.9926 20.4926 20 19.25 20H4.75C3.50736 20 2.5 18.9926 2.5 17.75V6.25Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
 
 /// Crisp monochrome sidebar icons matching Nautilus's clean navigation grammar.
 pub const ICON_HOME_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
@@ -260,18 +225,20 @@ pub fn render_entry_icon(
 ) -> AnyElement {
     let (box_w, box_h) = grid_box;
     if entry.is_dir_like() {
-        if is_grid {
-            return img(zed_grid_folder_image(t.is_dark))
-                .w(px(grid_icon_px * 1.06))
-                .h(px(grid_icon_px))
-                .object_fit(ObjectFit::Contain)
-                .into_any_element();
-        }
         let color = match entry.kind {
             FileKind::Symlink { broken: true, .. } => t.danger,
             FileKind::Symlink { .. } => t.accent_symlink,
             _ => t.accent_dir,
         };
+        if is_grid {
+            return svg()
+                .data(ZED_FOLDER_GRID_SVG)
+                .w(px(grid_icon_px))
+                .h(px(grid_icon_px))
+                .flex_shrink_0()
+                .text_color(color)
+                .into_any_element();
+        }
         return render_zed_folder_svg(16.0, false, color);
     }
 
