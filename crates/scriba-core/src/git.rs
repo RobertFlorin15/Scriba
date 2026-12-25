@@ -195,4 +195,10 @@ pub trait GitProvider: Send + Sync {
         clone_url: &str,
         dest_dir: &Path,
     ) -> BoxFuture<'_, Result<PathBuf, VfsError>>;
+    fn clone_repo_partial(
+        &self,
+        clone_url: &str,
+        dest_dir: &Path,
+        subpath: &str,
+    ) -> BoxFuture<'_, Result<PathBuf, VfsError>>;
 }

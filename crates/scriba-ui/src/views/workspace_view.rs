@@ -92,11 +92,20 @@ pub struct GitHubLoginModalState {
     pub error: Option<String>,
 }
 
+/// Clone scope selected inside the GitHub Clone modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneScope {
+    Full,
+    Partial,
+}
+
 /// State for the GitHub Clone modal targeting a local folder.
 pub struct GitHubCloneModalState {
     pub repo_full_name: String,
     pub clone_url: String,
     pub dest_buf: String,
+    pub subpath: Option<String>,
+    pub scope: CloneScope,
     pub cloning: bool,
     pub error: Option<String>,
 }
@@ -1728,17 +1737,41 @@ impl WorkspaceView {
         format!("/tmp/{repo_name}")
     }
 
+    fn make_clone_modal_state(
+        &self,
+        meta: &GitHubRepoSummary,
+        subpath: Option<String>,
+    ) -> GitHubCloneModalState {
+        let scope = if subpath.is_some() {
+            CloneScope::Partial
+        } else {
+            CloneScope::Full
+        };
+        let base_dest = self.default_clone_destination(&meta.name);
+        let dest_buf = if let Some(ref sub) = subpath
+            && std::path::Path::new(&base_dest).exists()
+        {
+            let tail = sub.rsplit('/').next().unwrap_or(sub);
+            self.default_clone_destination(&format!("{}-{tail}", meta.name))
+        } else {
+            base_dest
+        };
+        GitHubCloneModalState {
+            repo_full_name: meta.full_name.clone(),
+            clone_url: meta.clone_url.clone(),
+            dest_buf,
+            subpath,
+            scope,
+            cloning: false,
+            error: None,
+        }
+    }
+
     pub fn open_github_clone_modal(&mut self, cx: &mut Context<Self>) {
         let uri = self.active_pane_state().tab().uri.clone();
+        let subpath = self.services.github.repo_subpath(&uri);
         if let Some(meta) = self.github_active_repo.clone() {
-            let dest_buf = self.default_clone_destination(&meta.name);
-            self.github_clone_modal = Some(GitHubCloneModalState {
-                repo_full_name: meta.full_name,
-                clone_url: meta.clone_url,
-                dest_buf,
-                cloning: false,
-                error: None,
-            });
+            self.github_clone_modal = Some(self.make_clone_modal_state(&meta, subpath));
             cx.notify();
             return;
         }
@@ -1748,15 +1781,8 @@ impl WorkspaceView {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                let dest_buf = view.default_clone_destination(&meta.name);
                 view.github_active_repo = Some(meta.clone());
-                view.github_clone_modal = Some(GitHubCloneModalState {
-                    repo_full_name: meta.full_name,
-                    clone_url: meta.clone_url,
-                    dest_buf,
-                    cloning: false,
-                    error: None,
-                });
+                view.github_clone_modal = Some(view.make_clone_modal_state(&meta, subpath));
                 cx.notify();
             });
         })
@@ -1773,14 +1799,7 @@ impl WorkspaceView {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                let dest_buf = view.default_clone_destination(&meta.name);
-                view.github_clone_modal = Some(GitHubCloneModalState {
-                    repo_full_name: meta.full_name,
-                    clone_url: meta.clone_url,
-                    dest_buf,
-                    cloning: false,
-                    error: None,
-                });
+                view.github_clone_modal = Some(view.make_clone_modal_state(&meta, None));
                 cx.notify();
             });
         })
@@ -1788,12 +1807,20 @@ impl WorkspaceView {
     }
 
     pub fn submit_github_clone(&mut self, cx: &mut Context<Self>) {
-        let (url, dest_str, full_name) = match &self.github_clone_modal {
-            Some(m) if !m.cloning => (
-                m.clone_url.clone(),
-                m.dest_buf.trim().to_string(),
-                m.repo_full_name.clone(),
-            ),
+        let (url, dest_str, full_name, partial_subpath) = match &self.github_clone_modal {
+            Some(m) if !m.cloning => {
+                let partial = if m.scope == CloneScope::Partial {
+                    m.subpath.clone()
+                } else {
+                    None
+                };
+                (
+                    m.clone_url.clone(),
+                    m.dest_buf.trim().to_string(),
+                    m.repo_full_name.clone(),
+                    partial,
+                )
+            }
             _ => return,
         };
         if dest_str.is_empty() {
@@ -1814,20 +1841,25 @@ impl WorkspaceView {
         cx.notify();
         let git = self.services.git.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let res = git.clone_repo(&url, &dest_path).await;
+            let res = match partial_subpath.as_deref() {
+                Some(sub) => git.clone_repo_partial(&url, &dest_path, sub).await,
+                None => git.clone_repo(&url, &dest_path).await,
+            };
             let _ = this.update(cx, |view, cx| match res {
                 Ok(cloned) => {
                     view.github_clone_modal = None;
                     let pane = view.active_pane;
-                    let uri = ScribaUri::from_local_path(&cloned);
+                    let (target_dir, toast_msg) = match partial_subpath.as_deref() {
+                        Some(sub) => {
+                            let sub_dir = cloned.join(sub);
+                            let dest = if sub_dir.is_dir() { sub_dir } else { cloned };
+                            (dest, format!("Partially cloned {full_name}/{sub}"))
+                        }
+                        None => (cloned, format!("Cloned {full_name}")),
+                    };
+                    let uri = ScribaUri::from_local_path(&target_dir);
                     view.navigate_pane(pane, uri, true, cx);
-                    view.show_toast(
-                        format!("Cloned {full_name}"),
-                        false,
-                        None,
-                        Duration::from_secs(3),
-                        cx,
-                    );
+                    view.show_toast(toast_msg, false, None, Duration::from_secs(3), cx);
                 }
                 Err(err) => {
                     if let Some(m) = &mut view.github_clone_modal {
@@ -2655,6 +2687,18 @@ impl WorkspaceView {
                     }
                 }
                 "enter" => self.submit_github_clone(cx),
+                "tab" => {
+                    if let Some(m) = &mut self.github_clone_modal
+                        && !m.cloning
+                        && m.subpath.is_some()
+                    {
+                        m.scope = match m.scope {
+                            CloneScope::Partial => CloneScope::Full,
+                            CloneScope::Full => CloneScope::Partial,
+                        };
+                        cx.notify();
+                    }
+                }
                 "v" if mods.control => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
                         && let Some(m) = &mut self.github_clone_modal

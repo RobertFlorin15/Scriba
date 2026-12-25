@@ -7,7 +7,7 @@ use scriba_core::{ConflictResolution, OpState};
 use crate::format::format_size;
 use crate::icons::{ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GITHUB_SVG, render_mono_svg};
 use crate::state::InputMode;
-use crate::views::workspace_view::WorkspaceView;
+use crate::views::workspace_view::{CloneScope, WorkspaceView};
 
 /// Renders the bottom ops progress drawer when background file operations exist.
 pub fn render_ops_drawer(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> Option<AnyElement> {
@@ -1075,6 +1075,18 @@ pub fn render_clone_modal(
     let exists = !trimmed.is_empty() && std::path::Path::new(trimmed).exists();
     let can_clone = !modal.cloning && !trimmed.is_empty() && !exists;
 
+    let card_width = if modal.subpath.is_some() { 480.0 } else { 460.0 };
+    let submit_label = if modal.cloning {
+        "Cloning…"
+    } else if modal.subpath.is_some() {
+        match modal.scope {
+            CloneScope::Partial => "Clone Partial",
+            CloneScope::Full => "Clone Full",
+        }
+    } else {
+        "Clone"
+    };
+
     Some(
         div()
             .id("gh-clone-backdrop")
@@ -1096,7 +1108,7 @@ pub fn render_clone_modal(
             .child(
                 div()
                     .id("gh-clone-card")
-                    .w(px(460.0))
+                    .w(px(card_width))
                     .p_4()
                     .rounded(px(10.0))
                     .bg(t.bg_panel)
@@ -1132,29 +1144,246 @@ pub fn render_clone_modal(
                             .truncate()
                             .child(modal.clone_url.clone()),
                     )
+                    .when_some(modal.subpath.as_ref(), |el, subpath| {
+                        let partial_active = modal.scope == CloneScope::Partial;
+                        let full_active = modal.scope == CloneScope::Full;
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_color(t.text_secondary)
+                                        .child("Choose clone type"),
+                                )
+                                .child(
+                                    div()
+                                        .grid()
+                                        .grid_cols(2)
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("gh-clone-scope-partial")
+                                                .p_2p5()
+                                                .rounded(px(8.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .overflow_hidden()
+                                                .cursor_pointer()
+                                                .when(partial_active, |c| {
+                                                    c.bg(t.bg_selected)
+                                                        .border_2()
+                                                        .border_color(t.border_focused)
+                                                })
+                                                .when(!partial_active, |c| {
+                                                    c.bg(t.bg_input)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .hover(|s| s.bg(t.bg_hover))
+                                                })
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    if let Some(m) = &mut this.github_clone_modal
+                                                        && !m.cloning
+                                                    {
+                                                        m.scope = CloneScope::Partial;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .w(px(12.0))
+                                                                .h(px(12.0))
+                                                                .rounded_full()
+                                                                .border_1()
+                                                                .border_color(if partial_active {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.text_muted
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .flex_shrink_0()
+                                                                .when(partial_active, |dot| {
+                                                                    dot.child(
+                                                                        div()
+                                                                            .w(px(6.0))
+                                                                            .h(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(t.accent),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(t.text_primary)
+                                                                .child("Partial clone"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(px(10.5))
+                                                        .text_color(if partial_active {
+                                                            t.accent
+                                                        } else {
+                                                            t.text_secondary
+                                                        })
+                                                        .truncate()
+                                                        .child(subpath.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_muted)
+                                                        .child("Only this subfolder (--sparse)"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("gh-clone-scope-full")
+                                                .p_2p5()
+                                                .rounded(px(8.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .overflow_hidden()
+                                                .cursor_pointer()
+                                                .when(full_active, |c| {
+                                                    c.bg(t.bg_selected)
+                                                        .border_2()
+                                                        .border_color(t.border_focused)
+                                                })
+                                                .when(!full_active, |c| {
+                                                    c.bg(t.bg_input)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .hover(|s| s.bg(t.bg_hover))
+                                                })
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    if let Some(m) = &mut this.github_clone_modal
+                                                        && !m.cloning
+                                                    {
+                                                        m.scope = CloneScope::Full;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .w(px(12.0))
+                                                                .h(px(12.0))
+                                                                .rounded_full()
+                                                                .border_1()
+                                                                .border_color(if full_active {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.text_muted
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .flex_shrink_0()
+                                                                .when(full_active, |dot| {
+                                                                    dot.child(
+                                                                        div()
+                                                                            .w(px(6.0))
+                                                                            .h(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(t.accent),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(t.text_primary)
+                                                                .child("Full clone"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(px(10.5))
+                                                        .text_color(if full_active {
+                                                            t.accent
+                                                        } else {
+                                                            t.text_secondary
+                                                        })
+                                                        .truncate()
+                                                        .child(modal.repo_full_name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(t.text_muted)
+                                                        .child("Entire repository"),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(
                         div()
+                            .w_full()
+                            .min_h(px(50.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .bg(if t.is_dark { t.bg_hover } else { t.bg_input })
+                            .border_2()
+                            .border_color(if exists { t.danger } else { t.border_focused })
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(div().text_color(t.text_secondary).child("Destination folder"))
+                            .justify_center()
+                            .gap(px(2.0))
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .h(px(32.0))
-                                    .px_2p5()
-                                    .rounded(px(6.0))
-                                    .bg(t.bg_input)
-                                    .border_1()
-                                    .border_color(if exists { t.danger } else { t.border_focused })
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_secondary)
+                                    .child("Destination folder"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(18.0))
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .font_family(mono)
                                     .overflow_hidden()
+                                    .when(!modal.dest_buf.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(t.text_primary)
+                                                .child(modal.dest_buf.clone()),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_color(t.text_primary)
-                                            .child(format!("{}▏", modal.dest_buf)),
+                                            .w(px(1.5))
+                                            .h(px(14.0))
+                                            .when(!modal.dest_buf.is_empty(), |el| el.ml(px(1.0)))
+                                            .bg(t.text_primary)
+                                            .flex_shrink_0(),
                                     ),
                             ),
                     )
@@ -1205,7 +1434,7 @@ pub fn render_clone_modal(
                                             },
                                         ))
                                     })
-                                    .child(if modal.cloning { "Cloning…" } else { "Clone" }),
+                                    .child(submit_label),
                             ),
                     ),
             )

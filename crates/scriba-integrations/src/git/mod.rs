@@ -759,6 +759,80 @@ impl GitProvider for LocalGitProvider {
             .await
         })
     }
+
+    fn clone_repo_partial(
+        &self,
+        clone_url: &str,
+        dest_dir: &Path,
+        subpath: &str,
+    ) -> BoxFuture<'_, Result<PathBuf, VfsError>> {
+        let url = clone_url.to_string();
+        let dest = dest_dir.to_path_buf();
+        let subpath = subpath.to_string();
+        Box::pin(async move {
+            smol::unblock(move || clone_repo_partial_sync(&url, &dest, &subpath)).await
+        })
+    }
+}
+
+fn clone_repo_partial_sync(url: &str, dest: &Path, subpath: &str) -> Result<PathBuf, VfsError> {
+    let clean_subpath = subpath.trim_matches('/');
+    let parent = dest.parent().unwrap_or(Path::new("/"));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| VfsError::Io(format!("create clone parent failed: {e}")))?;
+
+    if clean_subpath.is_empty() {
+        let out = Command::new("git")
+            .args(["clone", url])
+            .arg(dest)
+            .output()
+            .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
+        ensure_ok(out, "git clone failed")?;
+        return Ok(dest.to_path_buf());
+    }
+
+    let first = Command::new("git")
+        .args(["clone", "--filter=blob:none", "--sparse", "--no-checkout", url])
+        .arg(dest)
+        .output()
+        .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
+
+    if !first.status.success() {
+        let _ = std::fs::remove_dir_all(dest);
+        let fallback = Command::new("git")
+            .args(["clone", "--sparse", "--no-checkout", url])
+            .arg(dest)
+            .output()
+            .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
+        if !fallback.status.success() {
+            let _ = std::fs::remove_dir_all(dest);
+            ensure_ok(fallback, "git partial clone failed")?;
+        }
+    }
+
+    let sparse_out = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args(["sparse-checkout", "set", "--cone", "--", clean_subpath])
+        .output()
+        .map_err(|e| VfsError::Io(format!("failed to spawn git sparse-checkout: {e}")))?;
+    if !sparse_out.status.success() {
+        let _ = std::fs::remove_dir_all(dest);
+        ensure_ok(sparse_out, "git sparse-checkout set failed")?;
+    }
+
+    let checkout_out = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args(["checkout"])
+        .output()
+        .map_err(|e| VfsError::Io(format!("failed to spawn git checkout: {e}")))?;
+    if !checkout_out.status.success() {
+        let _ = std::fs::remove_dir_all(dest);
+        ensure_ok(checkout_out, "git checkout failed")?;
+    }
+
+    Ok(dest.to_path_buf())
 }
 
 #[cfg(test)]
@@ -900,5 +974,28 @@ mod tests {
         let switched = smol::block_on(provider.checkout_branch(root, "main")).unwrap();
         assert_eq!(switched, "main");
         assert_eq!(inspect_dir_sync(root).unwrap().branch, "main");
+    }
+
+    #[test]
+    fn clones_partial_subfolder_only_via_sparse_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin");
+        std::fs::create_dir_all(origin.join("alpha")).unwrap();
+        std::fs::create_dir_all(origin.join("beta")).unwrap();
+        std::fs::write(origin.join("README.md"), "# test\n").unwrap();
+        std::fs::write(origin.join("alpha/keep.txt"), "keep\n").unwrap();
+        std::fs::write(origin.join("beta/skip.txt"), "skip\n").unwrap();
+
+        git_in(&origin, &["init"]);
+        git_in(&origin, &["add", "."]);
+        git_in(&origin, &["commit", "-m", "initial"]);
+
+        let dest = tmp.path().join("cloned");
+        let origin_str = origin.to_string_lossy().into_owned();
+        let cloned = clone_repo_partial_sync(&origin_str, &dest, "alpha").unwrap();
+        assert_eq!(cloned, dest);
+        assert!(dest.join(".git").is_dir());
+        assert!(dest.join("alpha/keep.txt").is_file());
+        assert!(!dest.join("beta").exists());
     }
 }

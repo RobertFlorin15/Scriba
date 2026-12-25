@@ -943,6 +943,20 @@ impl GitHubService for GitHubProvider {
     fn web_url(&self, uri: &ScribaUri) -> String {
         build_web_url(uri)
     }
+
+    fn repo_subpath(&self, uri: &ScribaUri) -> Option<String> {
+        match parse_github_uri(uri).ok()? {
+            GitHubPath::RepoContent { path, .. } => {
+                let trimmed = path.trim_matches('/');
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 impl VfsProvider for GitHubProvider {
@@ -1233,5 +1247,28 @@ mod tests {
         let repo_uri = ScribaUri::parse("github://RobertFlorin15/Scriba").unwrap();
         let err = smol::block_on(provider.materialize_for_copy(&repo_uri, true)).unwrap_err();
         assert!(err.to_string().contains("Clone"));
+    }
+
+    #[test]
+    fn extracts_repo_subpath_for_subfolders_only() {
+        let provider = GitHubProvider::new();
+        let root = ScribaUri::parse("github:///").unwrap();
+        let owner = ScribaUri::parse("github://RobertFlorin15/").unwrap();
+        let repo = ScribaUri::parse("github://RobertFlorin15/Scriba").unwrap();
+        let nested = ScribaUri::parse("github://RobertFlorin15/Scriba/crates/scriba-ui").unwrap();
+        let spaces =
+            ScribaUri::parse("github://RobertFlorin15/Scriba/dir%20with%20spaces/sub").unwrap();
+
+        assert_eq!(provider.repo_subpath(&root), None);
+        assert_eq!(provider.repo_subpath(&owner), None);
+        assert_eq!(provider.repo_subpath(&repo), None);
+        assert_eq!(
+            provider.repo_subpath(&nested),
+            Some("crates/scriba-ui".into())
+        );
+        assert_eq!(
+            provider.repo_subpath(&spaces),
+            Some("dir with spaces/sub".into())
+        );
     }
 }

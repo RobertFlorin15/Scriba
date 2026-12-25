@@ -66,4 +66,8 @@ pub trait GitHubService: Send + Sync {
     ) -> BoxFuture<'_, Result<PathBuf, VfsError>>;
     fn fetch_avatar(&self) -> BoxFuture<'_, Option<PathBuf>>;
     fn web_url(&self, uri: &ScribaUri) -> String;
+    /// Returns the decoded relative subfolder path when `uri` points inside a repository
+    /// (e.g. `github://owner/repo/crates/scriba-ui` -> `Some("crates/scriba-ui")`),
+    /// or `None` at the repo root, owner view, or GitHub root.
+    fn repo_subpath(&self, uri: &ScribaUri) -> Option<String>;
 }
