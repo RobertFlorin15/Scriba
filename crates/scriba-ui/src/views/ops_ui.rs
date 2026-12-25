@@ -530,26 +530,23 @@ pub fn render_name_dialog(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
 ) -> Option<AnyElement> {
-    let (title, field_label, confirm_label, placeholder, buffer, current_name) =
-        match &view.input_mode {
-            InputMode::NewFolder { buffer } => (
-                "New Folder",
-                "Folder Name",
-                "Create",
-                "Folder name",
-                buffer.as_str(),
-                None,
-            ),
-            InputMode::Rename { target, buffer } => (
-                "Rename",
-                "Name",
-                "Rename",
-                "Enter new name",
-                buffer.as_str(),
-                target.file_name(),
-            ),
-            _ => return None,
-        };
+    let (title, field_label, confirm_label, buffer, current_name) = match &view.input_mode {
+        InputMode::NewFolder { buffer } => (
+            "New Folder",
+            "Folder Name",
+            "Create",
+            buffer.as_str(),
+            None,
+        ),
+        InputMode::Rename { target, buffer } => (
+            "Rename",
+            "Name",
+            "Rename",
+            buffer.as_str(),
+            target.file_name(),
+        ),
+        _ => return None,
+    };
 
     let t = view.theme;
     let trimmed = buffer.trim();
@@ -565,21 +562,6 @@ pub fn render_name_dialog(
         None
     };
     let can_submit = !trimmed.is_empty() && validation_error.is_none();
-
-    let input_content = if buffer.is_empty() {
-        div()
-            .flex()
-            .items_center()
-            .child(div().text_color(t.text_muted).child(placeholder))
-            .child(div().text_color(t.text_primary).child("▏"))
-    } else {
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(t.text_primary)
-            .child(format!("{buffer}▏"))
-    };
 
     Some(
         div()
@@ -630,27 +612,55 @@ pub fn render_name_dialog(
                             .gap_1p5()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(t.text_secondary)
-                                    .child(field_label),
-                            )
-                            .child(
-                                div()
-                                    .h(px(34.0))
-                                    .px_3()
-                                    .rounded(px(7.0))
-                                    .bg(t.bg_input)
-                                    .border_1()
+                                    .w_full()
+                                    .min_h(px(54.0))
+                                    .px(px(14.0))
+                                    .py(px(8.0))
+                                    .rounded(px(12.0))
+                                    .bg(if t.is_dark { t.bg_hover } else { t.bg_input })
+                                    .border_2()
                                     .border_color(if validation_error.is_some() {
                                         t.danger
                                     } else {
                                         t.border_focused
                                     })
                                     .flex()
-                                    .items_center()
-                                    .text_xs()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap(px(2.0))
                                     .overflow_hidden()
-                                    .child(input_content),
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(t.text_secondary)
+                                            .child(field_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(20.0))
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .when(!buffer.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .text_color(t.text_primary)
+                                                        .child(buffer.to_string()),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .h(px(16.0))
+                                                    .when(!buffer.is_empty(), |el| el.ml(px(1.0)))
+                                                    .bg(t.text_primary)
+                                                    .flex_shrink_0(),
+                                            ),
+                                    ),
                             )
                             .when_some(validation_error, |el, msg| {
                                 el.child(div().text_xs().text_color(t.danger).child(msg))
