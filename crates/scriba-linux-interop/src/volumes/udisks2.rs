@@ -40,7 +40,7 @@ pub async fn list_udisks2_volumes() -> Result<Vec<VolumeInfo>, InteropError> {
             continue;
         };
         let hint_ignore = get_bool(block, "HintIgnore").unwrap_or(false);
-        let hint_system = get_bool(block, "HintSystem").unwrap_or(false);
+        let hint_name = get_string(block, "HintName").unwrap_or_default();
         let has_fs = ifaces.contains_key(&iface_fs);
         let has_enc = ifaces.contains_key(&iface_enc);
         if hint_ignore || (!has_fs && !has_enc) {
@@ -49,6 +49,9 @@ pub async fn list_udisks2_volumes() -> Result<Vec<VolumeInfo>, InteropError> {
 
         let id_label = get_string(block, "IdLabel").unwrap_or_default();
         let size = get_u64(block, "Size");
+        if size == Some(0) {
+            continue;
+        }
         let drive_path = get_object_path(block, "Drive");
         let (drive_model, removable, ejectable) = drive_path
             .as_ref()
@@ -64,11 +67,17 @@ pub async fn list_udisks2_volumes() -> Result<Vec<VolumeInfo>, InteropError> {
             })
             .unwrap_or_else(|| (String::new(), false, false));
 
-        let mount_uri = ifaces
+        let mount_path = ifaces
             .get(&iface_fs)
             .and_then(|fs_props| fs_props.get("MountPoints"))
-            .and_then(extract_first_mount_point)
-            .map(|p| ScribaUri::from_local_path(&p));
+            .and_then(extract_first_mount_point);
+
+        // Hide OS system mounts (`/`, `/boot`, `/boot/efi`, `/home`, `/snap/*`)
+        // while keeping unmounted internal data partitions just like Nautilus.
+        if mount_path.as_deref().is_some_and(is_system_mount_point) {
+            continue;
+        }
+        let mount_uri = mount_path.map(|p| ScribaUri::from_local_path(&p));
 
         let is_mounted = mount_uri.is_some();
         let is_locked = if has_enc {
@@ -81,13 +90,12 @@ pub async fn list_udisks2_volumes() -> Result<Vec<VolumeInfo>, InteropError> {
             false
         };
 
-        // Hide internal system partitions unless already mounted by the user.
-        if hint_system && !removable && !has_enc && mount_uri.is_none() {
-            continue;
-        }
-
-        let label = if !id_label.is_empty() {
+        let label = if !hint_name.is_empty() {
+            hint_name
+        } else if !id_label.is_empty() {
             id_label
+        } else if let Some(bytes) = size {
+            format!("{} Volume", format_si_size(bytes))
         } else if !drive_model.is_empty() {
             drive_model
         } else {
@@ -121,7 +129,12 @@ pub async fn list_udisks2_volumes() -> Result<Vec<VolumeInfo>, InteropError> {
         });
     }
 
-    volumes.sort_by(|a, b| a.label.cmp(&b.label));
+    volumes.sort_by(|a, b| {
+        a.total_bytes
+            .unwrap_or(u64::MAX)
+            .cmp(&b.total_bytes.unwrap_or(u64::MAX))
+            .then_with(|| a.label.cmp(&b.label))
+    });
     Ok(volumes)
 }
 
@@ -278,6 +291,46 @@ fn get_object_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<Own
         .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
 }
 
+fn is_system_mount_point(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    matches!(
+        s.as_ref(),
+        "/" | "/boot" | "/boot/efi" | "/efi" | "/home" | "/var" | "/usr" | "/tmp"
+    ) || s.starts_with("/snap/")
+}
+
+/// Formats byte sizes in base-1000 SI units matching GLib `g_format_size` / Nautilus.
+pub fn format_si_size(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    const TB: f64 = 1_000_000_000_000.0;
+    let b = bytes as f64;
+    if b >= TB {
+        if b / TB >= 100.0 {
+            format!("{:.0} TB", b / TB)
+        } else {
+            format!("{:.1} TB", b / TB)
+        }
+    } else if b >= GB {
+        if b / GB >= 100.0 {
+            format!("{:.0} GB", b / GB)
+        } else {
+            format!("{:.1} GB", b / GB)
+        }
+    } else if b >= MB {
+        if b / MB >= 100.0 {
+            format!("{:.0} MB", b / MB)
+        } else {
+            format!("{:.1} MB", b / MB)
+        }
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn extract_first_mount_point(val: &OwnedValue) -> Option<PathBuf> {
     let arr: Vec<Vec<u8>> = Vec::try_from(val.clone()).ok()?;
     let bytes = arr.first()?;
@@ -287,5 +340,21 @@ fn extract_first_mount_point(val: &OwnedValue) -> Option<PathBuf> {
         None
     } else {
         Some(PathBuf::from(s.as_ref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_si_volume_labels_like_nautilus() {
+        assert_eq!(format_si_size(2_147_483_648), "2.1 GB");
+        assert_eq!(format_si_size(645_609_291_776), "646 GB");
+        assert_eq!(format_si_size(1_500_000_000_000), "1.5 TB");
+        assert!(is_system_mount_point(std::path::Path::new("/")));
+        assert!(is_system_mount_point(std::path::Path::new("/boot/efi")));
+        assert!(is_system_mount_point(std::path::Path::new("/snap/core24/1")));
+        assert!(!is_system_mount_point(std::path::Path::new("/media/robert/USB")));
     }
 }

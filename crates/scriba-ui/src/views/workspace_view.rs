@@ -96,6 +96,7 @@ pub struct WorkspaceView {
     pub auth_modal: Option<AuthModalState>,
     pub fuzzy_finder: Option<FuzzyFinderState>,
     pub command_palette: Option<CommandPaletteState>,
+    pub last_grid_cols: usize,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -305,6 +306,7 @@ impl WorkspaceView {
             auth_modal: None,
             fuzzy_finder: None,
             command_palette: None,
+            last_grid_cols: 6,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -365,6 +367,22 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub fn unmount_volume(&mut self, vol_id: String, cx: &mut Context<Self>) {
+        let volumes_svc = self.services.volumes.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = volumes_svc.unmount(&vol_id).await;
+            let _ = this.update(cx, |view, cx| {
+                view.status_message = match res {
+                    Ok(()) => Some("Unmounted volume".into()),
+                    Err(err) => Some(format!("Unmount failed: {err}")),
+                };
+                view.refresh_volumes(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -582,13 +600,7 @@ impl WorkspaceView {
     }
 
     pub fn grid_columns(&self) -> usize {
-        if self.split_enabled {
-            3
-        } else if self.preview_visible {
-            5
-        } else {
-            6
-        }
+        self.last_grid_cols.max(2)
     }
 
     /// Requests a shared Freedesktop thumbnail asynchronously for a grid tile.
@@ -1860,8 +1872,26 @@ fn toolbar_btn(
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let vw = f32::from(window.viewport_size().width);
+        let sidebar_w = if self.sidebar_visible {
+            crate::theme::SIDEBAR_WIDTH_PX
+        } else {
+            0.0
+        };
+        let preview_w = if self.preview_visible {
+            crate::theme::PREVIEW_WIDTH_PX
+        } else {
+            0.0
+        };
+        let avail = (vw - sidebar_w - preview_w - 24.0).max(200.0);
+        let pane_w = if self.split_enabled {
+            (avail - 1.0) / 2.0
+        } else {
+            avail
+        };
+        self.last_grid_cols = (pane_w / 146.0).floor().clamp(2.0, 10.0) as usize;
         let inner_context = if self.input_mode.is_active()
             || self.auth_modal.is_some()
             || self.fuzzy_finder.is_some()

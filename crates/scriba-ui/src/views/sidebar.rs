@@ -1,164 +1,180 @@
+use std::collections::HashSet;
+
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
-use scriba_core::{ScribaUri, VolumeKind};
+use scriba_core::ScribaUri;
 
-use crate::icons::render_zed_folder_svg;
+use crate::icons::{
+    ICON_DRIVE_SVG, ICON_EJECT_SVG, ICON_HOME_SVG, ICON_LOCK_SVG, ICON_NETWORK_SVG,
+    ICON_RECENT_SVG, ICON_TRASH_SVG, render_mono_svg, render_sidebar_folder_icon,
+};
 use crate::theme::SIDEBAR_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
 
-/// Renders the collapsible Zed-style sidebar (XDG Places, Trash, GTK Bookmarks, Devices).
+/// Clean, deduplicated Nautilus-style sidebar separated by crisp 1px dividers.
+///
+/// Group 1: Home, Recent, Network, Trash.
+/// Group 2: GTK bookmarks (or XDG user dirs fallback), deduplicated against Group 1.
+/// Group 3: Data volumes, removable drives, LUKS, and GVfs mounts (hidden when empty).
 pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> AnyElement {
     let t = view.theme;
     let active_uri = view.active_pane_state().tab().uri.clone();
-    let places = view.user_dirs.sidebar_places();
+    let mut seen = HashSet::new();
 
-    let mut places_section = div().flex().flex_col().gap_0p5();
-    places_section = places_section.child(section_header("PLACES", t.text_muted));
-    for (idx, (label, uri)) in places.into_iter().enumerate() {
-        let is_active = uri == active_uri;
-        places_section = places_section.child(sidebar_row(
-            SharedString::from(format!("place-{idx}")),
+    // ---- Group 1: Core Places ----
+    let mut group_core = div().flex().flex_col().gap_0p5();
+    let core_entries: Vec<(&'static str, ScribaUri, &'static [u8], bool)> = [
+        ("Home", Some(view.user_dirs.home.clone()), ICON_HOME_SVG, false),
+        ("Recent", ScribaUri::parse("recent:///").ok(), ICON_RECENT_SVG, true),
+        ("Network", ScribaUri::parse("network:///").ok(), ICON_NETWORK_SVG, true),
+        ("Trash", ScribaUri::parse("trash:///").ok(), ICON_TRASH_SVG, true),
+    ]
+    .into_iter()
+    .filter_map(|(label, uri, icon, scheme_match)| Some((label, uri?, icon, scheme_match)))
+    .collect();
+
+    for (idx, (label, uri, icon_svg, scheme_match)) in core_entries.into_iter().enumerate() {
+        let is_active = if scheme_match {
+            active_uri.scheme() == uri.scheme()
+        } else {
+            active_uri == uri
+        };
+        seen.insert(uri.clone());
+        let icon_color = if is_active { t.text_primary } else { t.text_secondary };
+        group_core = group_core.child(sidebar_row(
+            SharedString::from(format!("core-{idx}")),
             label.to_string(),
             uri,
             is_active,
+            render_mono_svg(icon_svg, 15.0, icon_color),
             t,
             cx,
         ));
     }
-    if let Ok(trash_uri) = ScribaUri::parse("trash:///") {
-        let is_active = active_uri.scheme() == "trash";
-        places_section = places_section.child(sidebar_row(
-            "place-trash".into(),
-            "Trash".into(),
-            trash_uri,
+
+    // ---- Group 2: Bookmarks / XDG Folders (deduplicated) ----
+    let mut folder_items: Vec<(String, ScribaUri)> = Vec::new();
+    if !view.bookmarks.is_empty() {
+        for bm in &view.bookmarks {
+            if seen.insert(bm.uri.clone()) {
+                folder_items.push((bm.label.clone(), bm.uri.clone()));
+            }
+        }
+    } else {
+        for (label, uri) in view.user_dirs.sidebar_places() {
+            if label == "Desktop" {
+                continue;
+            }
+            if seen.insert(uri.clone()) {
+                folder_items.push((label.to_string(), uri));
+            }
+        }
+    }
+
+    let mut group_folders = div().flex().flex_col().gap_0p5();
+    for (idx, (label, uri)) in folder_items.into_iter().enumerate() {
+        let is_active = active_uri == uri;
+        let icon_color = if is_active { t.text_primary } else { t.text_secondary };
+        let icon_el = render_sidebar_folder_icon(&uri, &view.user_dirs, is_active, icon_color);
+        group_folders = group_folders.child(sidebar_row(
+            SharedString::from(format!("bm-{idx}")),
+            label,
+            uri,
             is_active,
+            icon_el,
             t,
             cx,
         ));
     }
 
-    let mut bookmarks_section = div().flex().flex_col().gap_0p5().mt_3();
-    bookmarks_section = bookmarks_section.child(section_header("BOOKMARKS", t.text_muted));
-    if view.bookmarks.is_empty() {
-        bookmarks_section = bookmarks_section.child(
-            div()
-                .px_2p5()
-                .py_1()
-                .text_xs()
-                .text_color(t.text_muted)
-                .child("No GTK bookmarks"),
-        );
-    } else {
-        for (idx, bm) in view.bookmarks.iter().enumerate() {
-            let is_active = bm.uri == active_uri;
-            bookmarks_section = bookmarks_section.child(sidebar_row(
-                SharedString::from(format!("bm-{idx}")),
-                bm.label.clone(),
-                bm.uri.clone(),
-                is_active,
-                t,
-                cx,
-            ));
-        }
-    }
+    // ---- Group 3: Volumes & Removable Drives (hidden when empty) ----
+    let mut group_volumes = div().flex().flex_col().gap_0p5();
+    for (idx, vol) in view.volumes.iter().enumerate() {
+        let vol_id = vol.id.clone();
+        let vol_id_eject = vol.id.clone();
+        let mount_uri = vol.mount_uri.clone();
+        let is_locked = vol.is_locked;
+        let can_eject = vol.can_eject;
+        let show_eject_btn = vol.is_mounted && (can_eject || vol.id.starts_with("udisks2:"));
+        let is_active = mount_uri.as_ref().is_some_and(|u| u == &active_uri);
+        let label = vol.label.clone();
+        let icon_color = if is_locked {
+            t.warning
+        } else if is_active {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+        let icon_svg = if is_locked {
+            ICON_LOCK_SVG
+        } else {
+            ICON_DRIVE_SVG
+        };
 
-    let mut devices_section = div().flex().flex_col().gap_0p5().mt_3();
-    devices_section = devices_section.child(section_header("DEVICES", t.text_muted));
-    if view.volumes.is_empty() {
-        devices_section = devices_section.child(
+        group_volumes = group_volumes.child(
             div()
+                .id(SharedString::from(format!("dev-{idx}")))
+                .mx_2()
                 .px_2p5()
-                .py_1()
+                .h(px(30.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
                 .text_xs()
-                .text_color(t.text_muted)
-                .child("No removable devices"),
-        );
-    } else {
-        for (idx, vol) in view.volumes.iter().enumerate() {
-            let vol_id = vol.id.clone();
-            let vol_id_eject = vol.id.clone();
-            let mount_uri = vol.mount_uri.clone();
-            let is_locked = vol.is_locked;
-            let is_active = mount_uri.as_ref().is_some_and(|u| u == &active_uri);
-            let badge = match vol.kind {
-                VolumeKind::EncryptedLuks => "LUKS",
-                VolumeKind::RemovableDrive => "USB",
-                VolumeKind::PhoneMtp => "MTP",
-                VolumeKind::NetworkShare => "NET",
-                VolumeKind::CloudAccount => "CLD",
-                VolumeKind::OpticalDrive => "OPT",
-                VolumeKind::InternalPartition | VolumeKind::Other => "DRV",
-            };
-            let label = vol.label.clone();
-            let can_eject = vol.can_eject && vol.is_mounted;
-
-            devices_section = devices_section.child(
-                div()
-                    .id(SharedString::from(format!("dev-{idx}")))
-                    .mx_1()
-                    .px_2()
-                    .h(px(26.0))
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .cursor_pointer()
-                    .text_xs()
-                    .when(is_active, |el| {
-                        el.bg(t.bg_selected).text_color(t.text_primary)
-                    })
-                    .when(!is_active, |el| {
-                        el.text_color(t.text_secondary)
-                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                    })
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if let Some(uri) = mount_uri.clone() {
-                            let pane = this.active_pane;
-                            this.navigate_pane(pane, uri, true, cx);
-                        } else if is_locked {
-                            this.prompt_luks_unlock(vol_id.clone(), label.clone(), cx);
-                        } else {
-                            this.mount_and_open_volume(vol_id.clone(), cx);
-                        }
-                    }))
-                    .child(
+                .when(is_active, |el| {
+                    el.bg(t.bg_selected).text_color(t.text_primary)
+                })
+                .when(!is_active, |el| {
+                    el.text_color(t.text_secondary)
+                        .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                })
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if let Some(uri) = mount_uri.clone() {
+                        let pane = this.active_pane;
+                        this.navigate_pane(pane, uri, true, cx);
+                    } else if is_locked {
+                        this.prompt_luks_unlock(vol_id.clone(), label.clone(), cx);
+                    } else {
+                        this.mount_and_open_volume(vol_id.clone(), cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .child(render_mono_svg(icon_svg, 15.0, icon_color))
+                        .child(div().truncate().child(vol.label.clone())),
+                )
+                .when(show_eject_btn, |el| {
+                    el.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .px_1()
-                                    .rounded(px(2.0))
-                                    .bg(t.bg_badge)
-                                    .font_family("monospace")
-                                    .text_color(if is_locked { t.warning } else { t.accent })
-                                    .child(badge),
-                            )
-                            .child(div().truncate().child(vol.label.clone())),
-                    )
-                    .when(can_eject, |el| {
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("eject-{idx}")))
-                                .px_1()
-                                .rounded(px(2.0))
-                                .text_color(t.text_muted)
-                                .hover(|s| s.bg(t.bg_badge).text_color(t.danger))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            .id(SharedString::from(format!("eject-{idx}")))
+                            .p_1()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(t.bg_badge))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if can_eject {
                                     this.eject_volume(vol_id_eject.clone(), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("^"),
-                        )
-                    }),
-            );
-        }
+                                } else {
+                                    this.unmount_volume(vol_id_eject.clone(), cx);
+                                }
+                                cx.stop_propagation();
+                            }))
+                            .child(render_mono_svg(ICON_EJECT_SVG, 12.0, t.text_muted)),
+                    )
+                }),
+        );
     }
+
+    let has_folders = !view.bookmarks.is_empty() || view.user_dirs.sidebar_places().len() > 1;
+    let has_volumes = !view.volumes.is_empty();
 
     div()
         .w(px(SIDEBAR_WIDTH_PX))
@@ -171,20 +187,25 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
         .flex_col()
         .py_2()
         .overflow_hidden()
-        .child(places_section)
-        .child(bookmarks_section)
-        .child(devices_section)
+        .child(group_core)
+        .when(has_folders, |el| {
+            el.child(sidebar_divider(t.border))
+                .child(group_folders)
+        })
+        .when(has_volumes, |el| {
+            el.child(sidebar_divider(t.border))
+                .child(group_volumes)
+        })
         .into_any_element()
 }
 
-fn section_header(title: &'static str, color: gpui::Hsla) -> impl IntoElement {
+fn sidebar_divider(color: gpui::Hsla) -> impl IntoElement {
     div()
-        .px_2p5()
-        .pb_1()
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(color)
-        .child(title)
+        .mx_3()
+        .my_2()
+        .h(px(1.0))
+        .flex_shrink_0()
+        .bg(color)
 }
 
 fn sidebar_row(
@@ -192,18 +213,19 @@ fn sidebar_row(
     label: String,
     uri: ScribaUri,
     is_active: bool,
+    icon_el: AnyElement,
     t: crate::theme::Theme,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .mx_1()
-        .px_2()
-        .h(px(25.0))
-        .rounded(px(4.0))
+        .mx_2()
+        .px_2p5()
+        .h(px(30.0))
+        .rounded(px(6.0))
         .flex()
         .items_center()
-        .gap_2()
+        .gap_2p5()
         .cursor_pointer()
         .text_xs()
         .when(is_active, |el| {
@@ -217,10 +239,6 @@ fn sidebar_row(
             let pane = this.active_pane;
             this.navigate_pane(pane, uri.clone(), true, cx);
         }))
-        .child(render_zed_folder_svg(
-            14.0,
-            is_active,
-            if is_active { t.accent_dir } else { t.text_muted },
-        ))
+        .child(icon_el)
         .child(div().truncate().child(label))
 }

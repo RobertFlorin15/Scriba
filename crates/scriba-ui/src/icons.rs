@@ -64,6 +64,102 @@ pub fn zed_grid_folder_image(is_dark: bool) -> Arc<Image> {
     }
 }
 
+/// Crisp monochrome sidebar icons matching Nautilus's clean navigation grammar.
+pub const ICON_HOME_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M2.25 7.25L8 2.25L13.75 7.25V13.25C13.75 13.6642 13.4142 14 13 14H10V10H6V14H3C2.58579 14 2.25 13.6642 2.25 13.25V7.25Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_RECENT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.3"/>
+  <path d="M8 4.75V8.25L10.5 9.75" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_NETWORK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="2.75" y="2.5" width="10.5" height="7" rx="1.2" stroke="currentColor" stroke-width="1.3"/>
+  <path d="M8 9.5V13M4.5 13H11.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_TRASH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M3 4.25H13M6.25 4.25V2.75C6.25 2.47386 6.47386 2.25 6.75 2.25H9.25C9.52614 2.25 9.75 2.47386 9.75 2.75V4.25M4.25 4.25L4.85 12.75C4.88 13.31 5.34 13.75 5.9 13.75H10.1C10.66 13.75 11.12 13.31 11.15 12.75L11.75 4.25" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M6.75 7V11M9.25 7V11" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_DOCUMENTS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M3.75 2.25C3.75 1.83579 4.08579 1.5 4.5 1.5H9.5L12.5 4.5V13.75C12.5 14.1642 12.1642 14.5 11.75 14.5H4.5C4.08579 14.5 3.75 14.1642 3.75 13.75V2.25Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M9.5 1.5V4.5H12.5" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_MUSIC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M6 11.75V4.25L12.75 2.75V10.25" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="4.5" cy="11.75" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+  <circle cx="11.25" cy="10.25" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+</svg>"#;
+
+pub const ICON_PICTURES_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="2" y="2.75" width="12" height="10.5" rx="1.4" stroke="currentColor" stroke-width="1.3"/>
+  <circle cx="5.5" cy="6" r="1.1" fill="currentColor"/>
+  <path d="M2.5 11.5L6 8L9 11L11 9L13.5 11.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_VIDEOS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="1.75" y="4" width="8.75" height="8" rx="1.4" stroke="currentColor" stroke-width="1.3"/>
+  <path d="M10.5 6.8L14.25 4.75V11.25L10.5 9.2" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_DOWNLOADS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M8 2.25V10.5M8 10.5L4.75 7.25M8 10.5L11.25 7.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M3 13.25H13" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_DRIVE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="2.5" y="2.25" width="11" height="11.5" rx="1.8" stroke="currentColor" stroke-width="1.3"/>
+  <rect x="5" y="5" width="6" height="4.5" rx="0.8" fill="currentColor" opacity="0.25" stroke="currentColor" stroke-width="1.1"/>
+  <circle cx="8" cy="11.75" r="0.85" fill="currentColor"/>
+</svg>"#;
+
+pub const ICON_LOCK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="3" y="7" width="10" height="6.75" rx="1.4" stroke="currentColor" stroke-width="1.3"/>
+  <path d="M5.25 7V5C5.25 3.48122 6.48122 2.25 8 2.25C9.51878 2.25 10.75 3.48122 10.75 5V7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_EJECT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M8 3.25L12.5 8.5H3.5L8 3.25Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M3.5 11.75H12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+</svg>"#;
+
+/// Renders a crisp monochrome SVG icon tinted with `color`.
+pub fn render_mono_svg(data: &'static [u8], size_px: f32, color: gpui::Hsla) -> AnyElement {
+    svg()
+        .data(data)
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+        .into_any_element()
+}
+
+/// Chooses the matching Nautilus-style sidebar icon for a user dir or bookmark URI.
+pub fn render_sidebar_folder_icon(
+    uri: &scriba_core::ScribaUri,
+    user_dirs: &scriba_core::UserDirs,
+    is_active: bool,
+    color: gpui::Hsla,
+) -> AnyElement {
+    if user_dirs.documents.as_ref() == Some(uri) {
+        render_mono_svg(ICON_DOCUMENTS_SVG, 15.0, color)
+    } else if user_dirs.music.as_ref() == Some(uri) {
+        render_mono_svg(ICON_MUSIC_SVG, 15.0, color)
+    } else if user_dirs.pictures.as_ref() == Some(uri) {
+        render_mono_svg(ICON_PICTURES_SVG, 15.0, color)
+    } else if user_dirs.videos.as_ref() == Some(uri) {
+        render_mono_svg(ICON_VIDEOS_SVG, 15.0, color)
+    } else if user_dirs.downloads.as_ref() == Some(uri) {
+        render_mono_svg(ICON_DOWNLOADS_SVG, 15.0, color)
+    } else {
+        render_zed_folder_svg(15.0, is_active, color)
+    }
+}
+
 /// Renders a crisp Zed-style outline folder SVG tinted with `color`.
 pub fn render_zed_folder_svg(size_px: f32, open: bool, color: gpui::Hsla) -> AnyElement {
     let data = if open {

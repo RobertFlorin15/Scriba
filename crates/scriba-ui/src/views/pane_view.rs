@@ -410,11 +410,13 @@ fn render_grid(
                     tiles.push(
                         div()
                             .id(SharedString::from(format!("tile-{row_ix}")))
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
+                            .overflow_hidden()
                             .h(px(GRID_ROW_HEIGHT_PX - 10.0))
                             .px_2()
-                            .py_2()
+                            .pt_2()
+                            .pb_1p5()
                             .rounded(px(8.0))
                             .flex()
                             .flex_col()
@@ -463,8 +465,8 @@ fn render_grid(
                             )
                             .child(
                                 div()
-                                    .w(px(82.0))
-                                    .h(px(66.0))
+                                    .w(px(80.0))
+                                    .h(px(64.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
@@ -474,7 +476,8 @@ fn render_grid(
                             .child(
                                 div()
                                     .w_full()
-                                    .max_h(px(46.0))
+                                    .min_w_0()
+                                    .max_h(px(48.0))
                                     .overflow_hidden()
                                     .text_center()
                                     .text_xs()
@@ -487,11 +490,8 @@ fn render_grid(
                     );
                 }
 
-                // Fill trailing empty slots to keep grid columns evenly aligned.
-                while tiles.len() < cols {
-                    tiles.push(div().flex_1().min_w_0().into_any_element());
-                }
-
+                // True CSS Grid with equal `minmax(0, 1fr)` tracks locks every column
+                // to the exact same pixel line regardless of filename length or row fill.
                 rows.push(
                     div()
                         .id(SharedString::from(format!("grow-{grid_row}")))
@@ -499,8 +499,8 @@ fn render_grid(
                         .w_full()
                         .px_3()
                         .py_1()
-                        .flex()
-                        .items_center()
+                        .grid()
+                        .grid_cols(cols as u16)
                         .gap_2()
                         .children(tiles),
                 );
