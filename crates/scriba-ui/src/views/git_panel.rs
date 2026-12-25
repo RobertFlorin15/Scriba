@@ -782,7 +782,7 @@ fn render_changes_tab(
                 .justify_center()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(0xffffff))
+                .text_color(t.on_accent)
                 .when(can_commit, |el| {
                     el.cursor_pointer()
                         .on_click(cx.listener(|this, _ev, _w, cx| this.git_commit(cx)))

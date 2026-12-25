@@ -689,7 +689,7 @@ pub fn render_name_dialog(
                                     .bg(t.accent)
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(gpui::rgb(0xffffff))
+                                    .text_color(t.on_accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -898,7 +898,7 @@ pub fn render_github_login_modal(
                                 .px_3()
                                 .rounded(px(6.0))
                                 .bg(t.accent)
-                                .text_color(gpui::rgb(0x0b0f14))
+                                .text_color(t.on_accent)
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .flex()
                                 .items_center()
@@ -913,7 +913,7 @@ pub fn render_github_login_modal(
                                 .child(render_mono_svg(
                                     ICON_GITHUB_SVG,
                                     13.0,
-                                    gpui::rgb(0x0b0f14).into(),
+                                    t.on_accent,
                                 ))
                                 .child(if loading {
                                     "Connecting…"
@@ -1032,7 +1032,7 @@ pub fn render_github_login_modal(
                                             .rounded(px(4.0))
                                             .bg(if can_submit { t.accent } else { t.bg_badge })
                                             .text_color(if can_submit {
-                                                gpui::rgb(0x0b0f14).into()
+                                                t.on_accent
                                             } else {
                                                 t.text_muted
                                             })
@@ -1183,7 +1183,7 @@ pub fn render_clone_modal(
                                     .rounded(px(4.0))
                                     .bg(if can_clone { t.accent } else { t.bg_badge })
                                     .text_color(if can_clone {
-                                        gpui::rgb(0x0b0f14).into()
+                                        t.on_accent
                                     } else {
                                         t.text_muted
                                     })

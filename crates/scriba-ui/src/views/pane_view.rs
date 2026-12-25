@@ -138,7 +138,7 @@ pub fn render_pane(
                     .bg(t.accent)
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(gpui::rgb(0x0b0f14))
+                    .text_color(t.on_accent)
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -993,7 +993,7 @@ fn render_github_bar(
                     .py_0p5()
                     .rounded(px(4.0))
                     .bg(t.accent)
-                    .text_color(gpui::rgb(0x0b0f14))
+                    .text_color(t.on_accent)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -1033,7 +1033,7 @@ fn render_github_bar(
                     .py_0p5()
                     .rounded(px(4.0))
                     .bg(t.accent)
-                    .text_color(gpui::rgb(0x0b0f14))
+                    .text_color(t.on_accent)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _ev, _w, cx| {
@@ -1081,7 +1081,7 @@ fn render_github_bar(
                     .py_0p5()
                     .rounded(px(4.0))
                     .bg(t.accent)
-                    .text_color(gpui::rgb(0x0b0f14))
+                    .text_color(t.on_accent)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _ev, _w, cx| {

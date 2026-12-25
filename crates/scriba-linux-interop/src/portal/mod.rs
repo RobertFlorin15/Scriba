@@ -1,3 +1,3 @@
 pub mod settings;
 
-pub use settings::watch_portal_color_scheme;
+pub use settings::watch_portal_appearance;

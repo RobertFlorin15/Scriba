@@ -15,8 +15,8 @@ use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, CloudAccountStatus,
     ConflictRequest, ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand,
     FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress, OpState,
-    PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs, VfsEntry, VolumeInfo,
-    compute_visible_indices,
+    PortalAppearance, PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs,
+    VfsEntry, VolumeInfo, compute_visible_indices,
 };
 
 use crate::AppServices;
@@ -127,6 +127,7 @@ pub struct MarqueeSelection {
 pub struct WorkspaceView {
     pub services: AppServices,
     pub theme: Theme,
+    pub portal_appearance: PortalAppearance,
     pub focus_handle: FocusHandle,
     pub sidebar_visible: bool,
     pub preview_visible: bool,
@@ -335,17 +336,18 @@ impl WorkspaceView {
             }
         });
 
+        let mut portal_appearance = PortalAppearance::default();
+        while let Ok(initial) = services.theme_events.try_recv() {
+            portal_appearance = initial;
+        }
+
         let theme_rx = services.theme_events.clone();
         let theme_watch_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            while let Ok(pref) = theme_rx.recv().await {
+            while let Ok(appearance) = theme_rx.recv().await {
                 let ok = this.update(cx, |view, cx| {
-                    if view.theme_mode == ThemeMode::Auto {
-                        match pref {
-                            PortalThemePreference::PreferLight => view.theme = Theme::zed_light(),
-                            PortalThemePreference::PreferDark | PortalThemePreference::Default => {
-                                view.theme = Theme::delta_dark();
-                            }
-                        }
+                    if view.portal_appearance != appearance {
+                        view.portal_appearance = appearance;
+                        view.apply_active_theme();
                         cx.notify();
                     }
                 });
@@ -356,7 +358,7 @@ impl WorkspaceView {
         });
 
         let cfg = ScribaConfig::load();
-        let initial_theme = Theme::for_mode(cfg.theme_mode);
+        let initial_theme = resolve_theme(cfg.theme_mode, portal_appearance);
         let mut left_pane = PaneState::new(PaneId::Left, initial_uri.clone());
         left_pane.tab_mut().model.filter.show_hidden = cfg.show_hidden;
         left_pane.tab_mut().model.sort.directories_first = cfg.directories_first;
@@ -365,6 +367,7 @@ impl WorkspaceView {
         let mut view = Self {
             services,
             theme: initial_theme,
+            portal_appearance,
             focus_handle: cx.focus_handle(),
             sidebar_visible: cfg.sidebar_visible,
             preview_visible: cfg.preview_visible,
@@ -668,9 +671,13 @@ impl WorkspaceView {
         }
     }
 
+    fn apply_active_theme(&mut self) {
+        self.theme = resolve_theme(self.theme_mode, self.portal_appearance);
+    }
+
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
-        self.theme = Theme::for_mode(mode);
+        self.apply_active_theme();
         let mut cfg = ScribaConfig::load();
         cfg.theme_mode = mode;
         let _ = cfg.save();
@@ -4119,7 +4126,7 @@ impl WorkspaceView {
                                     .bg(t.accent)
                                     .text_size(px(10.5))
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(gpui::rgb(0x0b0f14))
+                                    .text_color(t.on_accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -4646,7 +4653,7 @@ impl WorkspaceView {
                 .bg(t.accent)
                 .text_xs()
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(gpui::rgb(0x0b0f14))
+                .text_color(t.on_accent)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -5371,4 +5378,17 @@ impl Render for WorkspaceView {
             .child(workspace)
             .children(render_resize_handles(window))
     }
+}
+
+fn resolve_theme(mode: ThemeMode, appearance: PortalAppearance) -> Theme {
+    let base = match mode {
+        ThemeMode::Auto => match appearance.color_scheme {
+            PortalThemePreference::PreferLight => Theme::zed_light(),
+            PortalThemePreference::PreferDark | PortalThemePreference::Default => {
+                Theme::delta_dark()
+            }
+        },
+        other => Theme::for_mode(other),
+    };
+    base.with_system_accent(appearance.accent_color)
 }

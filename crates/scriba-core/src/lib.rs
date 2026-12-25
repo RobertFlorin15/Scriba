@@ -23,7 +23,7 @@ pub use git::{
 };
 pub use interop::{
     ClipboardAction, DesktopApp, DesktopInterop, FileClipboardPayload, FileManagerCommand,
-    PortalThemePreference, ThumbnailSize,
+    PortalAppearance, PortalThemePreference, RgbColor, ThumbnailSize,
 };
 pub use node::{FileKind, VfsEntry, VfsNode};
 pub use ops::{

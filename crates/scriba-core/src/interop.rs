@@ -60,6 +60,47 @@ pub enum PortalThemePreference {
     PreferLight,
 }
 
+/// sRGB color reported by the desktop portal (`0..=255` per channel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl RgbColor {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Converts Freedesktop portal normalized `[0.0, 1.0]` RGB channels to `RgbColor`.
+    /// Values outside `[0.0, 1.0]` indicate "unset" per the XDG Desktop Portal spec.
+    pub fn from_unit_f64(r: f64, g: f64, b: f64) -> Option<Self> {
+        if !(0.0..=1.0).contains(&r)
+            || !(0.0..=1.0).contains(&g)
+            || !(0.0..=1.0).contains(&b)
+        {
+            return None;
+        }
+        Some(Self {
+            r: (r * 255.0).round() as u8,
+            g: (g * 255.0).round() as u8,
+            b: (b * 255.0).round() as u8,
+        })
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+}
+
+/// Desktop appearance state reported by `org.freedesktop.portal.Settings`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortalAppearance {
+    pub color_scheme: PortalThemePreference,
+    pub accent_color: Option<RgbColor>,
+}
+
 /// Unified desktop integration facade consumed by `scriba-ui`.
 pub trait DesktopInterop: Send + Sync {
     // XDG Trash
