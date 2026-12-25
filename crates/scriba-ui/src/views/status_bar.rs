@@ -22,6 +22,8 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
 
     let selection_text = if let Some(msg) = &view.status_message {
         msg.clone()
+    } else if tab.model.selected_rows.len() > 1 {
+        format!("{} items selected", tab.model.selected_rows.len())
     } else if let Some(entry) = tab.model.selected_entry() {
         format!(
             "{}  {}  {}",

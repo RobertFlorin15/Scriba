@@ -127,11 +127,11 @@ pub fn render_pane(
             visible_len,
             view.grid_columns(),
             view.grid_zoom(),
-            scroll_handle,
+            scroll_handle.clone(),
             cx,
         )
     } else {
-        render_list(pane_id, visible_len, scroll_handle, cx)
+        render_list(pane_id, visible_len, scroll_handle.clone(), cx)
     };
 
     let trash_bar = if is_trash {
@@ -139,6 +139,47 @@ pub fn render_pane(
     } else {
         None
     };
+
+    let marquee_overlay = view
+        .marquee
+        .as_ref()
+        .filter(|m| m.pane_id == pane_id && m.active)
+        .and_then(|m| {
+            let state = scroll_handle.0.borrow();
+            let bounds = state.base_handle.bounds();
+            let vw = f32::from(bounds.size.width);
+            let vh = f32::from(bounds.size.height);
+            if vw <= 0.0 || vh <= 0.0 {
+                return None;
+            }
+            let scroll_y = (-f32::from(state.base_handle.offset().y)).max(0.0);
+            let x0 = m.anchor_content.0.min(m.current_content.0).clamp(0.0, vw);
+            let x1 = m.anchor_content.0.max(m.current_content.0).clamp(0.0, vw);
+            let y0 = (m.anchor_content.1.min(m.current_content.1) - scroll_y).clamp(0.0, vh);
+            let y1 = (m.anchor_content.1.max(m.current_content.1) - scroll_y).clamp(0.0, vh);
+            let w = x1 - x0;
+            let h = y1 - y0;
+            if w < 1.0 && h < 1.0 {
+                return None;
+            }
+            let mut fill = t.accent;
+            fill.a = if t.is_dark { 0.16 } else { 0.14 };
+            let mut border = t.accent;
+            border.a = 0.72;
+            Some(
+                div()
+                    .absolute()
+                    .left(px(x0))
+                    .top(px(y0))
+                    .w(px(w.max(2.0)))
+                    .h(px(h.max(2.0)))
+                    .rounded(px(3.0))
+                    .bg(fill)
+                    .border_1()
+                    .border_color(border)
+                    .into_any_element(),
+            )
+        });
 
     div()
         .id(pane_id.element_key())
@@ -155,13 +196,16 @@ pub fn render_pane(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _ev, _window, cx| {
+            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                 let cleared = this.clear_path_edit();
                 let pane_changed = this.active_pane != pane_id;
                 if pane_changed {
                     this.active_pane = pane_id;
                 }
-                let deselected = if this.pane_state(pane_id).tab().model.has_selection() {
+                let additive = ev.modifiers.control || ev.modifiers.shift;
+                let deselected = if !additive
+                    && this.pane_state(pane_id).tab().model.has_selection()
+                {
                     this.pane_state_mut(pane_id)
                         .tab_mut()
                         .model
@@ -171,6 +215,7 @@ pub fn render_pane(
                 } else {
                     false
                 };
+                this.begin_marquee(pane_id, ev.position, additive);
                 if cleared || pane_changed || deselected {
                     cx.notify();
                 }
@@ -215,13 +260,85 @@ pub fn render_pane(
         .when(view_mode == ViewMode::List, |el| el.child(header))
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
-                .child(list_body),
+                .child(list_body)
+                .when_some(marquee_overlay, |el, ov| el.child(ov)),
         )
         .into_any_element()
+}
+
+/// Computes indices of Grid or List entries intersecting a content-space marquee rect.
+pub fn compute_marquee_hits(
+    rect: (f32, f32, f32, f32),
+    view_mode: ViewMode,
+    visible_len: usize,
+    viewport_w: f32,
+    cols: usize,
+    row_h: f32,
+) -> Vec<usize> {
+    if visible_len == 0 {
+        return Vec::new();
+    }
+    let (rx0, ry0, rx1, ry1) = rect;
+    let x0 = rx0.min(rx1);
+    let x1 = rx0.max(rx1);
+    let y0 = ry0.min(ry1);
+    let y1 = ry0.max(ry1);
+    if y1 < 0.0 {
+        return Vec::new();
+    }
+
+    let mut hits = Vec::new();
+    match view_mode {
+        ViewMode::List => {
+            let r_start = (y0.max(0.0) / ROW_HEIGHT_PX).floor() as usize;
+            let r_end = (y1.max(0.0) / ROW_HEIGHT_PX).floor() as usize;
+            if r_start < visible_len {
+                let last = r_end.min(visible_len - 1);
+                hits.extend(r_start..=last);
+            }
+        }
+        ViewMode::Grid => {
+            let cols = cols.max(1);
+            let row_h = row_h.max(1.0);
+            let pad_x = 12.0;
+            let gap = 8.0;
+            let pad_y = 4.0;
+            let tile_h = (row_h - 10.0).max(1.0);
+            let col_w =
+                ((viewport_w - 2.0 * pad_x - (cols.saturating_sub(1) as f32) * gap) / cols as f32)
+                    .max(1.0);
+            let row_count = visible_len.div_ceil(cols);
+            let r_start = (y0.max(0.0) / row_h).floor() as usize;
+            let r_end = (y1.max(0.0) / row_h).floor() as usize;
+            if r_start < row_count {
+                let last_row = r_end.min(row_count - 1);
+                for r in r_start..=last_row {
+                    let tile_y0 = r as f32 * row_h + pad_y;
+                    let tile_y1 = tile_y0 + tile_h;
+                    if tile_y1 < y0 || tile_y0 > y1 {
+                        continue;
+                    }
+                    for c in 0..cols {
+                        let idx = r * cols + c;
+                        if idx >= visible_len {
+                            break;
+                        }
+                        let tile_x0 = pad_x + c as f32 * (col_w + gap);
+                        let tile_x1 = tile_x0 + col_w;
+                        if tile_x1 >= x0 && tile_x0 <= x1 {
+                            hits.push(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
 }
 
 fn render_list(
@@ -776,4 +893,65 @@ fn header_cell(
             this.set_sort_field(pane_id, field, cx);
         }))
         .child(format!("{label}{indicator}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marquee_hits_list_view() {
+        assert_eq!(
+            compute_marquee_hits((10.0, 27.0, 120.0, 80.0), ViewMode::List, 10, 800.0, 4, 140.0),
+            vec![1, 2, 3]
+        );
+        // Reverse drag yields identical hits.
+        assert_eq!(
+            compute_marquee_hits((120.0, 80.0, 10.0, 27.0), ViewMode::List, 10, 800.0, 4, 140.0),
+            vec![1, 2, 3]
+        );
+        // Clamps to visible_len.
+        assert_eq!(
+            compute_marquee_hits((0.0, 26.0, 50.0, 500.0), ViewMode::List, 3, 800.0, 4, 140.0),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn marquee_hits_grid_view_multi_row_and_gaps() {
+        // viewport_w = 456 -> inner = 432, 4 cols with 3*8=24 gaps -> col_w = 102.
+        // Row 0: y in [4, 134], Row 1: y in [144, 274] (row_h = 140).
+        // Drag touching cols 1..=2 across rows 0 and 1.
+        let hits = compute_marquee_hits(
+            (150.0, 50.0, 280.0, 200.0),
+            ViewMode::Grid,
+            10,
+            456.0,
+            4,
+            140.0,
+        );
+        assert_eq!(hits, vec![1, 2, 5, 6]);
+
+        // Vertical drag solely inside the 8px horizontal gap between col 0 (12..114) and col 1 (122..224).
+        let gap_hits = compute_marquee_hits(
+            (116.0, 10.0, 120.0, 200.0),
+            ViewMode::Grid,
+            10,
+            456.0,
+            4,
+            140.0,
+        );
+        assert!(gap_hits.is_empty());
+
+        // Partial last row (only indices 8 and 9 exist).
+        let last_hits = compute_marquee_hits(
+            (0.0, 290.0, 456.0, 400.0),
+            ViewMode::Grid,
+            10,
+            456.0,
+            4,
+            140.0,
+        );
+        assert_eq!(last_hits, vec![8, 9]);
+    }
 }

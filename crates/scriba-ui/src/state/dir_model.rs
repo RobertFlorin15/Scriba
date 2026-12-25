@@ -84,6 +84,13 @@ impl DirModel {
         self.selected_row.is_some() || !self.selected_rows.is_empty()
     }
 
+    /// Replaces the full multi-selection set and primary cursor (used by rubber-band drag).
+    pub fn set_selection(&mut self, rows: HashSet<usize>, primary: Option<usize>) {
+        self.selected_rows = rows;
+        self.selected_row = primary;
+        self.selection_anchor = primary;
+    }
+
     /// Replaces selection with a single row.
     pub fn select_single(&mut self, row: usize) {
         self.selected_row = Some(row);

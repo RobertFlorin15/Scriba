@@ -5,9 +5,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, AsyncApp, BoxShadow, Context, Corners, CursorStyle, Decorations, FocusHandle,
-    Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Render, ResizeEdge, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Task,
-    WeakEntity, Window, WindowControlArea, div, prelude::FluentBuilder, px, transparent_black,
+    Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Render, ResizeEdge, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, WindowControlArea, div,
+    prelude::FluentBuilder, px, transparent_black,
 };
 use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
@@ -46,7 +47,7 @@ use crate::views::ops_ui::{
     render_auth_modal, render_conflict_modal, render_name_dialog, render_open_with_modal,
     render_ops_drawer,
 };
-use crate::views::pane_view::render_pane;
+use crate::views::pane_view::{compute_marquee_hits, render_pane};
 use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
 use crate::views::sidebar::render_sidebar;
 use crate::views::status_bar::render_status_bar;
@@ -77,6 +78,17 @@ pub struct AuthModalState {
     pub username_buf: String,
     pub password_buf: String,
     pub kind: AuthModalKind,
+}
+
+/// Active rubber-band (marquee) drag selection state in content-space coordinates.
+#[derive(Clone, Debug)]
+pub struct MarqueeSelection {
+    pub pane_id: PaneId,
+    pub anchor_content: (f32, f32),
+    pub current_content: (f32, f32),
+    pub active: bool,
+    pub base_selection: HashSet<usize>,
+    pub additive: bool,
 }
 
 /// Root GPUI view coordinating sidebar, multi-tab dual-pane browser, async VFS
@@ -112,6 +124,7 @@ pub struct WorkspaceView {
     pub last_grid_cols: usize,
     pub grid_zoom_level: usize,
     pub menu_open: bool,
+    pub marquee: Option<MarqueeSelection>,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -321,6 +334,7 @@ impl WorkspaceView {
             last_grid_cols: 6,
             grid_zoom_level: DEFAULT_GRID_ZOOM_LEVEL,
             menu_open: false,
+            marquee: None,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -696,6 +710,138 @@ impl WorkspaceView {
         }
     }
 
+    /// Begins a potential rubber-band drag selection from an empty pane click.
+    pub fn begin_marquee(
+        &mut self,
+        pane_id: PaneId,
+        window_pos: gpui::Point<gpui::Pixels>,
+        additive: bool,
+    ) {
+        let (bounds, scroll_y) = {
+            let tab = self.pane_state(pane_id).tab();
+            let st = tab.scroll_handle.0.borrow();
+            (
+                st.base_handle.bounds(),
+                (-f32::from(st.base_handle.offset().y)).max(0.0),
+            )
+        };
+        let vw = f32::from(bounds.size.width);
+        let vh = f32::from(bounds.size.height);
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        let cx_pos = (f32::from(window_pos.x) - f32::from(bounds.origin.x)).clamp(0.0, vw);
+        let cy_pos = (f32::from(window_pos.y) - f32::from(bounds.origin.y)).max(0.0) + scroll_y;
+        let base_selection = if additive {
+            self.pane_state(pane_id).tab().model.selected_rows.clone()
+        } else {
+            HashSet::new()
+        };
+        self.marquee = Some(MarqueeSelection {
+            pane_id,
+            anchor_content: (cx_pos, cy_pos),
+            current_content: (cx_pos, cy_pos),
+            active: false,
+            base_selection,
+            additive,
+        });
+    }
+
+    /// Updates an active rubber-band drag selection on mouse move, auto-scrolling near edges.
+    pub fn update_marquee(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(pane_id) = self.marquee.as_ref().map(|m| m.pane_id) else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_marquee(cx);
+            return;
+        }
+
+        let (bounds, scroll_y) = {
+            let tab = self.pane_state(pane_id).tab();
+            let st = tab.scroll_handle.0.borrow();
+            let bounds = st.base_handle.bounds();
+            let vh = f32::from(bounds.size.height);
+            let local_y = f32::from(ev.position.y) - f32::from(bounds.origin.y);
+            let max_y = f32::from(st.base_handle.max_offset().y).max(0.0);
+            let mut offset = st.base_handle.offset();
+            if max_y > 0.0 {
+                let edge_zone = 24.0;
+                if local_y < edge_zone {
+                    let step = ((edge_zone - local_y) * 0.6).clamp(4.0, 24.0);
+                    offset.y = px((f32::from(offset.y) + step).clamp(-max_y, 0.0));
+                    st.base_handle.set_offset(offset);
+                } else if local_y > vh - edge_zone {
+                    let step = ((local_y - (vh - edge_zone)) * 0.6).clamp(4.0, 24.0);
+                    offset.y = px((f32::from(offset.y) - step).clamp(-max_y, 0.0));
+                    st.base_handle.set_offset(offset);
+                }
+            }
+            (bounds, (-f32::from(offset.y)).max(0.0))
+        };
+
+        let vw = f32::from(bounds.size.width);
+        let vh = f32::from(bounds.size.height);
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        let local_x = (f32::from(ev.position.x) - f32::from(bounds.origin.x)).clamp(0.0, vw);
+        let local_y = (f32::from(ev.position.y) - f32::from(bounds.origin.y)).clamp(0.0, vh);
+        let cur = (local_x, local_y + scroll_y);
+
+        let (rect, active, base_selection, additive) = {
+            let Some(m) = &mut self.marquee else {
+                return;
+            };
+            m.current_content = cur;
+            let dx = cur.0 - m.anchor_content.0;
+            let dy = cur.1 - m.anchor_content.1;
+            if !m.active && (dx * dx + dy * dy).sqrt() >= 4.0 {
+                m.active = true;
+            }
+            (
+                (m.anchor_content.0, m.anchor_content.1, cur.0, cur.1),
+                m.active,
+                m.base_selection.clone(),
+                m.additive,
+            )
+        };
+
+        if active {
+            let cols = self.grid_columns();
+            let row_h = self.grid_zoom().row_h;
+            let tab = self.pane_state_mut(pane_id).tab_mut();
+            let hits = compute_marquee_hits(
+                rect,
+                tab.view_mode,
+                tab.model.visible_indices.len(),
+                vw,
+                cols,
+                row_h,
+            );
+            let mut selected = if additive {
+                base_selection
+            } else {
+                HashSet::new()
+            };
+            let primary = hits.last().copied();
+            for idx in hits {
+                selected.insert(idx);
+            }
+            let primary = primary.or_else(|| selected.iter().copied().next());
+            tab.model.set_selection(selected, primary);
+            cx.notify();
+        }
+    }
+
+    /// Completes an active rubber-band drag selection and refreshes the preview pane.
+    pub fn finish_marquee(&mut self, cx: &mut Context<Self>) {
+        if self.marquee.take().is_some() {
+            self.refresh_preview(cx);
+            cx.notify();
+        }
+    }
+
     /// Navigates a pane's active tab to `uri`, streaming batches off the main thread.
     pub fn navigate_pane(
         &mut self,
@@ -704,6 +850,7 @@ impl WorkspaceView {
         push_history: bool,
         cx: &mut Context<Self>,
     ) {
+        self.marquee = None;
         if push_history || self.pane_state(pane_id).tab().uri != uri {
             self.input_mode = InputMode::None;
         }
@@ -1696,6 +1843,10 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marquee.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.menu_open {
             self.menu_open = false;
             cx.notify();
@@ -3171,6 +3322,21 @@ impl Render for WorkspaceView {
                     })
             })
             .key_context("ScribaWorkspace")
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                this.update_marquee(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_marquee(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_marquee(cx);
+                }),
+            )
             .on_key_down(cx.listener(Self::on_input_key_down))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_toggle_split))
