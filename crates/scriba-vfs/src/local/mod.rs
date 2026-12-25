@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use scriba_core::{
-    BoxFuture, DirStream, FileKind, ScribaUri, VfsEntry, VfsError, VfsProvider, WatchStream,
-    search_match_rank,
+    BoxFuture, DirStream, FileKind, GraphScanNode, GraphSnapshot, ScribaUri, VfsEntry, VfsError,
+    VfsProvider, WatchStream, search_match_rank,
 };
 
 /// Size of the very first streamed directory batch for sub-10ms first paint.
@@ -442,6 +442,136 @@ impl VfsProvider for LocalFsProvider {
 
         rx
     }
+
+    fn scan_graph(
+        &self,
+        root_uri: &ScribaUri,
+        max_depth: usize,
+        max_nodes: usize,
+        show_hidden: bool,
+        include_files: bool,
+    ) -> BoxFuture<'_, Result<Option<GraphSnapshot>, VfsError>> {
+        let root_uri = root_uri.clone();
+        Box::pin(async move {
+            let root_path = require_local_path(&root_uri)?;
+            let max_depth = max_depth.clamp(1, 4);
+            let max_nodes = max_nodes.clamp(16, 400);
+            smol::unblock(move || {
+                let root_entry = entry_from_path(&root_path).unwrap_or_else(|_| {
+                    let name = root_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into());
+                    VfsEntry {
+                        uri: root_uri.clone(),
+                        name,
+                        display_name: None,
+                        kind: FileKind::Directory,
+                        size: 0,
+                        modified: None,
+                        accessed: None,
+                        created: None,
+                        mime_type: None,
+                        icon_name: None,
+                        is_hidden: false,
+                        is_readable: true,
+                        is_writable: false,
+                        unix_mode: None,
+                        symlink_target: None,
+                        trash_orig_path: None,
+                        trash_deleted_at: None,
+                    }
+                });
+
+                let mut nodes = vec![GraphScanNode {
+                    entry: root_entry,
+                    depth: 0,
+                    parent_idx: None,
+                    truncated_children: false,
+                }];
+                let mut queue = VecDeque::new();
+                queue.push_back((0usize, root_path));
+                let mut truncated = false;
+
+                while let Some((parent_idx, dir_path)) = queue.pop_front() {
+                    let parent_depth = nodes[parent_idx].depth;
+                    if parent_depth >= max_depth {
+                        continue;
+                    }
+                    if nodes.len() >= max_nodes {
+                        truncated = true;
+                        break;
+                    }
+                    if parent_depth >= 1 {
+                        let dir_name = nodes[parent_idx].entry.name.as_str();
+                        if should_skip_search_dir(&dir_path, dir_name, show_hidden, "") {
+                            nodes[parent_idx].truncated_children = true;
+                            continue;
+                        }
+                    }
+
+                    let Ok(rd) = fs::read_dir(&dir_path) else {
+                        continue;
+                    };
+                    let mut children: Vec<VfsEntry> = Vec::new();
+                    for item in rd.flatten() {
+                        let Ok(entry) = entry_from_path(&item.path()) else {
+                            continue;
+                        };
+                        if !show_hidden && entry.is_hidden {
+                            continue;
+                        }
+                        if !include_files && !entry.is_dir_like() {
+                            continue;
+                        }
+                        children.push(entry);
+                    }
+
+                    children.sort_by(|a, b| {
+                        b.is_dir_like()
+                            .cmp(&a.is_dir_like())
+                            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                    });
+
+                    let child_cap = if parent_depth == 0 { 96 } else { 24 };
+                    if children.len() > child_cap {
+                        nodes[parent_idx].truncated_children = true;
+                        truncated = true;
+                    }
+
+                    for child in children.into_iter().take(child_cap) {
+                        if nodes.len() >= max_nodes {
+                            nodes[parent_idx].truncated_children = true;
+                            truncated = true;
+                            break;
+                        }
+                        let is_dir = child.is_dir_like();
+                        let child_path = child.uri.to_local_path();
+                        let child_idx = nodes.len();
+                        nodes.push(GraphScanNode {
+                            entry: child,
+                            depth: parent_depth + 1,
+                            parent_idx: Some(parent_idx),
+                            truncated_children: false,
+                        });
+                        if is_dir
+                            && parent_depth + 1 < max_depth
+                            && let Some(p) = child_path
+                        {
+                            queue.push_back((child_idx, p));
+                        }
+                    }
+                }
+
+                Ok(Some(GraphSnapshot {
+                    root_uri,
+                    nodes,
+                    truncated,
+                }))
+            })
+            .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -618,6 +748,72 @@ mod tests {
             let hidden_names: Vec<&str> = found_hidden.iter().map(|e| e.name.as_str()).collect();
             assert!(hidden_names.contains(&"pro_secret.txt"));
             assert!(!hidden_names.contains(&"pro_pkg"));
+        });
+    }
+
+    #[test]
+    fn local_scan_graph_respects_depth_caps_and_folders_only() {
+        smol::block_on(async {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            fs::create_dir_all(root.join("alpha/sub")).unwrap();
+            fs::write(root.join("root.txt"), b"r").unwrap();
+            fs::write(root.join("alpha/nested.txt"), b"n").unwrap();
+            fs::write(root.join("alpha/sub/deep.txt"), b"d").unwrap();
+            fs::write(root.join(".secret"), b"s").unwrap();
+            fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+            fs::write(root.join("node_modules/pkg/index.js"), b"j").unwrap();
+
+            let provider = LocalFsProvider::new();
+            let root_uri = ScribaUri::from_local_path(root);
+
+            // Depth 1 without hidden
+            let snap1 = provider
+                .scan_graph(&root_uri, 1, 100, false, true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(snap1.nodes[0].depth, 0);
+            assert!(snap1.nodes[0].parent_idx.is_none());
+            let names1: Vec<&str> = snap1.nodes.iter().map(|n| n.entry.name.as_str()).collect();
+            assert!(names1.contains(&"alpha"));
+            assert!(names1.contains(&"root.txt"));
+            assert!(!names1.contains(&"nested.txt"));
+            assert!(!names1.contains(&".secret"));
+
+            // Depth 2 with files: finds nested.txt & sub, skips deep.txt & node_modules expansion
+            let snap2 = provider
+                .scan_graph(&root_uri, 2, 100, false, true)
+                .await
+                .unwrap()
+                .unwrap();
+            let names2: Vec<&str> = snap2.nodes.iter().map(|n| n.entry.name.as_str()).collect();
+            assert!(names2.contains(&"alpha"));
+            assert!(names2.contains(&"sub"));
+            assert!(names2.contains(&"nested.txt"));
+            assert!(!names2.contains(&"deep.txt"));
+            assert!(!names2.contains(&"pkg"));
+            let nm_node = snap2
+                .nodes
+                .iter()
+                .find(|n| n.entry.name == "node_modules")
+                .unwrap();
+            assert!(nm_node.truncated_children);
+            for (idx, node) in snap2.nodes.iter().enumerate() {
+                if let Some(p) = node.parent_idx {
+                    assert!(p < idx);
+                    assert_eq!(snap2.nodes[p].depth + 1, node.depth);
+                }
+            }
+
+            // Folders only + show hidden
+            let snap_dirs = provider
+                .scan_graph(&root_uri, 2, 100, true, false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(snap_dirs.nodes.iter().all(|n| n.entry.is_dir_like()));
+            assert!(!snap_dirs.nodes.iter().any(|n| n.entry.name == "root.txt"));
         });
     }
 }

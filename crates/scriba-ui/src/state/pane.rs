@@ -2,6 +2,7 @@ use gpui::{Task, UniformListScrollHandle};
 use scriba_core::ScribaUri;
 
 use crate::state::DirModel;
+use crate::views::graph_view::GraphState;
 
 /// Identifier for either side of the Dual-Pane split view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +33,7 @@ pub enum ViewMode {
     List,
     #[default]
     Grid,
+    Graph,
 }
 
 /// Dimensions derived from the current Grid View zoom level (`0..=5`).
@@ -132,6 +134,7 @@ pub struct TabState {
     pub model: DirModel,
     pub view_mode: ViewMode,
     pub scroll_handle: UniformListScrollHandle,
+    pub graph: GraphState,
 }
 
 impl TabState {
@@ -143,6 +146,7 @@ impl TabState {
             model: DirModel::default(),
             view_mode: ViewMode::Grid,
             scroll_handle: UniformListScrollHandle::new(),
+            graph: GraphState::default(),
         }
     }
 
@@ -165,10 +169,12 @@ pub struct PaneState {
     pub load_gen: u64,
     pub sort_gen: u64,
     pub search_gen: u64,
+    pub graph_gen: u64,
     pub load_task: Option<Task<()>>,
     pub watch_task: Option<Task<()>>,
     pub sort_task: Option<Task<()>>,
     pub search_task: Option<Task<()>>,
+    pub graph_task: Option<Task<()>>,
     /// Newly created item URI to select and scroll into view on the next refresh.
     pub pending_highlight_uri: Option<ScribaUri>,
 }
@@ -182,10 +188,12 @@ impl PaneState {
             load_gen: 0,
             sort_gen: 0,
             search_gen: 0,
+            graph_gen: 0,
             load_task: None,
             watch_task: None,
             sort_task: None,
             search_task: None,
+            graph_task: None,
             pending_highlight_uri: None,
         }
     }
@@ -211,5 +219,10 @@ impl PaneState {
     pub fn next_search_gen(&mut self) -> u64 {
         self.search_gen = self.search_gen.wrapping_add(1);
         self.search_gen
+    }
+
+    pub fn next_graph_gen(&mut self) -> u64 {
+        self.graph_gen = self.graph_gen.wrapping_add(1);
+        self.graph_gen
     }
 }

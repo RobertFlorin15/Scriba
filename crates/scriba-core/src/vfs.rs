@@ -3,6 +3,23 @@ use std::pin::Pin;
 
 use crate::{ScribaUri, VfsEntry, VfsError};
 
+/// Single node captured by `VfsProvider::scan_graph` for Graph View.
+#[derive(Clone, Debug)]
+pub struct GraphScanNode {
+    pub entry: VfsEntry,
+    pub depth: usize,
+    pub parent_idx: Option<usize>,
+    pub truncated_children: bool,
+}
+
+/// Bounded directory tree snapshot returned by `VfsProvider::scan_graph`.
+#[derive(Clone, Debug)]
+pub struct GraphSnapshot {
+    pub root_uri: ScribaUri,
+    pub nodes: Vec<GraphScanNode>,
+    pub truncated: bool,
+}
+
 /// Boxed `Send` future returned by async trait methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -109,5 +126,20 @@ pub trait VfsProvider: Send + Sync {
     ) -> DirStream {
         let (_tx, rx) = async_channel::bounded(1);
         rx
+    }
+
+    /// Scans a bounded BFS directory tree rooted at `root_uri` for Graph View.
+    ///
+    /// Returns `Ok(None)` when the provider does not support recursive graph scanning
+    /// (allowing the UI to synthesize a 1-level graph from already loaded directory entries).
+    fn scan_graph(
+        &self,
+        _root_uri: &ScribaUri,
+        _max_depth: usize,
+        _max_nodes: usize,
+        _show_hidden: bool,
+        _include_files: bool,
+    ) -> BoxFuture<'_, Result<Option<GraphSnapshot>, VfsError>> {
+        Box::pin(async { Ok(None) })
     }
 }

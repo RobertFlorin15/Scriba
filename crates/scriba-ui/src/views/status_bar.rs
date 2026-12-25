@@ -1,6 +1,7 @@
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
 
 use crate::format::{format_size, format_unix_mode};
+use crate::state::ViewMode;
 use crate::theme::STATUS_BAR_HEIGHT_PX;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -12,8 +13,21 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
     let total = tab.model.entries.len();
     let visible = tab.model.visible_indices.len();
 
+    let is_graph = tab.view_mode == ViewMode::Graph;
     let is_filtering = !tab.model.filter.query.trim().is_empty();
-    let count_text = if tab.model.loading {
+    let count_text = if is_graph {
+        if tab.graph.loading {
+            "Scanning graph…".to_string()
+        } else {
+            let n = tab.graph.nodes.len();
+            let e = tab.graph.edges.len();
+            if tab.graph.truncated {
+                format!("{n}+ nodes · {e} edges")
+            } else {
+                format!("{n} nodes · {e} edges")
+            }
+        }
+    } else if tab.model.loading {
         format!("Loading… {visible} items")
     } else if is_filtering {
         if tab.model.searching {
@@ -29,6 +43,26 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
 
     let selection_text = if let Some(msg) = &view.status_message {
         msg.clone()
+    } else if is_graph {
+        if let Some(node) = tab.graph.selected.and_then(|i| tab.graph.nodes.get(i)) {
+            let display_name = if let (Some(root_path), Some(entry_path)) =
+                (tab.uri.to_local_path(), node.entry.uri.to_local_path())
+                && let Ok(rel) = entry_path.strip_prefix(&root_path)
+                && !rel.as_os_str().is_empty()
+            {
+                rel.to_string_lossy().into_owned()
+            } else {
+                node.entry.name.clone()
+            };
+            format!(
+                "{}  {}  {}",
+                display_name,
+                format_size(node.entry.size, node.is_dir),
+                format_unix_mode(node.entry.unix_mode)
+            )
+        } else {
+            format!("{}%", (tab.graph.zoom * 100.0).round() as i32)
+        }
     } else if tab.model.selected_rows.len() > 1 {
         format!("{} items selected", tab.model.selected_rows.len())
     } else if let Some(entry) = tab.model.selected_entry() {
@@ -93,7 +127,11 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
                 .flex_shrink_0()
                 .text_color(t.text_muted)
                 .font_family(mono)
-                .child("Type to filter  Ctrl+P Fuzzy  Ctrl+Shift+P Cmds  Ctrl +/- Zoom  F4 Preview"),
+                .child(if is_graph {
+                    "Scroll Zoom  Drag Pan/Nodes  Double-click Open  Ctrl+1/2/3 Views"
+                } else {
+                    "Type to filter  Ctrl+P Fuzzy  Ctrl+Shift+P Cmds  Ctrl +/- Zoom  F4 Preview"
+                }),
         )
         .into_any_element()
 }

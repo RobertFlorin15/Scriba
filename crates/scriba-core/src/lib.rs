@@ -40,6 +40,6 @@ pub use query::{
 pub use uri::ScribaUri;
 pub use vfs::{
     AuthPrompt, AuthPromptKind, AuthRequest, AuthResponse, BoxFuture, DirChangeEvent, DirStream,
-    VfsProvider, WatchStream,
+    GraphScanNode, GraphSnapshot, VfsProvider, WatchStream,
 };
 pub use volume::{VolumeEvent, VolumeInfo, VolumeKind, VolumeManager};

@@ -208,6 +208,8 @@ pub fn render_pane(
             .text_color(t.danger)
             .child(err.clone())
             .into_any_element()
+    } else if view_mode == ViewMode::Graph {
+        crate::views::graph_view::render_graph(view, pane_id, cx)
     } else if visible_len == 0 && !tab.model.loading {
         div()
             .flex_1()
@@ -226,17 +228,19 @@ pub fn render_pane(
                 "Empty directory"
             })
             .into_any_element()
-    } else if view_mode == ViewMode::Grid {
-        render_grid(
-            pane_id,
-            visible_len,
-            view.grid_columns(),
-            view.grid_zoom(),
-            scroll_handle.clone(),
-            cx,
-        )
     } else {
-        render_list(pane_id, visible_len, scroll_handle.clone(), cx)
+        match view_mode {
+            ViewMode::Grid => render_grid(
+                pane_id,
+                visible_len,
+                view.grid_columns(),
+                view.grid_zoom(),
+                scroll_handle.clone(),
+                cx,
+            ),
+            ViewMode::List => render_list(pane_id, visible_len, scroll_handle.clone(), cx),
+            ViewMode::Graph => unreachable!(),
+        }
     };
 
     let trash_bar = if is_trash {
@@ -325,7 +329,9 @@ pub fn render_pane(
                 } else {
                     false
                 };
-                this.begin_marquee(pane_id, ev.position, additive);
+                if this.pane_state(pane_id).tab().view_mode != ViewMode::Graph {
+                    this.begin_marquee(pane_id, ev.position, additive);
+                }
                 if cleared || pane_changed || deselected {
                     cx.notify();
                 }
@@ -500,6 +506,7 @@ pub fn compute_marquee_hits(
                 }
             }
         }
+        ViewMode::Graph => {}
     }
     hits
 }

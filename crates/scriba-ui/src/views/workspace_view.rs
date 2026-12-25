@@ -23,9 +23,9 @@ use crate::AppServices;
 use crate::config::{ScribaConfig, ThemeMode};
 use crate::icons::{
     ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG,
-    ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG, ICON_GRID_SVG, ICON_LIST_SVG, ICON_MENU_SVG,
-    ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG, ICON_STAR_SVG,
-    ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG,
+    ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG, ICON_GRAPH_SVG, ICON_GRID_SVG, ICON_LIST_SVG,
+    ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG,
+    ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG,
     render_mono_svg,
 };
 use crate::keymap::{
@@ -34,8 +34,8 @@ use crate::keymap::{
     GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveLeft, MoveRight, MoveUp, NewFolder, NewTab,
     NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenSelected, OpenWithModal, PageDown, PageUp,
     PasteHere, PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown,
-    SelectLeft, SelectRight, SelectUp, SetViewGrid, SetViewList, SortByModified, SortByName,
-    SortBySize, StartFilter, ToggleGitPanel, ToggleHidden, TogglePreview, ToggleSelect,
+    SelectLeft, SelectRight, SelectUp, SetViewGraph, SetViewGrid, SetViewList, SortByModified,
+    SortByName, SortBySize, StartFilter, ToggleGitPanel, ToggleHidden, TogglePreview, ToggleSelect,
     ToggleSidebar, ToggleSplitPane, TrashSelected,
 };
 use crate::state::{
@@ -48,6 +48,7 @@ use crate::views::command_palette::{
 };
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel, simple_tooltip};
+use crate::views::graph_view::{GraphDragMode, build_fallback_snapshot, build_graph_layout};
 use crate::views::ops_ui::{
     render_auth_modal, render_clone_modal, render_conflict_modal, render_gdrive_login_modal,
     render_github_login_modal,
@@ -671,13 +672,27 @@ impl WorkspaceView {
         if !self.preview_visible {
             return;
         }
-        let Some(entry) = self
-            .active_pane_state()
-            .tab()
-            .model
-            .selected_entry()
-            .cloned()
-        else {
+        let tab = self.active_pane_state().tab();
+        let entry = if tab.view_mode == ViewMode::Graph {
+            tab.graph
+                .selected
+                .and_then(|idx| tab.graph.nodes.get(idx))
+                .map(|n| n.entry.clone())
+        } else {
+            tab.model.selected_entry().cloned()
+        };
+        self.refresh_preview_for_entry(entry, cx);
+    }
+
+    pub fn refresh_preview_for_entry(
+        &mut self,
+        entry: Option<VfsEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preview_visible {
+            return;
+        }
+        let Some(entry) = entry else {
             self.preview_state = None;
             return;
         };
@@ -793,6 +808,7 @@ impl WorkspaceView {
             PaletteCommandId::ThemePaperLight => self.set_theme(ThemeMode::PaperLight, cx),
             PaletteCommandId::ViewList => self.on_set_view_list(&SetViewList, w, cx),
             PaletteCommandId::ViewGrid => self.on_set_view_grid(&SetViewGrid, w, cx),
+            PaletteCommandId::ViewGraph => self.on_set_view_graph(&SetViewGraph, w, cx),
             PaletteCommandId::GridZoomIn => self.adjust_grid_zoom(1, cx),
             PaletteCommandId::GridZoomOut => self.adjust_grid_zoom(-1, cx),
             PaletteCommandId::GridZoomReset => self.reset_grid_zoom(cx),
@@ -2347,17 +2363,23 @@ impl WorkspaceView {
             }
 
             let _ = this.update(cx, |view, cx| {
-                let pane = view.pane_state_mut(pane_id);
-                if pane.load_gen != load_gen {
-                    return;
-                }
-                pane.tab_mut().model.loading = false;
+                let is_graph = {
+                    let pane = view.pane_state_mut(pane_id);
+                    if pane.load_gen != load_gen {
+                        return;
+                    }
+                    pane.tab_mut().model.loading = false;
+                    pane.tab().view_mode == ViewMode::Graph
+                };
                 view.schedule_sort_preserving(
                     pane_id,
                     prev_selected_uris.clone(),
                     prev_selected.clone(),
                     cx,
                 );
+                if is_graph {
+                    view.refresh_graph_for_pane(pane_id, cx);
+                }
                 cx.notify();
             });
         });
@@ -2393,6 +2415,9 @@ impl WorkspaceView {
             }
             self.refresh_git_state(cx);
             self.refresh_github_repo_meta(cx);
+        }
+        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
+            self.refresh_graph_for_pane(pane_id, cx);
         }
         cx.notify();
     }
@@ -2720,15 +2745,31 @@ impl WorkspaceView {
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let entry = self
-            .pane_state(pane_id)
-            .tab()
-            .model
-            .selected_entry()
-            .cloned();
+        let tab = self.pane_state(pane_id).tab();
+        if tab.view_mode == ViewMode::Graph {
+            let Some(idx) = tab.graph.selected else {
+                return;
+            };
+            let Some(node) = tab.graph.nodes.get(idx).cloned() else {
+                return;
+            };
+            if node.depth == 0 {
+                if let Some(parent) = tab.uri.parent() {
+                    self.navigate_pane(pane_id, parent, true, cx);
+                }
+                return;
+            }
+            self.open_entry(pane_id, node.entry, cx);
+            return;
+        }
+        let entry = tab.model.selected_entry().cloned();
         let Some(entry) = entry else {
             return;
         };
+        self.open_entry(pane_id, entry, cx);
+    }
+
+    pub fn open_entry(&mut self, pane_id: PaneId, entry: VfsEntry, cx: &mut Context<Self>) {
         if entry.is_dir_like() {
             self.navigate_pane(pane_id, entry.uri, true, cx);
         } else if entry.uri.scheme() == "file" && is_archive_filename(&entry.name) {
@@ -3956,6 +3997,9 @@ impl WorkspaceView {
         } else {
             self.schedule_sort(pane_id, None, cx);
         }
+        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
+            self.refresh_graph_for_pane(pane_id, cx);
+        }
     }
 
     fn on_toggle_split(&mut self, _: &ToggleSplitPane, _: &mut Window, cx: &mut Context<Self>) {
@@ -4061,21 +4105,39 @@ impl WorkspaceView {
     }
 
     fn on_next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.pane_state_mut(self.active_pane);
-        if pane.tabs.len() > 1 {
+        let pane_id = self.active_pane;
+        let need_graph = {
+            let pane = self.pane_state_mut(pane_id);
+            if pane.tabs.len() <= 1 {
+                return;
+            }
             pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
-            self.clear_path_edit();
-            cx.notify();
+            let tab = pane.tab();
+            tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri)
+        };
+        self.clear_path_edit();
+        if need_graph {
+            self.refresh_graph_for_pane(pane_id, cx);
         }
+        cx.notify();
     }
 
     fn on_prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
-        let pane = self.pane_state_mut(self.active_pane);
-        if pane.tabs.len() > 1 {
+        let pane_id = self.active_pane;
+        let need_graph = {
+            let pane = self.pane_state_mut(pane_id);
+            if pane.tabs.len() <= 1 {
+                return;
+            }
             pane.active_tab = (pane.active_tab + pane.tabs.len() - 1) % pane.tabs.len();
-            self.clear_path_edit();
-            cx.notify();
+            let tab = pane.tab();
+            tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri)
+        };
+        self.clear_path_edit();
+        if need_graph {
+            self.refresh_graph_for_pane(pane_id, cx);
         }
+        cx.notify();
     }
 
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
@@ -4153,14 +4215,25 @@ impl WorkspaceView {
                 self.cut_uris.clear();
             }
             let pane_id = self.active_pane;
-            let had_selection = self.pane_state(pane_id).tab().model.has_selection();
-            if had_selection {
-                self.pane_state_mut(pane_id)
-                    .tab_mut()
-                    .model
-                    .clear_selection();
-                self.refresh_preview(cx);
-            }
+            let is_graph = self.pane_state(pane_id).tab().view_mode == ViewMode::Graph;
+            let had_selection = if is_graph {
+                let g = &mut self.pane_state_mut(pane_id).tab_mut().graph;
+                let had = g.selected.take().is_some();
+                if had {
+                    self.refresh_preview_for_entry(None, cx);
+                }
+                had
+            } else {
+                let had = self.pane_state(pane_id).tab().model.has_selection();
+                if had {
+                    self.pane_state_mut(pane_id)
+                        .tab_mut()
+                        .model
+                        .clear_selection();
+                    self.refresh_preview(cx);
+                }
+                had
+            };
             if had_selection || had_cut {
                 cx.notify();
             }
@@ -4420,16 +4493,316 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn on_set_view_graph(&mut self, _: &SetViewGraph, _: &mut Window, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let need_scan = {
+            let tab = self.pane_state_mut(pane_id).tab_mut();
+            tab.view_mode = ViewMode::Graph;
+            tab.graph.root_uri.as_ref() != Some(&tab.uri) || tab.graph.nodes.is_empty()
+        };
+        if need_scan {
+            self.refresh_graph_for_pane(pane_id, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_graph_for_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let (uri, show_hidden, max_depth, include_files, fallback_entries, graph_gen) = {
+            let pane = self.pane_state_mut(pane_id);
+            let graph_gen = pane.next_graph_gen();
+            let tab = pane.tab_mut();
+            tab.graph.loading = true;
+            tab.graph.drag = None;
+            (
+                tab.uri.clone(),
+                tab.model.filter.show_hidden,
+                tab.graph.max_depth,
+                tab.graph.include_files,
+                tab.model.entries.clone(),
+                graph_gen,
+            )
+        };
+        let vfs = self.services.vfs.clone();
+        let bg = cx.background_executor().clone();
+        let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = vfs
+                .scan_graph(&uri, max_depth, 220, show_hidden, include_files)
+                .await;
+            let (snapshot, is_fallback) = match res {
+                Ok(Some(snap)) => (snap, false),
+                Ok(None) | Err(_) => (
+                    build_fallback_snapshot(&uri, &fallback_entries, show_hidden, include_files),
+                    true,
+                ),
+            };
+            let truncated = snapshot.truncated;
+            let (nodes, edges) = bg.spawn(async move { build_graph_layout(snapshot) }).await;
+            let _ = this.update(cx, |view, cx| {
+                let pane = view.pane_state_mut(pane_id);
+                if pane.graph_gen != graph_gen {
+                    return;
+                }
+                let tab = pane.tab_mut();
+                tab.graph.root_uri = Some(uri);
+                tab.graph.nodes = nodes;
+                tab.graph.edges = edges;
+                tab.graph.truncated = truncated;
+                tab.graph.loading = false;
+                tab.graph.hovered = None;
+                tab.graph.selected = None;
+                tab.graph.drag = None;
+                tab.graph.fit_to_view();
+                if is_fallback && tab.model.loading {
+                    tab.graph.loading = true;
+                }
+                cx.notify();
+            });
+        });
+        self.pane_state_mut(pane_id).graph_task = Some(task);
+        cx.notify();
+    }
+
+    pub fn set_graph_depth(&mut self, pane_id: PaneId, depth: usize, cx: &mut Context<Self>) {
+        let depth = depth.clamp(1, 3);
+        let tab = self.pane_state_mut(pane_id).tab_mut();
+        if tab.graph.max_depth != depth {
+            tab.graph.max_depth = depth;
+            self.refresh_graph_for_pane(pane_id, cx);
+        }
+    }
+
+    pub fn toggle_graph_files(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let tab = self.pane_state_mut(pane_id).tab_mut();
+        tab.graph.include_files = !tab.graph.include_files;
+        self.refresh_graph_for_pane(pane_id, cx);
+    }
+
+    pub fn zoom_graph(
+        &mut self,
+        pane_id: PaneId,
+        factor: f32,
+        cursor_window: Option<gpui::Point<gpui::Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.pane_state_mut(pane_id).tab_mut();
+        let local_cursor = cursor_window.and_then(|pt| {
+            let b = tab.graph.last_bounds.get()?;
+            Some((
+                f32::from(pt.x) - f32::from(b.origin.x),
+                f32::from(pt.y) - f32::from(b.origin.y),
+            ))
+        });
+        tab.graph.zoom_at(factor, local_cursor);
+        cx.notify();
+    }
+
+    pub fn fit_graph_view(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        self.pane_state_mut(pane_id).tab_mut().graph.fit_to_view();
+        cx.notify();
+    }
+
+    pub fn on_graph_mouse_down(
+        &mut self,
+        pane_id: PaneId,
+        ev: &gpui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let action = {
+            let tab = self.pane_state_mut(pane_id).tab_mut();
+            let g = &mut tab.graph;
+            let Some(b) = g.last_bounds.get() else {
+                return;
+            };
+            let vw = f32::from(b.size.width);
+            let vh = f32::from(b.size.height);
+            let local_x = f32::from(ev.position.x) - f32::from(b.origin.x);
+            let local_y = f32::from(ev.position.y) - f32::from(b.origin.y);
+            let hit = g.hit_test(local_x, local_y, vw, vh);
+            if ev.click_count >= 2
+                && let Some(idx) = hit
+                && let Some(node) = g.nodes.get(idx).cloned()
+            {
+                Some((node, tab.uri.clone()))
+            } else {
+                if let Some(idx) = hit
+                    && let Some(node) = g.nodes.get(idx)
+                {
+                    g.drag = Some(GraphDragMode::Node {
+                        idx,
+                        start_screen: (local_x, local_y),
+                        start_world: (node.x, node.y),
+                        moved: false,
+                    });
+                } else {
+                    g.drag = Some(GraphDragMode::Pan {
+                        start_screen: (local_x, local_y),
+                        start_pan: (g.pan_x, g.pan_y),
+                        moved: false,
+                    });
+                }
+                None
+            }
+        };
+
+        if let Some((node, cur_uri)) = action {
+            if node.depth == 0 {
+                if let Some(parent) = cur_uri.parent() {
+                    self.navigate_pane(pane_id, parent, true, cx);
+                }
+            } else {
+                self.open_entry(pane_id, node.entry, cx);
+            }
+        }
+    }
+
+    pub fn on_graph_mouse_move(
+        &mut self,
+        pane_id: PaneId,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let g = &mut self.pane_state_mut(pane_id).tab_mut().graph;
+        if g.drag.is_some() {
+            return;
+        }
+        let Some(b) = g.last_bounds.get() else {
+            return;
+        };
+        let vw = f32::from(b.size.width);
+        let vh = f32::from(b.size.height);
+        let local_x = f32::from(ev.position.x) - f32::from(b.origin.x);
+        let local_y = f32::from(ev.position.y) - f32::from(b.origin.y);
+        let hit = g.hit_test(local_x, local_y, vw, vh);
+        if hit != g.hovered {
+            g.hovered = hit;
+            cx.notify();
+        }
+    }
+
+    pub fn update_graph_drag(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let g = &mut self.pane_state_mut(pane_id).tab_mut().graph;
+        if g.drag.is_none() {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_graph_drag(cx);
+            return;
+        }
+        let Some(b) = g.last_bounds.get() else {
+            return;
+        };
+        let local_x = f32::from(ev.position.x) - f32::from(b.origin.x);
+        let local_y = f32::from(ev.position.y) - f32::from(b.origin.y);
+        let zoom = g.zoom.max(0.01);
+
+        if let Some(drag) = &mut g.drag {
+            match drag {
+                GraphDragMode::Pan {
+                    start_screen,
+                    start_pan,
+                    moved,
+                } => {
+                    let dx = local_x - start_screen.0;
+                    let dy = local_y - start_screen.1;
+                    if dx * dx + dy * dy >= 16.0 {
+                        *moved = true;
+                    }
+                    if *moved {
+                        g.pan_x = start_pan.0 - dx / zoom;
+                        g.pan_y = start_pan.1 - dy / zoom;
+                        cx.notify();
+                    }
+                }
+                GraphDragMode::Node {
+                    idx,
+                    start_screen,
+                    start_world,
+                    moved,
+                } => {
+                    let dx = local_x - start_screen.0;
+                    let dy = local_y - start_screen.1;
+                    if dx * dx + dy * dy >= 16.0 {
+                        *moved = true;
+                    }
+                    let node_idx = *idx;
+                    let nx = start_world.0 + dx / zoom;
+                    let ny = start_world.1 + dy / zoom;
+                    if *moved
+                        && let Some(node) = g.nodes.get_mut(node_idx)
+                    {
+                        node.x = nx;
+                        node.y = ny;
+                        node.pinned = true;
+                        g.hovered = Some(node_idx);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn finish_graph_drag(&mut self, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let click_result = {
+            let tab = self.pane_state_mut(pane_id).tab_mut();
+            let Some(drag) = tab.graph.drag.take() else {
+                return;
+            };
+            match drag {
+                GraphDragMode::Node { idx, moved: false, .. } => {
+                    tab.graph.selected = Some(idx);
+                    if let Some(node) = tab.graph.nodes.get(idx).cloned() {
+                        if node.depth == 1 {
+                            tab.model.select_uris(
+                                std::slice::from_ref(&node.entry.uri),
+                                Some(&node.entry.uri),
+                            );
+                        }
+                        Some(Some(node.entry))
+                    } else {
+                        Some(None)
+                    }
+                }
+                GraphDragMode::Pan { moved: false, .. } => {
+                    tab.graph.selected = None;
+                    tab.model.clear_selection();
+                    Some(None)
+                }
+                _ => None,
+            }
+        };
+        if let Some(entry_opt) = click_result {
+            self.refresh_preview_for_entry(entry_opt, cx);
+            cx.notify();
+        }
+    }
+
     fn on_grid_zoom_in(&mut self, _: &GridZoomIn, _: &mut Window, cx: &mut Context<Self>) {
-        self.adjust_grid_zoom(1, cx);
+        let pane_id = self.active_pane;
+        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
+            self.zoom_graph(pane_id, 1.2, None, cx);
+        } else {
+            self.adjust_grid_zoom(1, cx);
+        }
     }
 
     fn on_grid_zoom_out(&mut self, _: &GridZoomOut, _: &mut Window, cx: &mut Context<Self>) {
-        self.adjust_grid_zoom(-1, cx);
+        let pane_id = self.active_pane;
+        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
+            self.zoom_graph(pane_id, 1.0 / 1.2, None, cx);
+        } else {
+            self.adjust_grid_zoom(-1, cx);
+        }
     }
 
     fn on_grid_zoom_reset(&mut self, _: &GridZoomReset, _: &mut Window, cx: &mut Context<Self>) {
-        self.reset_grid_zoom(cx);
+        let pane_id = self.active_pane;
+        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
+            self.fit_graph_view(pane_id, cx);
+        } else {
+            self.reset_grid_zoom(cx);
+        }
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
@@ -4880,6 +5253,35 @@ impl WorkspaceView {
                                             t.text_secondary
                                         },
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-view-graph")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(view_mode == ViewMode::Graph, |el| {
+                                        el.bg(t.bg_selected)
+                                    })
+                                    .when(view_mode != ViewMode::Graph, |el| {
+                                        el.hover(|s| s.bg(t.bg_hover))
+                                    })
+                                    .on_click(cx.listener(|this, _ev, w, cx| {
+                                        this.on_set_view_graph(&SetViewGraph, w, cx);
+                                    }))
+                                    .child(render_mono_svg(
+                                        ICON_GRAPH_SVG,
+                                        13.0,
+                                        if view_mode == ViewMode::Graph {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        },
+                                    )),
                             ),
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(t.border))
@@ -5073,7 +5475,16 @@ impl WorkspaceView {
                     })
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.clear_path_edit();
-                        this.pane_state_mut(pane_id).active_tab = ix;
+                        let need_graph = {
+                            let pane = this.pane_state_mut(pane_id);
+                            pane.active_tab = ix;
+                            let tab = pane.tab();
+                            tab.view_mode == ViewMode::Graph
+                                && tab.graph.root_uri.as_ref() != Some(&tab.uri)
+                        };
+                        if need_graph {
+                            this.refresh_graph_for_pane(pane_id, cx);
+                        }
                         cx.notify();
                     }))
                     .child(div().min_w_0().truncate().child(title))
@@ -6126,17 +6537,20 @@ impl Render for WorkspaceView {
             .bg(transparent_black())
             .key_context("ScribaWorkspace")
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                this.update_graph_drag(ev, cx);
                 this.update_marquee(ev, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_graph_drag(cx);
                     this.finish_marquee(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_graph_drag(cx);
                     this.finish_marquee(cx);
                 }),
             )
@@ -6166,6 +6580,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_pin_bookmark))
             .on_action(cx.listener(Self::on_set_view_list))
             .on_action(cx.listener(Self::on_set_view_grid))
+            .on_action(cx.listener(Self::on_set_view_graph))
             .on_action(cx.listener(Self::on_grid_zoom_in))
             .on_action(cx.listener(Self::on_grid_zoom_out))
             .on_action(cx.listener(Self::on_grid_zoom_reset))

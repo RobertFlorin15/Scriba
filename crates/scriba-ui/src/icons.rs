@@ -142,6 +142,13 @@ pub const ICON_LIST_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vie
   <path d="M5.75 4H13.5M5.75 8H13.5M5.75 12H13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
 </svg>"#;
 
+pub const ICON_GRAPH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M5.4 5.2L10.6 4.0M5.2 6.8L9.6 11.1M11.6 5.6L10.9 10.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+  <circle cx="3.8" cy="5.6" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+  <circle cx="12.2" cy="3.8" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+  <circle cx="10.6" cy="12.0" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+</svg>"#;
+
 pub const ICON_SIDEBAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <rect x="2" y="2.5" width="12" height="11" rx="1.6" stroke="currentColor" stroke-width="1.3"/>
   <path d="M6 2.5V13.5" stroke="currentColor" stroke-width="1.3"/>

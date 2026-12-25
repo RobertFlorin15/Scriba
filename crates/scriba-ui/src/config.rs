@@ -25,6 +25,7 @@ pub enum ConfigViewMode {
     List,
     #[default]
     Grid,
+    Graph,
 }
 
 impl From<ConfigViewMode> for ViewMode {
@@ -32,6 +33,7 @@ impl From<ConfigViewMode> for ViewMode {
         match value {
             ConfigViewMode::List => Self::List,
             ConfigViewMode::Grid => Self::Grid,
+            ConfigViewMode::Graph => Self::Graph,
         }
     }
 }
@@ -128,5 +130,9 @@ default_view = "list"
             let c: ScribaConfig = toml::from_str(&format!("theme_mode = \"{raw}\"\n")).unwrap();
             assert_eq!(c.theme_mode, expected, "failed for {raw}");
         }
+
+        let g: ScribaConfig = toml::from_str("default_view = \"graph\"\n").unwrap();
+        assert_eq!(g.default_view, ConfigViewMode::Graph);
+        assert_eq!(ViewMode::from(g.default_view), ViewMode::Graph);
     }
 }
