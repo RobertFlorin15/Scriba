@@ -9,8 +9,8 @@ use scriba_core::{
 
 use crate::format::{format_modified, format_size, format_unix_mode};
 use crate::icons::{
-    ICON_EXTERNAL_LINK_SVG, ICON_GITHUB_SVG, ICON_STAR_FILLED_SVG, ICON_STAR_SVG,
-    render_entry_icon, render_mono_svg,
+    ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GITHUB_SVG, ICON_STAR_FILLED_SVG,
+    ICON_STAR_SVG, render_entry_icon, render_mono_svg,
 };
 use crate::state::{GridZoomMetrics, InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
@@ -170,8 +170,10 @@ pub fn render_pane(
             .justify_center()
             .text_xs()
             .text_color(t.text_muted)
-            .child(if !tab.model.filter.query.is_empty() {
-                "No entries match filter"
+            .child(if tab.model.searching {
+                "Searching subfolders…"
+            } else if !tab.model.filter.query.is_empty() {
+                "No results found"
             } else if is_trash {
                 "Trash is empty"
             } else {
@@ -326,6 +328,52 @@ pub fn render_pane(
                 .w_full()
                 .overflow_hidden()
                 .child(list_body)
+                .when(tab.model.searching, |el| {
+                    el.child(
+                        div()
+                            .id("pane-searching-pill")
+                            .absolute()
+                            .right(px(14.0))
+                            .bottom(px(12.0))
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(t.bg_panel)
+                            .border_1()
+                            .border_color(t.border)
+                            .shadow_md()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(t.text_secondary)
+                            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(t.accent))
+                            .child("Searching…")
+                            .child(
+                                div()
+                                    .id("pane-searching-stop")
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev, _w, cx| {
+                                            this.stop_recursive_search(pane_id, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(render_mono_svg(ICON_CLOSE_SM_SVG, 11.0, t.text_muted)),
+                            ),
+                    )
+                })
                 .when_some(marquee_overlay, |el, ov| el.child(ov)),
         )
         .into_any_element()

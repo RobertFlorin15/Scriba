@@ -16,7 +16,7 @@ use scriba_core::{
     ConflictRequest, ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand,
     FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress, OpState,
     PortalAppearance, PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs,
-    VfsEntry, VolumeInfo, compute_visible_indices, is_archive_filename,
+    VfsEntry, VolumeInfo, compute_search_indices, is_archive_filename,
 };
 
 use crate::AppServices;
@@ -1970,6 +1970,8 @@ impl WorkspaceView {
             let next_gen = pane.next_load_gen();
             if dir_changed {
                 pane.pending_highlight_uri = None;
+                pane.next_search_gen();
+                pane.search_task = None;
             }
             let tab = pane.tab_mut();
             if dir_changed {
@@ -1981,6 +1983,7 @@ impl WorkspaceView {
                     tab.uri = uri.clone();
                 }
                 tab.model.filter.query.clear();
+                tab.model.clear_search_results();
                 tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             } else {
                 tab.uri = uri.clone();
@@ -2086,6 +2089,102 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Cancels any active recursive subfolder search on `pane_id`.
+    pub fn stop_recursive_search(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let pane = self.pane_state_mut(pane_id);
+        pane.next_search_gen();
+        pane.search_task = None;
+        pane.tab_mut().model.searching = false;
+        cx.notify();
+    }
+
+    /// Updates the live search query: filters the current folder immediately (0ms),
+    /// then streams recursive subfolder matches asynchronously on local mounts.
+    pub fn update_filter_query(
+        &mut self,
+        pane_id: PaneId,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (root_uri, show_hidden, is_empty) = {
+            let pane = self.pane_state_mut(pane_id);
+            pane.next_search_gen();
+            pane.search_task = None;
+            let tab = pane.tab_mut();
+            tab.model.filter.query = query.clone();
+            tab.model.clear_search_results();
+            (
+                tab.uri.clone(),
+                tab.model.filter.show_hidden,
+                query.trim().is_empty(),
+            )
+        };
+
+        self.schedule_sort_inner(pane_id, Vec::new(), None, true, cx);
+
+        if is_empty || !root_uri.is_local_file() {
+            cx.notify();
+            return;
+        }
+
+        let search_gen = {
+            let pane = self.pane_state_mut(pane_id);
+            pane.tab_mut().model.searching = true;
+            pane.next_search_gen()
+        };
+        cx.notify();
+
+        let vfs = self.services.vfs.clone();
+        let search_uri = root_uri.clone();
+        let search_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(90))
+                .await;
+
+            let still_active = this
+                .update(cx, |view, _cx| {
+                    let pane = view.pane_state(pane_id);
+                    pane.search_gen == search_gen && pane.tab().uri == search_uri
+                })
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
+
+            let rx = vfs.search_recursive(&search_uri, &query, show_hidden);
+            let mut accum = Vec::new();
+            while let Ok(batch_res) = rx.recv().await {
+                if let Ok(batch) = batch_res {
+                    accum.extend(batch);
+                    let snapshot = Arc::new(accum.clone());
+                    let ok = this.update(cx, |view, cx| {
+                        let pane = view.pane_state_mut(pane_id);
+                        if pane.search_gen != search_gen || pane.tab().uri != search_uri {
+                            return;
+                        }
+                        let keep = pane.tab().model.selected_uri();
+                        pane.tab_mut().model.search_entries = snapshot;
+                        view.schedule_sort_inner(pane_id, Vec::new(), keep, false, cx);
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        return;
+                    }
+                }
+            }
+
+            let _ = this.update(cx, |view, cx| {
+                let pane = view.pane_state_mut(pane_id);
+                if pane.search_gen == search_gen && pane.tab().uri == search_uri {
+                    pane.tab_mut().model.searching = false;
+                    cx.notify();
+                }
+            });
+        });
+
+        self.pane_state_mut(pane_id).search_task = Some(search_task);
+    }
+
     /// Recomputes `visible_indices` on GPUI's `BackgroundExecutor`.
     pub fn schedule_sort(
         &mut self,
@@ -2093,7 +2192,7 @@ impl WorkspaceView {
         preserve_uri: Option<ScribaUri>,
         cx: &mut Context<Self>,
     ) {
-        self.schedule_sort_preserving(pane_id, Vec::new(), preserve_uri, cx);
+        self.schedule_sort_inner(pane_id, Vec::new(), preserve_uri, true, cx);
     }
 
     fn schedule_sort_preserving(
@@ -2103,13 +2202,27 @@ impl WorkspaceView {
         preserve_primary: Option<ScribaUri>,
         cx: &mut Context<Self>,
     ) {
-        let (sort_gen, entries, sort, filter) = {
+        self.schedule_sort_inner(pane_id, preserve_uris, preserve_primary, true, cx);
+    }
+
+    fn schedule_sort_inner(
+        &mut self,
+        pane_id: PaneId,
+        preserve_uris: Vec<ScribaUri>,
+        preserve_primary: Option<ScribaUri>,
+        scroll_to_top_on_filter: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (sort_gen, entries, search_entries, root_uri, sort, filter) = {
             let pane = self.pane_state_mut(pane_id);
             let sort_gen = pane.next_sort_gen();
-            let model = &pane.tab().model;
+            let tab = pane.tab();
+            let model = &tab.model;
             (
                 sort_gen,
                 model.entries.clone(),
+                model.search_entries.clone(),
+                tab.uri.clone(),
                 model.sort,
                 model.filter.clone(),
             )
@@ -2118,7 +2231,9 @@ impl WorkspaceView {
         let bg = cx.background_executor().clone();
         let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let indices = bg
-                .spawn(async move { compute_visible_indices(&entries, &sort, &filter) })
+                .spawn(async move {
+                    compute_search_indices(&entries, &search_entries, &root_uri, &sort, &filter)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 let cols = view.grid_columns();
@@ -2138,8 +2253,7 @@ impl WorkspaceView {
                         let preserved_visible = preserve_primary.as_ref().is_some_and(|uri| {
                             tab.model.visible_indices.iter().any(|&ix| {
                                 tab.model
-                                    .entries
-                                    .get(ix)
+                                    .entry_by_visible_ix(ix)
                                     .is_some_and(|entry| &entry.uri == uri)
                             })
                         });
@@ -2152,7 +2266,9 @@ impl WorkspaceView {
                         } else {
                             tab.model.clear_selection();
                         }
-                        tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                        if scroll_to_top_on_filter {
+                            tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                        }
                     } else if !preserve_uris.is_empty() {
                         tab.model
                             .select_uris(&preserve_uris, preserve_primary.as_ref());
@@ -2277,7 +2393,10 @@ impl WorkspaceView {
             );
             return;
         }
-        let dest = self.active_pane_state().tab().uri.clone();
+        let dest = entry
+            .uri
+            .parent()
+            .unwrap_or_else(|| self.active_pane_state().tab().uri.clone());
         self.services.ops.enqueue(FileOperation::ExtractArchive {
             archive: entry.uri.clone(),
             destination_dir: dest,
@@ -3050,13 +3169,7 @@ impl WorkspaceView {
                 {
                     let q = ch.clone();
                     self.input_mode = InputMode::Filter { buffer: q.clone() };
-                    self.pane_state_mut(self.active_pane)
-                        .tab_mut()
-                        .model
-                        .filter
-                        .query = q;
-                    self.schedule_sort(self.active_pane, None, cx);
-                    cx.notify();
+                    self.update_filter_query(self.active_pane, q, cx);
                     cx.stop_propagation();
                 }
             }
@@ -3074,13 +3187,7 @@ impl WorkspaceView {
                     return;
                 }
                 if matches!(self.input_mode, InputMode::Filter { .. }) {
-                    self.pane_state_mut(self.active_pane)
-                        .tab_mut()
-                        .model
-                        .filter
-                        .query
-                        .clear();
-                    self.schedule_sort(self.active_pane, None, cx);
+                    self.update_filter_query(self.active_pane, String::new(), cx);
                 }
                 self.input_mode = InputMode::None;
                 cx.notify();
@@ -3122,15 +3229,10 @@ impl WorkspaceView {
                     if let InputMode::Filter { buffer } = &self.input_mode {
                         let q = buffer.clone();
                         let empty = q.is_empty();
-                        self.pane_state_mut(self.active_pane)
-                            .tab_mut()
-                            .model
-                            .filter
-                            .query = q;
                         if empty {
                             self.input_mode = InputMode::None;
                         }
-                        self.schedule_sort(self.active_pane, None, cx);
+                        self.update_filter_query(self.active_pane, q, cx);
                     }
                     cx.notify();
                 }
@@ -3140,14 +3242,8 @@ impl WorkspaceView {
                 if let Some(buf) = self.input_mode.buffer_mut() {
                     buf.clear();
                     if matches!(self.input_mode, InputMode::Filter { .. }) {
-                        self.pane_state_mut(self.active_pane)
-                            .tab_mut()
-                            .model
-                            .filter
-                            .query
-                            .clear();
                         self.input_mode = InputMode::None;
-                        self.schedule_sort(self.active_pane, None, cx);
+                        self.update_filter_query(self.active_pane, String::new(), cx);
                     }
                     cx.notify();
                 }
@@ -3164,12 +3260,7 @@ impl WorkspaceView {
                         buf.push_str(ch);
                         if let InputMode::Filter { buffer } = &self.input_mode {
                             let q = buffer.clone();
-                            self.pane_state_mut(self.active_pane)
-                                .tab_mut()
-                                .model
-                                .filter
-                                .query = q;
-                            self.schedule_sort(self.active_pane, None, cx);
+                            self.update_filter_query(self.active_pane, q, cx);
                         }
                         cx.notify();
                     }
@@ -3335,7 +3426,12 @@ impl WorkspaceView {
         } else {
             "Hiding dotfiles".into()
         });
-        self.schedule_sort(pane_id, None, cx);
+        let q = self.pane_state(pane_id).tab().model.filter.query.clone();
+        if !q.trim().is_empty() {
+            self.update_filter_query(pane_id, q, cx);
+        } else {
+            self.schedule_sort(pane_id, None, cx);
+        }
     }
 
     fn on_toggle_split(&mut self, _: &ToggleSplitPane, _: &mut Window, cx: &mut Context<Self>) {
@@ -3517,25 +3613,12 @@ impl WorkspaceView {
             self.answer_conflict(ConflictResolution::CancelAll, false, cx);
         } else if matches!(self.input_mode, InputMode::Filter { .. }) {
             self.input_mode = InputMode::None;
-            self.pane_state_mut(self.active_pane)
-                .tab_mut()
-                .model
-                .filter
-                .query
-                .clear();
-            self.schedule_sort(self.active_pane, None, cx);
-            cx.notify();
+            self.update_filter_query(self.active_pane, String::new(), cx);
         } else if self.input_mode.is_active() {
             self.input_mode = InputMode::None;
             cx.notify();
         } else if !self.active_pane_state().tab().model.filter.query.is_empty() {
-            self.pane_state_mut(self.active_pane)
-                .tab_mut()
-                .model
-                .filter
-                .query
-                .clear();
-            self.schedule_sort(self.active_pane, None, cx);
+            self.update_filter_query(self.active_pane, String::new(), cx);
         } else {
             let had_cut = !self.cut_uris.is_empty();
             if had_cut {
@@ -3815,7 +3898,11 @@ impl WorkspaceView {
                         .text_size(px(11.0))
                         .font_family(mono)
                         .text_color(t.text_muted)
-                        .child(format!("{match_count}")),
+                        .child(if tab.model.searching {
+                            format!("{match_count}+")
+                        } else {
+                            format!("{match_count}")
+                        }),
                 )
                 .child(
                     div()
@@ -3835,9 +3922,7 @@ impl WorkspaceView {
                                 window.focus(&this.focus_handle, cx);
                                 this.input_mode = InputMode::None;
                                 let p = this.active_pane;
-                                this.pane_state_mut(p).tab_mut().model.filter.query.clear();
-                                this.schedule_sort(p, None, cx);
-                                cx.notify();
+                                this.update_filter_query(p, String::new(), cx);
                                 cx.stop_propagation();
                             }),
                         )

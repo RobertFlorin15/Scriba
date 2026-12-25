@@ -8,6 +8,10 @@ use scriba_core::{FilterSpec, ScribaUri, SortDirection, SortField, SortSpec, Vfs
 #[derive(Clone, Debug)]
 pub struct DirModel {
     pub entries: Arc<Vec<VfsEntry>>,
+    /// Matches streamed from recursive subfolder search (indices `>= entries.len()`).
+    pub search_entries: Arc<Vec<VfsEntry>>,
+    /// `true` while a background recursive subfolder search is running.
+    pub searching: bool,
     pub visible_indices: Vec<usize>,
     pub sort: SortSpec,
     pub filter: FilterSpec,
@@ -25,6 +29,8 @@ impl Default for DirModel {
     fn default() -> Self {
         Self {
             entries: Arc::new(Vec::new()),
+            search_entries: Arc::new(Vec::new()),
+            searching: false,
             visible_indices: Vec::new(),
             sort: SortSpec::default(),
             filter: FilterSpec::default(),
@@ -38,10 +44,26 @@ impl Default for DirModel {
 }
 
 impl DirModel {
+    /// Resolves a unified visible index across `entries` (current folder)
+    /// and `search_entries` (recursive subfolder matches).
+    pub fn entry_by_visible_ix(&self, ix: usize) -> Option<&VfsEntry> {
+        if ix < self.entries.len() {
+            self.entries.get(ix)
+        } else {
+            self.search_entries.get(ix - self.entries.len())
+        }
+    }
+
+    /// Clears streamed recursive subfolder search results and status.
+    pub fn clear_search_results(&mut self) {
+        self.search_entries = Arc::new(Vec::new());
+        self.searching = false;
+    }
+
     /// Returns the entry displayed at virtualized row index `row`.
     pub fn entry_at(&self, row: usize) -> Option<&VfsEntry> {
         let &entry_ix = self.visible_indices.get(row)?;
-        self.entries.get(entry_ix)
+        self.entry_by_visible_ix(entry_ix)
     }
 
     /// Returns the primary cursor entry, if any.
@@ -138,8 +160,7 @@ impl DirModel {
     /// Selects a row by URI after a re-sort, reload, or filter update.
     pub fn select_uri(&mut self, uri: &ScribaUri) {
         let found = self.visible_indices.iter().position(|&ix| {
-            self.entries
-                .get(ix)
+            self.entry_by_visible_ix(ix)
                 .is_some_and(|entry| &entry.uri == uri)
         });
         if let Some(row) = found {
@@ -157,7 +178,7 @@ impl DirModel {
         let mut primary_row = None;
 
         for (row, &entry_ix) in self.visible_indices.iter().enumerate() {
-            if let Some(entry) = self.entries.get(entry_ix)
+            if let Some(entry) = self.entry_by_visible_ix(entry_ix)
                 && wanted.contains(&entry.uri)
             {
                 matched.insert(row);

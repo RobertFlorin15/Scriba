@@ -164,9 +164,11 @@ pub struct PaneState {
     pub active_tab: usize,
     pub load_gen: u64,
     pub sort_gen: u64,
+    pub search_gen: u64,
     pub load_task: Option<Task<()>>,
     pub watch_task: Option<Task<()>>,
     pub sort_task: Option<Task<()>>,
+    pub search_task: Option<Task<()>>,
     /// Newly created item URI to select and scroll into view on the next refresh.
     pub pending_highlight_uri: Option<ScribaUri>,
 }
@@ -179,9 +181,11 @@ impl PaneState {
             active_tab: 0,
             load_gen: 0,
             sort_gen: 0,
+            search_gen: 0,
             load_task: None,
             watch_task: None,
             sort_task: None,
+            search_task: None,
             pending_highlight_uri: None,
         }
     }
@@ -202,5 +206,10 @@ impl PaneState {
     pub fn next_sort_gen(&mut self) -> u64 {
         self.sort_gen = self.sort_gen.wrapping_add(1);
         self.sort_gen
+    }
+
+    pub fn next_search_gen(&mut self) -> u64 {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_gen
     }
 }

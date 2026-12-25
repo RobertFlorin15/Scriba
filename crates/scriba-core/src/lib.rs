@@ -31,7 +31,8 @@ pub use ops::{
     OpState, archive_stem, is_archive_filename,
 };
 pub use query::{
-    Bookmark, FilterSpec, SortDirection, SortField, SortSpec, UserDirs, compute_visible_indices,
+    Bookmark, FilterSpec, SortDirection, SortField, SortSpec, UserDirs, compute_search_indices,
+    compute_visible_indices, search_match_rank,
 };
 pub use uri::ScribaUri;
 pub use vfs::{

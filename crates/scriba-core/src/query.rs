@@ -77,7 +77,7 @@ fn find_word_boundary(haystack: &str, needle: &str) -> Option<usize> {
 /// - `1`: prefix match
 /// - `2`: word-boundary match (all tokens start at a word boundary)
 /// - `3`: mid-word substring match
-fn search_match_rank(name: &str, query_lower: &str, tokens: &[&str]) -> Option<(u8, usize)> {
+pub fn search_match_rank(name: &str, query_lower: &str, tokens: &[&str]) -> Option<(u8, usize)> {
     let name_lower = name.to_lowercase();
     if tokens.len() == 1 {
         let q = tokens[0];
@@ -261,6 +261,78 @@ impl UserDirs {
     }
 }
 
+/// Combines matches from the current directory (`local_entries`) with streamed
+/// subfolder matches (`recursive_entries`).
+///
+/// Current-folder matches always appear first (using `compute_visible_indices`),
+/// followed by subfolder matches ordered by match tier, shallowest depth,
+/// match position, optional directories-first, and case-insensitive name.
+/// Indices `< local_entries.len()` refer to `local_entries`; indices
+/// `>= local_entries.len()` refer to `recursive_entries[ix - local_entries.len()]`.
+pub fn compute_search_indices(
+    local_entries: &[VfsEntry],
+    recursive_entries: &[VfsEntry],
+    root_uri: &ScribaUri,
+    sort: &SortSpec,
+    filter: &FilterSpec,
+) -> Vec<usize> {
+    let mut out = compute_visible_indices(local_entries, sort, filter);
+    let query_lower = filter.query.trim().to_lowercase();
+    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+    if tokens.is_empty() || recursive_entries.is_empty() {
+        return out;
+    }
+
+    let show_hidden = filter.show_hidden || query_lower.starts_with('.');
+    let root_prefix = root_uri.as_str().trim_end_matches('/');
+    let mut ranked: Vec<(usize, (u8, usize), usize)> = recursive_entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            if !show_hidden && entry.is_hidden {
+                return None;
+            }
+            let rank = search_match_rank(&entry.name, &query_lower, &tokens)?;
+            let depth = relative_depth(&entry.uri, root_prefix);
+            Some((i, rank, depth))
+        })
+        .collect();
+
+    ranked.sort_by(|&(ia, ra, da), &(ib, rb, db)| {
+        ra.0.cmp(&rb.0)
+            .then_with(|| da.cmp(&db))
+            .then_with(|| ra.1.cmp(&rb.1))
+            .then_with(|| {
+                if sort.directories_first {
+                    let a_dir = recursive_entries[ia].is_dir_like();
+                    let b_dir = recursive_entries[ib].is_dir_like();
+                    if a_dir != b_dir {
+                        return if a_dir {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                    }
+                }
+                Ordering::Equal
+            })
+            .then_with(|| compare_ascii_ci(&recursive_entries[ia].name, &recursive_entries[ib].name))
+    });
+
+    let offset = local_entries.len();
+    out.extend(ranked.into_iter().map(|(i, _, _)| offset + i));
+    out
+}
+
+fn relative_depth(entry_uri: &ScribaUri, root_prefix: &str) -> usize {
+    let raw = entry_uri.as_str();
+    let rel = raw
+        .strip_prefix(root_prefix)
+        .unwrap_or(raw)
+        .trim_start_matches('/');
+    rel.matches('/').count()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -389,5 +461,74 @@ mod tests {
         );
         let hidden_names: Vec<&str> = hidden.iter().map(|&i| entries[i].name.as_str()).collect();
         assert_eq!(hidden_names, vec![".gitignore"]);
+    }
+
+    #[test]
+    fn ranks_current_folder_matches_before_recursive_subfolder_matches() {
+        let root = ScribaUri::parse("file:///home/user").unwrap();
+        let make_at = |uri: &str, name: &str, kind: FileKind| VfsEntry {
+            uri: ScribaUri::parse(uri).unwrap(),
+            name: name.to_string(),
+            display_name: None,
+            kind,
+            size: 10,
+            modified: None,
+            accessed: None,
+            created: None,
+            mime_type: None,
+            icon_name: None,
+            is_hidden: name.starts_with('.'),
+            is_readable: true,
+            is_writable: true,
+            unix_mode: None,
+            symlink_target: None,
+            trash_orig_path: None,
+            trash_deleted_at: None,
+        };
+
+        let local = vec![
+            make_at("file:///home/user/Default%20Project", "Default Project", FileKind::Directory),
+            make_at("file:///home/user/notes.txt", "notes.txt", FileKind::File),
+        ];
+        let recursive = vec![
+            make_at("file:///home/user/Downloads/pro.pdf", "pro.pdf", FileKind::File),
+            make_at("file:///home/user/Downloads/provocare.pdf", "provocare.pdf", FileKind::File),
+            make_at("file:///home/user/a/b/c/interprocess", "interprocess", FileKind::Directory),
+            make_at("file:///home/user/Documents/provocare2.pdf", "provocare2.pdf", FileKind::File),
+            make_at("file:///home/user/Documents/deep/pro_sub.txt", "pro_sub.txt", FileKind::File),
+        ];
+
+        let idx = compute_search_indices(
+            &local,
+            &recursive,
+            &root,
+            &SortSpec::default(),
+            &FilterSpec {
+                show_hidden: false,
+                query: "pro".into(),
+            },
+        );
+        let names: Vec<&str> = idx
+            .iter()
+            .map(|&i| {
+                if i < local.len() {
+                    local[i].name.as_str()
+                } else {
+                    recursive[i - local.len()].name.as_str()
+                }
+            })
+            .collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "Default Project",
+                "pro.pdf",
+                "provocare.pdf",
+                "provocare2.pdf",
+                "pro_sub.txt",
+                "interprocess",
+            ]
+        );
     }
 }

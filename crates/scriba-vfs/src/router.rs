@@ -125,4 +125,19 @@ impl VfsProvider for CompositeVfsRouter {
             }
         }
     }
+
+    fn search_recursive(
+        &self,
+        root_uri: &ScribaUri,
+        query: &str,
+        show_hidden: bool,
+    ) -> DirStream {
+        match self.resolve(root_uri) {
+            Some(provider) => provider.search_recursive(root_uri, query, show_hidden),
+            None => {
+                let (_tx, rx) = async_channel::bounded(1);
+                rx
+            }
+        }
+    }
 }

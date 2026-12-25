@@ -12,8 +12,15 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
     let total = tab.model.entries.len();
     let visible = tab.model.visible_indices.len();
 
+    let is_filtering = !tab.model.filter.query.trim().is_empty();
     let count_text = if tab.model.loading {
         format!("Loading… {visible} items")
+    } else if is_filtering {
+        if tab.model.searching {
+            format!("Searching… {visible} matches")
+        } else {
+            format!("{visible} matches")
+        }
     } else if visible != total {
         format!("{visible} / {total} items")
     } else {
@@ -25,9 +32,18 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
     } else if tab.model.selected_rows.len() > 1 {
         format!("{} items selected", tab.model.selected_rows.len())
     } else if let Some(entry) = tab.model.selected_entry() {
+        let display_name = if let (Some(root_path), Some(entry_path)) =
+            (tab.uri.to_local_path(), entry.uri.to_local_path())
+            && let Ok(rel) = entry_path.strip_prefix(&root_path)
+            && rel.components().count() > 1
+        {
+            rel.to_string_lossy().into_owned()
+        } else {
+            entry.name.clone()
+        };
         format!(
             "{}  {}  {}",
-            entry.name,
+            display_name,
             format_size(entry.size, entry.is_dir_like()),
             format_unix_mode(entry.unix_mode)
         )

@@ -97,4 +97,17 @@ pub trait VfsProvider: Send + Sync {
         uri: &ScribaUri,
         max_bytes: usize,
     ) -> BoxFuture<'_, Result<Vec<u8>, VfsError>>;
+
+    /// Streams matching entries from subdirectories below `root_uri` (excluding direct
+    /// children of `root_uri`, which are already loaded in memory).
+    /// Dropping the returned receiver cancels the background scan immediately.
+    fn search_recursive(
+        &self,
+        _root_uri: &ScribaUri,
+        _query: &str,
+        _show_hidden: bool,
+    ) -> DirStream {
+        let (_tx, rx) = async_channel::bounded(1);
+        rx
+    }
 }

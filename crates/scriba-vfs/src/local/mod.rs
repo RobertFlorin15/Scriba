@@ -1,18 +1,71 @@
 pub mod watcher;
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use scriba_core::{
     BoxFuture, DirStream, FileKind, ScribaUri, VfsEntry, VfsError, VfsProvider, WatchStream,
+    search_match_rank,
 };
 
 /// Size of the very first streamed directory batch for sub-10ms first paint.
 const FIRST_BATCH_SIZE: usize = 256;
 /// Size of subsequent streamed directory batches for high throughput on 50k+ dirs.
 const NEXT_BATCH_SIZE: usize = 2_048;
+
+const SEARCH_FIRST_BATCH: usize = 24;
+const SEARCH_NEXT_BATCH: usize = 64;
+const MAX_SEARCH_RESULTS: usize = 400;
+const MAX_SEARCH_DIRS: usize = 30_000;
+const MAX_SEARCH_DEPTH: usize = 8;
+const SEARCH_FLUSH_INTERVAL: Duration = Duration::from_millis(35);
+
+fn should_skip_search_dir(
+    path: &Path,
+    name: &str,
+    include_hidden: bool,
+    query_lower: &str,
+) -> bool {
+    if !include_hidden && name.starts_with('.') {
+        return true;
+    }
+    if matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "__pycache__"
+            | ".cache"
+            | ".cargo"
+            | ".rustup"
+            | ".npm"
+            | ".pnpm-store"
+            | ".gradle"
+            | ".m2"
+            | "site-packages"
+            | ".venv"
+    ) && !query_lower.contains(&name.to_ascii_lowercase())
+    {
+        return true;
+    }
+    if name == "target"
+        && !query_lower.contains("target")
+        && path.parent().is_some_and(|p| p.join("Cargo.toml").exists())
+    {
+        return true;
+    }
+    false
+}
+
+fn user_dir_priority(name: &str) -> u8 {
+    match name {
+        "Desktop" | "Documents" | "Downloads" | "Pictures" | "Videos" | "Music" => 0,
+        _ => 1,
+    }
+}
 
 /// High-performance local `file://` provider using `std::fs` + Unix metadata.
 ///
@@ -271,6 +324,124 @@ impl VfsProvider for LocalFsProvider {
             .await
         })
     }
+
+    fn search_recursive(
+        &self,
+        root_uri: &ScribaUri,
+        query: &str,
+        show_hidden: bool,
+    ) -> DirStream {
+        let (tx, rx) = async_channel::bounded(16);
+        let query_lower = query.trim().to_lowercase();
+        if query_lower.is_empty() {
+            return rx;
+        }
+        let Ok(root_path) = require_local_path(root_uri) else {
+            return rx;
+        };
+
+        let _ = std::thread::Builder::new()
+            .name("scriba-local-search".into())
+            .spawn(move || {
+                let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+                if tokens.is_empty() {
+                    return;
+                }
+                let include_hidden = show_hidden || query_lower.starts_with('.');
+
+                let Ok(root_rd) = fs::read_dir(&root_path) else {
+                    return;
+                };
+                let mut first_level: Vec<(u8, String, PathBuf)> = Vec::new();
+                for item in root_rd.flatten() {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    let Ok(ft) = item.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_dir() {
+                        continue;
+                    }
+                    let entry_path = item.path();
+                    if should_skip_search_dir(&entry_path, &name, include_hidden, &query_lower) {
+                        continue;
+                    }
+                    first_level.push((user_dir_priority(&name), name, entry_path));
+                }
+                first_level.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+                });
+
+                let mut queue: VecDeque<(PathBuf, usize)> = first_level
+                    .into_iter()
+                    .map(|(_, _, p)| (p, 1))
+                    .collect();
+
+                let mut batch = Vec::with_capacity(SEARCH_FIRST_BATCH);
+                let mut target_batch = SEARCH_FIRST_BATCH;
+                let mut sent = 0usize;
+                let mut dirs_visited = 0usize;
+                let mut last_flush = Instant::now();
+
+                while let Some((dir, depth)) = queue.pop_front() {
+                    if tx.is_closed() || sent >= MAX_SEARCH_RESULTS || dirs_visited >= MAX_SEARCH_DIRS
+                    {
+                        break;
+                    }
+                    dirs_visited += 1;
+                    let Ok(rd) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for item in rd.flatten() {
+                        if tx.is_closed() || sent >= MAX_SEARCH_RESULTS {
+                            break;
+                        }
+                        let name = item.file_name().to_string_lossy().into_owned();
+                        if !include_hidden && name.starts_with('.') {
+                            continue;
+                        }
+                        let Ok(ft) = item.file_type() else {
+                            continue;
+                        };
+                        let entry_path = item.path();
+                        if search_match_rank(&name, &query_lower, &tokens).is_some()
+                            && let Ok(entry) = entry_from_path(&entry_path)
+                        {
+                            batch.push(entry);
+                            sent += 1;
+                            if batch.len() >= target_batch
+                                || last_flush.elapsed() >= SEARCH_FLUSH_INTERVAL
+                            {
+                                let flush = std::mem::replace(
+                                    &mut batch,
+                                    Vec::with_capacity(SEARCH_NEXT_BATCH),
+                                );
+                                if tx.send_blocking(Ok(flush)).is_err() {
+                                    return;
+                                }
+                                target_batch = SEARCH_NEXT_BATCH;
+                                last_flush = Instant::now();
+                            }
+                        }
+                        if ft.is_dir()
+                            && depth < MAX_SEARCH_DEPTH
+                            && !should_skip_search_dir(&entry_path, &name, include_hidden, &query_lower)
+                        {
+                            queue.push_back((entry_path, depth + 1));
+                        }
+                    }
+                }
+
+                if !batch.is_empty() && !tx.is_closed() {
+                    let _ = tx.send_blocking(Ok(batch));
+                }
+            });
+
+        rx
+    }
 }
 
 #[cfg(test)]
@@ -406,6 +577,47 @@ mod tests {
             );
             assert_eq!(entries.len(), 50_000);
             assert_eq!(visible.len(), 50_000);
+        });
+    }
+
+    #[test]
+    fn local_search_recursive_finds_nested_entries_and_skips_noise() {
+        smol::block_on(async {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            fs::write(root.join("project_root.txt"), b"root").unwrap();
+            fs::create_dir_all(root.join("docs/sub")).unwrap();
+            fs::write(root.join("docs/provocare.pdf"), b"pdf").unwrap();
+            fs::write(root.join("docs/sub/Proiect.txt"), b"nested").unwrap();
+            fs::create_dir_all(root.join(".hidden")).unwrap();
+            fs::write(root.join(".hidden/pro_secret.txt"), b"secret").unwrap();
+            fs::create_dir_all(root.join("node_modules/pro_pkg")).unwrap();
+            fs::write(root.join("node_modules/pro_pkg/index.js"), b"js").unwrap();
+
+            let provider = LocalFsProvider::new();
+            let root_uri = ScribaUri::from_local_path(root);
+
+            let rx = provider.search_recursive(&root_uri, "pro", false);
+            let mut found = Vec::new();
+            while let Ok(batch) = rx.recv().await {
+                found.extend(batch.unwrap());
+            }
+            let names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
+            assert!(!names.contains(&"project_root.txt"));
+            assert!(names.contains(&"provocare.pdf"));
+            assert!(names.contains(&"Proiect.txt"));
+            assert!(!names.contains(&"pro_secret.txt"));
+            assert!(!names.contains(&"index.js"));
+            assert!(!names.contains(&"pro_pkg"));
+
+            let rx_hidden = provider.search_recursive(&root_uri, "pro", true);
+            let mut found_hidden = Vec::new();
+            while let Ok(batch) = rx_hidden.recv().await {
+                found_hidden.extend(batch.unwrap());
+            }
+            let hidden_names: Vec<&str> = found_hidden.iter().map(|e| e.name.as_str()).collect();
+            assert!(hidden_names.contains(&"pro_secret.txt"));
+            assert!(!hidden_names.contains(&"pro_pkg"));
         });
     }
 }
