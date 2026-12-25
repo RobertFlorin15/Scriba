@@ -5,6 +5,7 @@ use gpui::{
 use scriba_core::{ConflictResolution, OpState};
 
 use crate::format::format_size;
+use crate::icons::{ICON_CLOSE_SM_SVG, render_mono_svg};
 use crate::state::InputMode;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -702,6 +703,105 @@ pub fn render_name_dialog(
                                     .when(!can_submit, |el| el.opacity(0.45))
                                     .child(confirm_label),
                             ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders a floating Nautilus-style auto-dismissing toast pill at the bottom of the pane.
+pub fn render_toast(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let toast = view.toast.as_ref()?;
+    let t = view.theme;
+    let has_undo = toast
+        .undo_trash_paths
+        .as_ref()
+        .is_some_and(|p| !p.is_empty());
+
+    let pill_bg = if t.is_dark { t.bg_selected } else { t.bg_panel };
+    let border_color = if toast.is_error { t.danger } else { t.border };
+    let text_color = if toast.is_error {
+        t.danger
+    } else {
+        t.text_primary
+    };
+
+    Some(
+        div()
+            .absolute()
+            .bottom(px(18.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("scriba-toast")
+                    .h(px(38.0))
+                    .pl_4()
+                    .pr_2()
+                    .rounded(px(999.0))
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(border_color)
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .max_w(px(380.0))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(text_color)
+                            .child(toast.message.clone()),
+                    )
+                    .when(has_undo, |el| {
+                        el.child(
+                            div()
+                                .id("toast-undo")
+                                .h(px(26.0))
+                                .px_3()
+                                .flex_shrink_0()
+                                .rounded(px(999.0))
+                                .bg(t.bg_badge)
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_hover))
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.undo_last_trash(cx);
+                                }))
+                                .child("Undo"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("toast-close")
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .flex_shrink_0()
+                            .rounded(px(999.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.bg_hover))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.dismiss_toast(cx);
+                            }))
+                            .child(render_mono_svg(ICON_CLOSE_SM_SVG, 12.0, t.text_secondary)),
                     ),
             )
             .into_any_element(),

@@ -45,7 +45,7 @@ use crate::views::command_palette::{
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::ops_ui::{
     render_auth_modal, render_conflict_modal, render_name_dialog, render_open_with_modal,
-    render_ops_drawer,
+    render_ops_drawer, render_toast,
 };
 use crate::views::pane_view::{compute_marquee_hits, render_pane};
 use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
@@ -78,6 +78,16 @@ pub struct AuthModalState {
     pub username_buf: String,
     pub password_buf: String,
     pub kind: AuthModalKind,
+}
+
+/// Transient Nautilus-style pill notification shown at the bottom of the active pane.
+#[derive(Clone, Debug)]
+pub struct ToastState {
+    pub id: u64,
+    pub message: String,
+    pub is_error: bool,
+    /// Original local paths of recently trashed items (enables the Undo action).
+    pub undo_trash_paths: Option<Vec<String>>,
 }
 
 /// Active rubber-band (marquee) drag selection state in content-space coordinates.
@@ -125,6 +135,8 @@ pub struct WorkspaceView {
     pub grid_zoom_level: usize,
     pub menu_open: bool,
     pub marquee: Option<MarqueeSelection>,
+    pub toast: Option<ToastState>,
+    pub toast_gen: u64,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -165,16 +177,30 @@ impl WorkspaceView {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 while let Ok(prog) = progress_rx.recv().await {
                     let ok = this.update(cx, |view, cx| {
-                        let completed = matches!(
-                            prog.state,
-                            OpState::Completed | OpState::Cancelled | OpState::Failed(_)
-                        );
-                        view.op_progress.insert(prog.op_id, prog);
-                        if completed {
-                            let active = view.active_pane;
-                            view.refresh_pane(active, cx);
-                            if view.split_enabled {
-                                view.refresh_pane(active.other(), cx);
+                        match prog.state {
+                            OpState::Completed => {
+                                view.op_progress.remove(&prog.op_id);
+                                let active = view.active_pane;
+                                view.refresh_pane(active, cx);
+                                if view.split_enabled {
+                                    view.refresh_pane(active.other(), cx);
+                                }
+                            }
+                            OpState::Cancelled => {
+                                view.op_progress.remove(&prog.op_id);
+                            }
+                            OpState::Failed(err) => {
+                                view.op_progress.remove(&prog.op_id);
+                                view.show_toast(
+                                    format!("Operation failed: {err}"),
+                                    true,
+                                    None,
+                                    Duration::from_secs(5),
+                                    cx,
+                                );
+                            }
+                            _ => {
+                                view.op_progress.insert(prog.op_id, prog);
                             }
                         }
                         cx.notify();
@@ -335,6 +361,8 @@ impl WorkspaceView {
             grid_zoom_level: DEFAULT_GRID_ZOOM_LEVEL,
             menu_open: false,
             marquee: None,
+            toast: None,
+            toast_gen: 0,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -832,6 +860,121 @@ impl WorkspaceView {
             tab.model.set_selection(selected, primary);
             cx.notify();
         }
+    }
+
+    /// Displays a transient floating pill toast that auto-dismisses after `duration`.
+    pub fn show_toast(
+        &mut self,
+        message: impl Into<String>,
+        is_error: bool,
+        undo_trash_paths: Option<Vec<String>>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let id = self.toast_gen;
+        self.toast = Some(ToastState {
+            id,
+            message: message.into(),
+            is_error,
+            undo_trash_paths,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast.as_ref().is_some_and(|t| t.id == id) {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        if self.toast.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Restores the most recently trashed items referenced by the active Undo toast.
+    pub fn undo_last_trash(&mut self, cx: &mut Context<Self>) {
+        let Some(orig_paths) = self.toast.take().and_then(|t| t.undo_trash_paths) else {
+            cx.notify();
+            return;
+        };
+        if orig_paths.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Ok(trash_uri) = ScribaUri::parse("trash:///") else {
+            cx.notify();
+            return;
+        };
+        let vfs = self.services.vfs.clone();
+        let interop = self.services.interop.clone();
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let rx = vfs.read_dir(&trash_uri);
+            let mut entries = Vec::new();
+            while let Ok(Ok(batch)) = rx.recv().await {
+                entries.extend(batch);
+            }
+            let mut to_restore = Vec::new();
+            for orig in &orig_paths {
+                let best = entries
+                    .iter()
+                    .filter(|e| e.trash_orig_path.as_deref() == Some(orig.as_str()))
+                    .max_by_key(|e| e.trash_deleted_at);
+                if let Some(entry) = best {
+                    to_restore.push(entry.uri.clone());
+                }
+            }
+            if to_restore.is_empty() {
+                let _ = this.update(cx, |view, cx| {
+                    view.show_toast(
+                        "Could not find trashed item to restore",
+                        true,
+                        None,
+                        Duration::from_secs(4),
+                        cx,
+                    );
+                });
+                return;
+            }
+            let count = to_restore.len();
+            let res = interop.restore_trashed(&to_restore).await;
+            let _ = this.update(cx, |view, cx| {
+                let active = view.active_pane;
+                match res {
+                    Ok(()) => {
+                        view.refresh_pane(active, cx);
+                        if view.split_enabled {
+                            view.refresh_pane(active.other(), cx);
+                        }
+                        let msg = if count == 1 {
+                            "Restored 1 item from trash".to_string()
+                        } else {
+                            format!("Restored {count} items from trash")
+                        };
+                        view.show_toast(msg, false, None, Duration::from_millis(2500), cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Restore failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(5),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Completes an active rubber-band drag selection and refreshes the preview pane.
@@ -1967,29 +2110,86 @@ impl WorkspaceView {
     }
 
     fn on_trash_selected(&mut self, _: &TrashSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let uris = self.active_pane_state().tab().model.selected_uris();
+        let pane_id = self.active_pane;
+        if self.pane_state(pane_id).tab().uri.scheme() == "trash" {
+            self.show_toast(
+                "Use Shift+Delete to permanently delete from trash",
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            return;
+        }
+        let uris = self.pane_state(pane_id).tab().model.selected_uris();
         if uris.is_empty() {
             return;
         }
         let count = uris.len();
-        self.services
-            .ops
-            .enqueue(FileOperation::Trash { targets: uris });
-        self.status_message = Some(format!("Moving {count} item(s) to Trash"));
+        let single_name = (count == 1)
+            .then(|| uris[0].file_name())
+            .flatten();
+        let orig_paths: Vec<String> = uris
+            .iter()
+            .filter_map(|u| u.to_local_path().map(|p| p.to_string_lossy().into_owned()))
+            .collect();
+
+        let interop = self.services.interop.clone();
+        self.status_message = None;
+        self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
         cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = interop.trash_files(&uris).await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(()) => {
+                        view.refresh_pane(pane_id, cx);
+                        if view.split_enabled {
+                            view.refresh_pane(pane_id.other(), cx);
+                        }
+                        let msg = match single_name {
+                            Some(name) => format!("\u{201C}{name}\u{201D} moved to trash"),
+                            None => format!("{count} items moved to trash"),
+                        };
+                        let undo = (!orig_paths.is_empty()).then_some(orig_paths);
+                        view.show_toast(msg, false, undo, Duration::from_secs(5), cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Could not move to trash: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(5),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_delete_permanent(&mut self, _: &DeletePermanent, _: &mut Window, cx: &mut Context<Self>) {
-        let uris = self.active_pane_state().tab().model.selected_uris();
+        let pane_id = self.active_pane;
+        let uris = self.pane_state(pane_id).tab().model.selected_uris();
         if uris.is_empty() {
             return;
         }
         let count = uris.len();
+        let single_name = (count == 1)
+            .then(|| uris[0].file_name())
+            .flatten();
+        self.status_message = None;
+        self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
         self.services
             .ops
             .enqueue(FileOperation::DeletePermanent { targets: uris });
-        self.status_message = Some(format!("Permanently deleting {count} item(s)"));
-        cx.notify();
+        let msg = match single_name {
+            Some(name) => format!("\u{201C}{name}\u{201D} permanently deleted"),
+            None => format!("{count} items permanently deleted"),
+        };
+        self.show_toast(msg, false, None, Duration::from_secs(4), cx);
     }
 
     fn on_extract_selected(&mut self, _: &ExtractSelected, _: &mut Window, cx: &mut Context<Self>) {
@@ -3259,7 +3459,9 @@ impl Render for WorkspaceView {
         }
 
         let tab_strip = self.render_tab_strip(cx);
+        let toast_overlay = render_toast(self, cx);
         let right_col = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -3267,7 +3469,8 @@ impl Render for WorkspaceView {
             .flex()
             .flex_col()
             .when_some(tab_strip, |el, bar| el.child(bar))
-            .child(panes_row);
+            .child(panes_row)
+            .when_some(toast_overlay, |el, ov| el.child(ov));
 
         let mut content = div().flex_1().min_h_0().w_full().flex().overflow_hidden();
         if self.sidebar_visible {
