@@ -54,6 +54,13 @@ pub enum AuthResponse {
     Cancelled,
 }
 
+/// Interactive auth prompt paired with a reply channel back to the GLib/UDisks2 worker.
+#[derive(Clone, Debug)]
+pub struct AuthRequest {
+    pub prompt: AuthPrompt,
+    pub reply: async_channel::Sender<AuthResponse>,
+}
+
 /// Core filesystem provider abstraction.
 ///
 /// Implemented by `LocalFsProvider` (fast-path for `file://`), `GvfsProvider`

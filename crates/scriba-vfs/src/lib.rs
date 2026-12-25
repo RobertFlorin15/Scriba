@@ -6,4 +6,5 @@ pub mod ops_queue;
 pub mod router;
 
 pub use local::LocalFsProvider;
+pub use ops_queue::OpQueueEngine;
 pub use router::CompositeVfsRouter;

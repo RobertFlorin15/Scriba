@@ -7,7 +7,7 @@ use scriba_core::ScribaUri;
 use crate::theme::SIDEBAR_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
 
-/// Renders the collapsible Zed-style sidebar (XDG Places, GTK Bookmarks, Devices).
+/// Renders the collapsible Zed-style sidebar (XDG Places, Trash, GTK Bookmarks, Devices).
 pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> AnyElement {
     let t = view.theme;
     let active_uri = view.active_pane_state().tab().uri.clone();
@@ -21,6 +21,17 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
             SharedString::from(format!("place-{idx}")),
             label.to_string(),
             uri,
+            is_active,
+            t,
+            cx,
+        ));
+    }
+    if let Ok(trash_uri) = ScribaUri::parse("trash:///") {
+        let is_active = active_uri.scheme() == "trash";
+        places_section = places_section.child(sidebar_row(
+            "place-trash".into(),
+            "Trash".into(),
+            trash_uri,
             is_active,
             t,
             cx,

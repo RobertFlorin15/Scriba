@@ -29,12 +29,29 @@ gpui_platform = { version = "0.3", default-features = false }
 async-channel = "2.5"
 smol = "2.0"
 notify = "9.0"
+rustix = { version = "1.1", features = ["fs"] }
+
+# GLib / GIO (headless, zero GTK)
+gio = "0.22"
+gio-unix = "0.22"
+glib = "0.22"
+
+# Thumbnails & Archives
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+md-5 = "0.11"
+png = "0.18"
+flate2 = "1.1"
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Data, errors, formatting
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 percent-encoding = "2.3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Optional X11 native clipboard
+x11rb = "0.14"
 
 # Logging
 tracing = "0.1"

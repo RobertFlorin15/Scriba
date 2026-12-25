@@ -34,6 +34,32 @@ pub enum ThumbnailSize {
     Large,
 }
 
+/// Commands received from external apps via `org.freedesktop.FileManager1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileManagerCommand {
+    ShowFolders {
+        uris: Vec<ScribaUri>,
+        startup_id: String,
+    },
+    ShowItems {
+        uris: Vec<ScribaUri>,
+        startup_id: String,
+    },
+    ShowItemProperties {
+        uris: Vec<ScribaUri>,
+        startup_id: String,
+    },
+}
+
+/// Color scheme preference reported by `org.freedesktop.portal.Settings`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PortalThemePreference {
+    #[default]
+    Default,
+    PreferDark,
+    PreferLight,
+}
+
 /// Unified desktop integration facade consumed by `scriba-ui`.
 pub trait DesktopInterop: Send + Sync {
     // XDG Trash

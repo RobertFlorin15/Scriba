@@ -8,10 +8,14 @@ description = "Virtual filesystem providers (local fast-path, GVfs worker) and a
 
 [dependencies]
 async-channel.workspace = true
+flate2.workspace = true
 notify.workspace = true
+rustix.workspace = true
 scriba-core.workspace = true
 smol.workspace = true
+tar.workspace = true
 tracing.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

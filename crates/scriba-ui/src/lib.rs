@@ -11,7 +11,7 @@ pub mod views;
 
 use std::sync::Arc;
 
-use scriba_core::{DesktopInterop, VfsProvider, VolumeManager};
+use scriba_core::{DesktopInterop, FileOperationQueue, VfsProvider, VolumeManager};
 
 pub use views::workspace_view::WorkspaceView;
 
@@ -21,4 +21,5 @@ pub struct AppServices {
     pub vfs: Arc<dyn VfsProvider>,
     pub interop: Arc<dyn DesktopInterop>,
     pub volumes: Arc<dyn VolumeManager>,
+    pub ops: Arc<dyn FileOperationQueue>,
 }

@@ -4,14 +4,28 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Ubuntu/GNOME desktop integration: XDG, GTK bookmarks, Trash, UDisks2, D-Bus, clipboard"
+description = "Ubuntu/GNOME desktop integration: XDG, GTK bookmarks, Trash, MIME, thumbnails, clipboard"
+
+[features]
+default = []
+x11 = ["dep:x11rb"]
 
 [dependencies]
 async-channel.workspace = true
+chrono.workspace = true
+gio.workspace = true
+gio-unix.workspace = true
+glib.workspace = true
+image.workspace = true
+md-5.workspace = true
 notify.workspace = true
 percent-encoding.workspace = true
+png.workspace = true
+rustix.workspace = true
 scriba-core.workspace = true
+smol.workspace = true
 tracing.workspace = true
+x11rb = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

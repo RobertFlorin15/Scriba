@@ -1,17 +1,20 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
-    px, uniform_list,
+    AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, img,
+    prelude::FluentBuilder, px, uniform_list,
 };
-use scriba_core::{FileKind, SortDirection, SortField};
+use scriba_core::{FileKind, FileOperation, ScribaUri, SortDirection, SortField};
 
 use crate::format::{format_modified, format_size, format_unix_mode};
-use crate::state::{InputMode, PaneId};
+use crate::state::{InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
 use crate::views::workspace_view::WorkspaceView;
 
-/// Renders one browser pane: path/breadcrumb bar, sortable column headers, and
-/// virtualized `uniform_list` capable of 120Hz+ rendering over 50k+ files.
+const GRID_COLUMNS: usize = 5;
+const GRID_ROW_HEIGHT_PX: f32 = 132.0;
+
+/// Renders one browser pane: path/breadcrumb bar, sortable column headers,
+/// external drop target, and virtualized List or Grid view.
 pub fn render_pane(
     view: &WorkspaceView,
     pane_id: PaneId,
@@ -23,8 +26,10 @@ pub fn render_pane(
     let tab = pane.tab();
     let visible_len = tab.model.visible_indices.len();
     let sort = tab.model.sort;
+    let view_mode = tab.view_mode;
     let scroll_handle = tab.scroll_handle.clone();
     let show_split_accent = view.split_enabled;
+    let is_trash = tab.uri.scheme() == "trash";
 
     let path_bar = render_path_bar(view, pane_id, is_active, cx);
 
@@ -67,7 +72,7 @@ pub fn render_pane(
         .child(header_cell(
             pane_id,
             "hdr-mod",
-            "Modified",
+            if is_trash { "Deleted" } else { "Modified" },
             SortField::Modified,
             sort.field,
             sort.direction,
@@ -104,155 +109,28 @@ pub fn render_pane(
             .justify_center()
             .text_xs()
             .text_color(t.text_muted)
-            .child(if tab.model.filter.query.is_empty() {
-                "Empty directory"
-            } else {
+            .child(if !tab.model.filter.query.is_empty() {
                 "No entries match filter"
+            } else if is_trash {
+                "Trash is empty"
+            } else {
+                "Empty directory"
             })
             .into_any_element()
+    } else if view_mode == ViewMode::Grid {
+        render_grid(pane_id, visible_len, scroll_handle, cx)
     } else {
-        let list_id = SharedString::from(format!("{}-list", pane_id.element_key()));
-        uniform_list(
-            list_id,
-            visible_len,
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                let t = this.theme;
-                let pane_is_active = this.active_pane == pane_id;
-                let model = &this.pane_state(pane_id).tab().model;
-                let selected_row = model.selected_row;
-                let mut rows = Vec::with_capacity(range.len());
-
-                for row_ix in range {
-                    let Some(entry) = model.entry_at(row_ix) else {
-                        continue;
-                    };
-                    let is_selected = selected_row == Some(row_ix);
-                    let is_dir = entry.is_dir_like();
-                    let kind_label = entry.kind.short_label();
-
-                    let (badge_color, name_color) = match entry.kind {
-                        FileKind::Directory | FileKind::MountPoint => {
-                            (t.accent_dir, t.text_primary)
-                        }
-                        FileKind::Symlink { broken: true, .. } => (t.danger, t.danger),
-                        FileKind::Symlink { .. } => (t.accent_symlink, t.accent_symlink),
-                        _ if entry.unix_mode.is_some_and(|m| m & 0o111 != 0) => {
-                            (t.accent_exec, t.accent_exec)
-                        }
-                        _ if entry.is_hidden => (t.text_muted, t.text_secondary),
-                        _ => (t.text_muted, t.text_primary),
-                    };
-
-                    let display_name = match &entry.symlink_target {
-                        Some(target) => format!("{} -> {target}", entry.name),
-                        None => entry.name.clone(),
-                    };
-
-                    let size_str = format_size(entry.size, is_dir);
-                    let mod_str = format_modified(entry.modified);
-                    let mode_str = format_unix_mode(entry.unix_mode);
-                    let entry_uri = entry.uri.clone();
-
-                    rows.push(
-                        div()
-                            .id(row_ix)
-                            .h(px(ROW_HEIGHT_PX))
-                            .w_full()
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .text_xs()
-                            .border_b_1()
-                            .border_color(t.border_subtle)
-                            .when(is_selected && pane_is_active, |el| el.bg(t.bg_selected))
-                            .when(is_selected && !pane_is_active, |el| {
-                                el.bg(t.bg_selected_inactive)
-                            })
-                            .when(!is_selected, |el| el.hover(|s| s.bg(t.bg_hover)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                    this.active_pane = pane_id;
-                                    this.pane_state_mut(pane_id).tab_mut().model.selected_row =
-                                        Some(row_ix);
-                                    if ev.click_count >= 2 && is_dir {
-                                        this.navigate_pane(pane_id, entry_uri.clone(), true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .pr_2()
-                                    .child(
-                                        div()
-                                            .w(px(30.0))
-                                            .flex_shrink_0()
-                                            .text_center()
-                                            .py_0p5()
-                                            .rounded(px(2.0))
-                                            .bg(t.bg_badge)
-                                            .font_family("monospace")
-                                            .text_color(badge_color)
-                                            .child(kind_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(name_color)
-                                            .child(display_name),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(82.0))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .font_family("monospace")
-                                    .text_color(t.text_secondary)
-                                    .child(size_str),
-                            )
-                            .child(
-                                div()
-                                    .w(px(132.0))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .font_family("monospace")
-                                    .text_color(t.text_secondary)
-                                    .child(mod_str),
-                            )
-                            .child(
-                                div()
-                                    .w(px(90.0))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .font_family("monospace")
-                                    .text_color(t.text_muted)
-                                    .child(mode_str),
-                            ),
-                    );
-                }
-
-                rows
-            }),
-        )
-        .track_scroll(&scroll_handle)
-        .size_full()
-        .into_any_element()
+        render_list(pane_id, visible_len, scroll_handle, cx)
     };
 
-    // Inline prompt strip for Filter / NewFolder / Rename when active in this pane.
     let inline_prompt = if is_active {
         render_inline_prompt(view)
+    } else {
+        None
+    };
+
+    let trash_bar = if is_trash {
+        Some(render_trash_bar(view, pane_id, cx))
     } else {
         None
     };
@@ -279,17 +157,400 @@ pub fn render_pane(
                 }
             }),
         )
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
+            let dest = this.pane_state(pane_id).tab().uri.clone();
+            if !dest.is_local_file() {
+                return;
+            }
+            let sources: Vec<ScribaUri> = paths
+                .paths()
+                .iter()
+                .map(|p| ScribaUri::from_local_path(p))
+                .collect();
+            if !sources.is_empty() {
+                let count = sources.len();
+                this.services.ops.enqueue(FileOperation::Copy {
+                    sources,
+                    destination_dir: dest,
+                });
+                this.status_message = Some(format!("Queued copy of {count} dropped item(s)"));
+                cx.notify();
+            }
+        }))
         .child(path_bar)
+        .when_some(trash_bar, |el, bar| el.child(bar))
         .when_some(inline_prompt, |el, prompt| el.child(prompt))
-        .child(header)
+        .when(view_mode == ViewMode::List, |el| el.child(header))
         .child(
-            // Crucial flexbox guard: `flex_1 + min_h_0 + overflow_hidden` bounds `uniform_list`.
             div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
                 .child(list_body),
+        )
+        .into_any_element()
+}
+
+fn render_list(
+    pane_id: PaneId,
+    visible_len: usize,
+    scroll_handle: gpui::UniformListScrollHandle,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let list_id = SharedString::from(format!("{}-list", pane_id.element_key()));
+    uniform_list(
+        list_id,
+        visible_len,
+        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            let t = this.theme;
+            let pane_is_active = this.active_pane == pane_id;
+            let model = &this.pane_state(pane_id).tab().model;
+            let mut rows = Vec::with_capacity(range.len());
+
+            for row_ix in range {
+                let Some(entry) = model.entry_at(row_ix) else {
+                    continue;
+                };
+                let is_selected = model.is_selected(row_ix);
+                let is_cut = this.cut_uris.contains(&entry.uri);
+                let is_dir = entry.is_dir_like();
+                let kind_label = entry.kind.short_label();
+
+                let (badge_color, name_color) = match entry.kind {
+                    FileKind::Directory | FileKind::MountPoint => (t.accent_dir, t.text_primary),
+                    FileKind::Symlink { broken: true, .. } => (t.danger, t.danger),
+                    FileKind::Symlink { .. } => (t.accent_symlink, t.accent_symlink),
+                    _ if entry.unix_mode.is_some_and(|m| m & 0o111 != 0) => {
+                        (t.accent_exec, t.accent_exec)
+                    }
+                    _ if entry.is_hidden || is_cut => (t.text_muted, t.text_secondary),
+                    _ => (t.text_muted, t.text_primary),
+                };
+
+                let display_name = match &entry.symlink_target {
+                    Some(target) => format!("{} -> {target}", entry.name),
+                    None => entry.name.clone(),
+                };
+
+                let size_str = format_size(entry.size, is_dir);
+                let mod_str = format_modified(entry.modified);
+                let mode_str = format_unix_mode(entry.unix_mode);
+                let entry_uri = entry.uri.clone();
+
+                rows.push(
+                    div()
+                        .id(row_ix)
+                        .h(px(ROW_HEIGHT_PX))
+                        .w_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .border_b_1()
+                        .border_color(t.border_subtle)
+                        .when(is_cut, |el| el.opacity(0.55))
+                        .when(is_selected && pane_is_active, |el| el.bg(t.bg_selected))
+                        .when(is_selected && !pane_is_active, |el| {
+                            el.bg(t.bg_selected_inactive)
+                        })
+                        .when(!is_selected, |el| el.hover(|s| s.bg(t.bg_hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                this.active_pane = pane_id;
+                                {
+                                    let model = &mut this.pane_state_mut(pane_id).tab_mut().model;
+                                    if ev.modifiers.shift {
+                                        model.select_range_to(row_ix);
+                                    } else if ev.modifiers.control {
+                                        model.toggle_row(row_ix);
+                                    } else {
+                                        model.select_single(row_ix);
+                                    }
+                                }
+                                if ev.click_count >= 2 {
+                                    if is_dir {
+                                        this.navigate_pane(pane_id, entry_uri.clone(), true, cx);
+                                    } else {
+                                        this.open_selected(cx);
+                                    }
+                                } else {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .pr_2()
+                                .child(
+                                    div()
+                                        .w(px(30.0))
+                                        .flex_shrink_0()
+                                        .text_center()
+                                        .py_0p5()
+                                        .rounded(px(2.0))
+                                        .bg(t.bg_badge)
+                                        .font_family("monospace")
+                                        .text_color(badge_color)
+                                        .child(kind_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(name_color)
+                                        .child(display_name),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(82.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family("monospace")
+                                .text_color(t.text_secondary)
+                                .child(size_str),
+                        )
+                        .child(
+                            div()
+                                .w(px(132.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family("monospace")
+                                .text_color(t.text_secondary)
+                                .child(mod_str),
+                        )
+                        .child(
+                            div()
+                                .w(px(90.0))
+                                .flex_shrink_0()
+                                .text_right()
+                                .font_family("monospace")
+                                .text_color(t.text_muted)
+                                .child(mode_str),
+                        ),
+                );
+            }
+
+            rows
+        }),
+    )
+    .track_scroll(&scroll_handle)
+    .size_full()
+    .into_any_element()
+}
+
+fn render_grid(
+    pane_id: PaneId,
+    visible_len: usize,
+    scroll_handle: gpui::UniformListScrollHandle,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let row_count = visible_len.div_ceil(GRID_COLUMNS);
+    let list_id = SharedString::from(format!("{}-grid", pane_id.element_key()));
+
+    uniform_list(
+        list_id,
+        row_count,
+        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            let t = this.theme;
+            let pane_is_active = this.active_pane == pane_id;
+            let mut rows = Vec::with_capacity(range.len());
+
+            for grid_row in range {
+                let start = grid_row * GRID_COLUMNS;
+                let end = (start + GRID_COLUMNS).min(visible_len);
+                let mut tiles: Vec<AnyElement> = Vec::with_capacity(GRID_COLUMNS);
+
+                for row_ix in start..end {
+                    let Some(entry) = this.pane_state(pane_id).tab().model.entry_at(row_ix).cloned()
+                    else {
+                        continue;
+                    };
+                    let is_selected = this.pane_state(pane_id).tab().model.is_selected(row_ix);
+                    let is_cut = this.cut_uris.contains(&entry.uri);
+                    let is_dir = entry.is_dir_like();
+                    let thumb_path = this.thumbnail_cache.get(&entry.uri).cloned();
+                    if thumb_path.is_none() && !is_dir && entry.uri.is_local_file() {
+                        this.ensure_thumbnail(&entry, cx);
+                    }
+
+                    let preview_el: AnyElement = if let Some(path) = thumb_path {
+                        img(path)
+                            .w(px(72.0))
+                            .h(px(72.0))
+                            .rounded(px(3.0))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(64.0))
+                            .h(px(64.0))
+                            .rounded(px(4.0))
+                            .bg(t.bg_badge)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family("monospace")
+                            .text_xs()
+                            .text_color(if is_dir { t.accent_dir } else { t.text_muted })
+                            .child(entry.kind.short_label())
+                            .into_any_element()
+                    };
+
+                    let entry_uri = entry.uri.clone();
+                    tiles.push(
+                        div()
+                            .id(SharedString::from(format!("tile-{row_ix}")))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(GRID_ROW_HEIGHT_PX - 8.0))
+                            .p_2()
+                            .rounded(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .cursor_pointer()
+                            .border_1()
+                            .when(is_cut, |el| el.opacity(0.55))
+                            .when(is_selected && pane_is_active, |el| {
+                                el.bg(t.bg_selected).border_color(t.border_focused)
+                            })
+                            .when(is_selected && !pane_is_active, |el| {
+                                el.bg(t.bg_selected_inactive).border_color(t.border)
+                            })
+                            .when(!is_selected, |el| {
+                                el.border_color(t.bg_canvas)
+                                    .hover(|s| s.bg(t.bg_hover).border_color(t.border))
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    this.active_pane = pane_id;
+                                    this.pane_state_mut(pane_id)
+                                        .tab_mut()
+                                        .model
+                                        .select_single(row_ix);
+                                    if ev.click_count >= 2 {
+                                        if is_dir {
+                                            this.navigate_pane(pane_id, entry_uri.clone(), true, cx);
+                                        } else {
+                                            this.open_selected(cx);
+                                        }
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(preview_el)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_center()
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(t.text_primary)
+                                    .child(entry.name),
+                            )
+                            .into_any_element(),
+                    );
+                }
+
+                // Fill trailing empty slots to keep grid columns evenly aligned.
+                while tiles.len() < GRID_COLUMNS {
+                    tiles.push(div().flex_1().min_w_0().into_any_element());
+                }
+
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("grow-{grid_row}")))
+                        .h(px(GRID_ROW_HEIGHT_PX))
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .children(tiles),
+                );
+            }
+
+            rows
+        }),
+    )
+    .track_scroll(&scroll_handle)
+    .size_full()
+    .into_any_element()
+}
+
+fn render_trash_bar(
+    view: &WorkspaceView,
+    pane_id: PaneId,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let t = view.theme;
+    div()
+        .h(px(28.0))
+        .flex_shrink_0()
+        .w_full()
+        .px_2()
+        .bg(t.bg_input)
+        .border_b_1()
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .child(div().text_color(t.text_secondary).child("Trash"))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("btn-restore-trash")
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(3.0))
+                        .bg(t.bg_selected)
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            let uris = this.pane_state(pane_id).tab().model.selected_uris();
+                            if !uris.is_empty() {
+                                this.services
+                                    .ops
+                                    .enqueue(FileOperation::RestoreFromTrash { targets: uris });
+                                this.refresh_pane(pane_id, cx);
+                            }
+                        }))
+                        .child("Restore Selected"),
+                )
+                .child(
+                    div()
+                        .id("btn-empty-trash")
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(3.0))
+                        .bg(t.bg_badge)
+                        .text_color(t.danger)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.services.ops.enqueue(FileOperation::EmptyTrash);
+                            this.refresh_pane(pane_id, cx);
+                        }))
+                        .child("Empty Trash"),
+                ),
         )
         .into_any_element()
 }
@@ -337,6 +598,8 @@ fn render_path_bar(
 
     let crumbs = uri.breadcrumbs();
     let last_ix = crumbs.len().saturating_sub(1);
+    let is_bookmarked = view.bookmarks.iter().any(|b| b.uri == *uri);
+
     let mut row = div()
         .id(SharedString::from(format!("{}-path", pane_id.element_key())))
         .h(px(PATH_BAR_HEIGHT_PX))
@@ -348,7 +611,7 @@ fn render_path_bar(
         .border_color(t.border)
         .flex()
         .items_center()
-        .gap_0p5()
+        .justify_between()
         .overflow_hidden()
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             this.active_pane = pane_id;
@@ -357,12 +620,13 @@ fn render_path_bar(
             cx.notify();
         }));
 
+    let mut crumbs_row = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden();
     for (ix, (label, target_uri)) in crumbs.into_iter().enumerate() {
         let is_last = ix == last_ix;
         if ix > 1 {
-            row = row.child(div().text_xs().text_color(t.text_muted).child("/"));
+            crumbs_row = crumbs_row.child(div().text_xs().text_color(t.text_muted).child("/"));
         }
-        row = row.child(
+        crumbs_row = crumbs_row.child(
             div()
                 .id(SharedString::from(format!(
                     "{}-crumb-{ix}",
@@ -390,6 +654,27 @@ fn render_path_bar(
                 .child(label),
         );
     }
+
+    row = row.child(crumbs_row).child(
+        div()
+            .id(SharedString::from(format!("{}-pin", pane_id.element_key())))
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(3.0))
+            .text_xs()
+            .cursor_pointer()
+            .text_color(if is_bookmarked { t.warning } else { t.text_muted })
+            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.active_pane = pane_id;
+                    this.toggle_bookmark_current(cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(if is_bookmarked { "Pinned" } else { "Pin" }),
+    );
 
     row.into_any_element()
 }

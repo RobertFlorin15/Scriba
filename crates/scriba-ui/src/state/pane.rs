@@ -26,6 +26,14 @@ impl PaneId {
     }
 }
 
+/// Directory presentation mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    List,
+    Grid,
+}
+
 /// Active inline editing / modal input mode (suppresses Vim single-key bindings).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputMode {
@@ -58,6 +66,7 @@ pub struct TabState {
     pub back_stack: Vec<ScribaUri>,
     pub forward_stack: Vec<ScribaUri>,
     pub model: DirModel,
+    pub view_mode: ViewMode,
     pub scroll_handle: UniformListScrollHandle,
 }
 
@@ -68,12 +77,16 @@ impl TabState {
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             model: DirModel::default(),
+            view_mode: ViewMode::List,
             scroll_handle: UniformListScrollHandle::new(),
         }
     }
 
     /// Short display title for the tab strip.
     pub fn title(&self) -> String {
+        if self.uri.scheme() == "trash" {
+            return "Trash".into();
+        }
         self.uri
             .file_name()
             .unwrap_or_else(|| self.uri.display_path())

@@ -1,7 +1,7 @@
 use crate::ScribaUri;
 
 /// Unique identifier for an enqueued file operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId(pub u64);
 
 /// High-level asynchronous file operations managed by the operations queue.

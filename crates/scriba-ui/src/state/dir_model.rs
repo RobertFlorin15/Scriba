@@ -1,15 +1,22 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use scriba_core::{FilterSpec, ScribaUri, SortDirection, SortField, SortSpec, VfsEntry};
 
-/// Holds directory entries immutably alongside a sorted/filtered index permutation.
+/// Holds directory entries immutably alongside a sorted/filtered index permutation
+/// and multi-selection state.
 #[derive(Clone, Debug)]
 pub struct DirModel {
     pub entries: Arc<Vec<VfsEntry>>,
     pub visible_indices: Vec<usize>,
     pub sort: SortSpec,
     pub filter: FilterSpec,
+    /// Primary cursor row used for keyboard navigation and range selection.
     pub selected_row: Option<usize>,
+    /// Multi-selection set (row indices in `visible_indices`).
+    pub selected_rows: HashSet<usize>,
+    /// Anchor row for `Shift+Click` / `Shift+Arrow` range selection.
+    pub selection_anchor: Option<usize>,
     pub loading: bool,
     pub error: Option<String>,
 }
@@ -22,6 +29,8 @@ impl Default for DirModel {
             sort: SortSpec::default(),
             filter: FilterSpec::default(),
             selected_row: None,
+            selected_rows: HashSet::new(),
+            selection_anchor: None,
             loading: false,
             error: None,
         }
@@ -35,35 +44,106 @@ impl DirModel {
         self.entries.get(entry_ix)
     }
 
-    /// Returns the currently selected entry, if any.
+    /// Returns the primary cursor entry, if any.
     pub fn selected_entry(&self) -> Option<&VfsEntry> {
         self.selected_row.and_then(|row| self.entry_at(row))
     }
 
-    /// Returns the URI of the currently selected entry, if any.
+    /// Returns the URI of the primary cursor entry, if any.
     pub fn selected_uri(&self) -> Option<ScribaUri> {
         self.selected_entry().map(|e| e.uri.clone())
     }
 
-    /// Selects a row by URI after a re-sort, reload, or filter update.
-    pub fn select_uri(&mut self, uri: &ScribaUri) {
-        self.selected_row = self.visible_indices.iter().position(|&ix| {
-            self.entries
-                .get(ix)
-                .is_some_and(|entry| &entry.uri == uri)
-        });
-        if self.selected_row.is_none() && !self.visible_indices.is_empty() {
+    /// Returns all selected URIs (falling back to the cursor row if multi-set is empty).
+    pub fn selected_uris(&self) -> Vec<ScribaUri> {
+        if !self.selected_rows.is_empty() {
+            let mut rows: Vec<usize> = self.selected_rows.iter().copied().collect();
+            rows.sort_unstable();
+            return rows
+                .into_iter()
+                .filter_map(|r| self.entry_at(r).map(|e| e.uri.clone()))
+                .collect();
+        }
+        self.selected_uri().into_iter().collect()
+    }
+
+    /// Returns `true` if `row` is selected.
+    pub fn is_selected(&self, row: usize) -> bool {
+        self.selected_rows.contains(&row) || self.selected_row == Some(row)
+    }
+
+    /// Replaces selection with a single row.
+    pub fn select_single(&mut self, row: usize) {
+        self.selected_row = Some(row);
+        self.selection_anchor = Some(row);
+        self.selected_rows.clear();
+        self.selected_rows.insert(row);
+    }
+
+    /// Toggles `row` inside the multi-selection set.
+    pub fn toggle_row(&mut self, row: usize) {
+        self.selected_row = Some(row);
+        self.selection_anchor = Some(row);
+        if !self.selected_rows.remove(&row) {
+            self.selected_rows.insert(row);
+        }
+    }
+
+    /// Extends selection from `selection_anchor` to `row`.
+    pub fn select_range_to(&mut self, row: usize) {
+        let anchor = self.selection_anchor.unwrap_or(row);
+        let (lo, hi) = if anchor <= row {
+            (anchor, row)
+        } else {
+            (row, anchor)
+        };
+        self.selected_rows.clear();
+        for ix in lo..=hi {
+            self.selected_rows.insert(ix);
+        }
+        self.selected_row = Some(row);
+        self.selection_anchor = Some(anchor);
+    }
+
+    /// Selects every visible entry.
+    pub fn select_all(&mut self) {
+        self.selected_rows.clear();
+        for ix in 0..self.visible_indices.len() {
+            self.selected_rows.insert(ix);
+        }
+        if !self.visible_indices.is_empty() && self.selected_row.is_none() {
             self.selected_row = Some(0);
         }
     }
 
-    /// Ensures `selected_row` remains within bounds of `visible_indices`.
-    pub fn clamp_selection(&mut self) {
-        if self.visible_indices.is_empty() {
-            self.selected_row = None;
+    /// Selects a row by URI after a re-sort, reload, or filter update.
+    pub fn select_uri(&mut self, uri: &ScribaUri) {
+        let found = self.visible_indices.iter().position(|&ix| {
+            self.entries
+                .get(ix)
+                .is_some_and(|entry| &entry.uri == uri)
+        });
+        if let Some(row) = found {
+            self.select_single(row);
         } else {
-            let max = self.visible_indices.len() - 1;
-            self.selected_row = Some(self.selected_row.unwrap_or(0).min(max));
+            self.clamp_selection();
+        }
+    }
+
+    /// Ensures `selected_row` and `selected_rows` remain within bounds of `visible_indices`.
+    pub fn clamp_selection(&mut self) {
+        let len = self.visible_indices.len();
+        self.selected_rows.retain(|&ix| ix < len);
+        if len == 0 {
+            self.selected_row = None;
+            self.selection_anchor = None;
+        } else {
+            let max = len - 1;
+            let row = self.selected_row.unwrap_or(0).min(max);
+            self.selected_row = Some(row);
+            if self.selected_rows.is_empty() {
+                self.selected_rows.insert(row);
+            }
         }
     }
 

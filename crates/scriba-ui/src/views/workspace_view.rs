@@ -1,5 +1,7 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, AsyncApp, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
@@ -7,26 +9,38 @@ use gpui::{
     Styled, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use scriba_core::{
-    Bookmark, ScribaUri, SortField, UserDirs, compute_visible_indices,
+    Bookmark, ClipboardAction, ConflictRequest, ConflictResolution, DesktopApp,
+    FileClipboardPayload, FileOperation, OpId, OpProgress, OpState, ScribaUri, SortField,
+    ThumbnailSize, UserDirs, VfsEntry, compute_visible_indices,
 };
 
 use crate::AppServices;
 use crate::keymap::{
-    CancelMode, CloseTab, FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, JumpBottom,
-    JumpTop, MoveDown, MoveUp, NewFolder, NewTab, NextTab, OpenSelected, PageDown, PageUp, PrevTab,
-    Quit, Refresh, RenameSelected, SortByModified, SortByName, SortBySize, StartFilter,
-    ToggleHidden, ToggleSidebar, ToggleSplitPane,
+    CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
+    FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, JumpBottom, JumpTop, MoveDown,
+    MoveUp, NewFolder, NewTab, NextTab, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere,
+    PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectUp,
+    SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter, ToggleHidden,
+    ToggleSelect, ToggleSidebar, ToggleSplitPane, TrashSelected,
 };
-use crate::state::{InputMode, PaneId, PaneState, TabState};
+use crate::state::{InputMode, PaneId, PaneState, TabState, ViewMode};
 use crate::theme::{TAB_BAR_HEIGHT_PX, Theme};
+use crate::views::ops_ui::{render_conflict_modal, render_open_with_modal, render_ops_drawer};
 use crate::views::pane_view::render_pane;
 use crate::views::sidebar::render_sidebar;
 use crate::views::status_bar::render_status_bar;
 
 const PAGE_STEP: usize = 24;
 
+/// State for the "Open With..." application picker modal.
+pub struct OpenWithState {
+    pub uri: ScribaUri,
+    pub mime: String,
+    pub apps: Vec<DesktopApp>,
+}
+
 /// Root GPUI view coordinating sidebar, multi-tab dual-pane browser, async VFS
-/// streams, live directory watchers, and Vim/desktop keyboard navigation.
+/// streams, live directory watchers, ops queue, clipboard, thumbnails, and modals.
 pub struct WorkspaceView {
     pub services: AppServices,
     pub theme: Theme,
@@ -40,7 +54,16 @@ pub struct WorkspaceView {
     pub bookmarks: Vec<Bookmark>,
     pub input_mode: InputMode,
     pub status_message: Option<String>,
+    pub cut_uris: HashSet<ScribaUri>,
+    pub thumbnail_cache: HashMap<ScribaUri, PathBuf>,
+    pub thumbnail_inflight: HashSet<ScribaUri>,
+    pub thumbnail_epoch: u64,
+    pub op_progress: BTreeMap<OpId, OpProgress>,
+    pub active_conflict: Option<ConflictRequest>,
+    pub open_with_modal: Option<OpenWithState>,
     _bookmarks_watch_task: Task<()>,
+    _op_progress_task: Task<()>,
+    _op_conflict_task: Task<()>,
 }
 
 impl Focusable for WorkspaceView {
@@ -54,12 +77,51 @@ impl WorkspaceView {
         let user_dirs = services.interop.user_dirs();
         let bookmarks = services.interop.read_bookmarks().unwrap_or_default();
         let bookmarks_rx = services.interop.watch_bookmarks();
+        let progress_rx = services.ops.subscribe_progress();
+        let conflict_rx = services.ops.subscribe_conflicts();
 
         let bookmarks_watch_task =
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 while let Ok(updated) = bookmarks_rx.recv().await {
                     let ok = this.update(cx, |view, cx| {
                         view.bookmarks = updated;
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            });
+
+        let op_progress_task =
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                while let Ok(prog) = progress_rx.recv().await {
+                    let ok = this.update(cx, |view, cx| {
+                        let completed = matches!(
+                            prog.state,
+                            OpState::Completed | OpState::Cancelled | OpState::Failed(_)
+                        );
+                        view.op_progress.insert(prog.op_id, prog);
+                        if completed {
+                            let active = view.active_pane;
+                            view.refresh_pane(active, cx);
+                            if view.split_enabled {
+                                view.refresh_pane(active.other(), cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                }
+            });
+
+        let op_conflict_task =
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                while let Ok(req) = conflict_rx.recv().await {
+                    let ok = this.update(cx, |view, cx| {
+                        view.active_conflict = Some(req);
                         cx.notify();
                     });
                     if ok.is_err() {
@@ -81,7 +143,16 @@ impl WorkspaceView {
             bookmarks,
             input_mode: InputMode::None,
             status_message: None,
+            cut_uris: HashSet::new(),
+            thumbnail_cache: HashMap::new(),
+            thumbnail_inflight: HashSet::new(),
+            thumbnail_epoch: 1,
+            op_progress: BTreeMap::new(),
+            active_conflict: None,
+            open_with_modal: None,
             _bookmarks_watch_task: bookmarks_watch_task,
+            _op_progress_task: op_progress_task,
+            _op_conflict_task: op_conflict_task,
         };
 
         view.navigate_pane(PaneId::Left, initial_uri, false, cx);
@@ -106,6 +177,43 @@ impl WorkspaceView {
         self.pane_state(self.active_pane)
     }
 
+    pub fn refresh_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let uri = self.pane_state(pane_id).tab().uri.clone();
+        self.navigate_pane(pane_id, uri, false, cx);
+    }
+
+    /// Requests a shared Freedesktop thumbnail asynchronously for a grid tile.
+    pub fn ensure_thumbnail(&mut self, entry: &VfsEntry, cx: &mut Context<Self>) {
+        if self.thumbnail_inflight.contains(&entry.uri)
+            || self.thumbnail_cache.contains_key(&entry.uri)
+        {
+            return;
+        }
+        let uri = entry.uri.clone();
+        let mtime = entry
+            .modified
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let epoch = self.thumbnail_epoch;
+        self.thumbnail_inflight.insert(uri.clone());
+
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = interop
+                .request_thumbnail(&uri, mtime, ThumbnailSize::Normal, epoch)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.thumbnail_inflight.remove(&uri);
+                if let Ok(Some(path)) = res {
+                    view.thumbnail_cache.insert(uri, path);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Navigates a pane's active tab to `uri`, streaming batches off the main thread.
     pub fn navigate_pane(
         &mut self,
@@ -114,6 +222,7 @@ impl WorkspaceView {
         push_history: bool,
         cx: &mut Context<Self>,
     ) {
+        self.thumbnail_epoch = self.thumbnail_epoch.wrapping_add(1);
         let prev_selected = {
             let tab = self.pane_state(pane_id).tab();
             if tab.uri == uri {
@@ -270,35 +379,72 @@ impl WorkspaceView {
         self.schedule_sort(pane_id, None, cx);
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let pane_id = self.active_pane;
-        let tab = self.pane_state_mut(pane_id).tab_mut();
-        let len = tab.model.visible_indices.len();
-        if len == 0 {
-            return;
+    pub fn answer_conflict(
+        &mut self,
+        resolution: ConflictResolution,
+        apply_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(req) = self.active_conflict.take() {
+            let _ = req.reply.try_send((resolution, apply_all));
+            cx.notify();
         }
-        let current = tab.model.selected_row.unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
-        tab.model.selected_row = Some(next);
-        tab.scroll_handle
-            .scroll_to_item(next, ScrollStrategy::Nearest);
+    }
+
+    pub fn open_with_app(&mut self, app_id: String, uri: ScribaUri, cx: &mut Context<Self>) {
+        self.open_with_modal = None;
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = interop.open_with(&app_id, &[uri], None).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = res {
+                    view.status_message = Some(format!("Open With failed: {err}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
-    fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
-        let tab = self.pane_state_mut(self.active_pane).tab_mut();
-        let len = tab.model.visible_indices.len();
-        if len == 0 {
-            return;
+    pub fn set_default_and_open(
+        &mut self,
+        mime: String,
+        app_id: String,
+        uri: ScribaUri,
+        cx: &mut Context<Self>,
+    ) {
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let _ = interop.set_default_app(&mime, &app_id).await;
+            let res = interop.open_with(&app_id, &[uri], None).await;
+            let _ = this.update(cx, |view, cx| {
+                view.open_with_modal = None;
+                view.status_message = match res {
+                    Ok(()) => Some(format!("Set {app_id} as default for {mime}")),
+                    Err(err) => Some(format!("Launch failed: {err}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_bookmark_current(&mut self, cx: &mut Context<Self>) {
+        let uri = self.active_pane_state().tab().uri.clone();
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.uri == uri) {
+            self.bookmarks.remove(pos);
+            self.status_message = Some("Removed bookmark".into());
+        } else {
+            let label = uri.file_name().unwrap_or_else(|| uri.display_path());
+            self.bookmarks.push(Bookmark { uri, label });
+            self.status_message = Some("Pinned to GTK bookmarks".into());
         }
-        let target = index.min(len - 1);
-        tab.model.selected_row = Some(target);
-        tab.scroll_handle
-            .scroll_to_item(target, ScrollStrategy::Nearest);
+        let _ = self.services.interop.save_bookmarks(&self.bookmarks);
         cx.notify();
     }
 
-    fn open_selected(&mut self, cx: &mut Context<Self>) {
+    pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
         let entry = self
             .pane_state(pane_id)
@@ -312,12 +458,63 @@ impl WorkspaceView {
         if entry.is_dir_like() {
             self.navigate_pane(pane_id, entry.uri, true, cx);
         } else {
-            self.status_message = Some(format!(
-                "Selected {} (app launch via gio::AppInfo lands in Phase 2)",
-                entry.name
-            ));
-            cx.notify();
+            let uri = entry.uri.clone();
+            let name = entry.name.clone();
+            let interop = self.services.interop.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = interop.open_default(&[uri], None).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.status_message = match res {
+                        Ok(()) => Some(format!("Opened {name}")),
+                        Err(err) => Some(format!("Failed to open {name}: {err}")),
+                    };
+                    cx.notify();
+                });
+            })
+            .detach();
         }
+    }
+
+    fn move_selection(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let tab = self.pane_state_mut(pane_id).tab_mut();
+        let len = tab.model.visible_indices.len();
+        if len == 0 {
+            return;
+        }
+        let current = tab.model.selected_row.unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
+        if extend {
+            tab.model.select_range_to(next);
+        } else {
+            tab.model.select_single(next);
+        }
+        let scroll_ix = if tab.view_mode == ViewMode::Grid {
+            next / 5
+        } else {
+            next
+        };
+        tab.scroll_handle
+            .scroll_to_item(scroll_ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        let tab = self.pane_state_mut(self.active_pane).tab_mut();
+        let len = tab.model.visible_indices.len();
+        if len == 0 {
+            return;
+        }
+        let target = index.min(len - 1);
+        tab.model.select_single(target);
+        let scroll_ix = if tab.view_mode == ViewMode::Grid {
+            target / 5
+        } else {
+            target
+        };
+        tab.scroll_handle
+            .scroll_to_item(scroll_ix, ScrollStrategy::Nearest);
+        cx.notify();
     }
 
     fn go_parent(&mut self, cx: &mut Context<Self>) {
@@ -328,24 +525,54 @@ impl WorkspaceView {
         }
     }
 
+    fn write_clipboard(&mut self, action: ClipboardAction, cx: &mut Context<Self>) {
+        let uris = self.active_pane_state().tab().model.selected_uris();
+        if uris.is_empty() {
+            return;
+        }
+        if action == ClipboardAction::Cut {
+            self.cut_uris = uris.iter().cloned().collect();
+        } else {
+            self.cut_uris.clear();
+        }
+        let payload = FileClipboardPayload {
+            action,
+            uris: uris.clone(),
+        };
+        let count = uris.len();
+        let verb = if action == ClipboardAction::Cut {
+            "Cut"
+        } else {
+            "Copied"
+        };
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = interop.write_file_clipboard(&payload).await;
+            let _ = this.update(cx, |view, cx| {
+                view.status_message = match res {
+                    Ok(()) => Some(format!("{verb} {count} item(s) to clipboard")),
+                    Err(err) => Some(format!("Clipboard error: {err}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn commit_input(&mut self, cx: &mut Context<Self>) {
         let mode = std::mem::replace(&mut self.input_mode, InputMode::None);
         let pane_id = self.active_pane;
         match mode {
             InputMode::None => {}
-            InputMode::Filter { .. } => {
-                // Keep filter active until cleared or Esc pressed.
-                cx.notify();
-            }
-            InputMode::PathEdit { buffer } => {
-                match ScribaUri::parse(&buffer) {
-                    Ok(uri) => self.navigate_pane(pane_id, uri, true, cx),
-                    Err(err) => {
-                        self.status_message = Some(format!("Invalid path: {err}"));
-                        cx.notify();
-                    }
+            InputMode::Filter { .. } => cx.notify(),
+            InputMode::PathEdit { buffer } => match ScribaUri::parse(&buffer) {
+                Ok(uri) => self.navigate_pane(pane_id, uri, true, cx),
+                Err(err) => {
+                    self.status_message = Some(format!("Invalid path: {err}"));
+                    cx.notify();
                 }
-            }
+            },
             InputMode::NewFolder { buffer } => {
                 let name = buffer.trim().to_string();
                 if name.is_empty() {
@@ -360,8 +587,7 @@ impl WorkspaceView {
                         match res {
                             Ok(()) => {
                                 view.status_message = Some(format!("Created folder '{name}'"));
-                                let cur = view.pane_state(pane_id).tab().uri.clone();
-                                view.navigate_pane(pane_id, cur, false, cx);
+                                view.refresh_pane(pane_id, cx);
                             }
                             Err(err) => {
                                 view.status_message = Some(format!("Create folder failed: {err}"));
@@ -390,8 +616,7 @@ impl WorkspaceView {
                         match res {
                             Ok(()) => {
                                 view.status_message = Some(format!("Renamed to '{name}'"));
-                                let cur = view.pane_state(pane_id).tab().uri.clone();
-                                view.navigate_pane(pane_id, cur, false, cx);
+                                view.refresh_pane(pane_id, cx);
                             }
                             Err(err) => {
                                 view.status_message = Some(format!("Rename failed: {err}"));
@@ -497,11 +722,35 @@ impl WorkspaceView {
     // ---- Action handlers ----
 
     fn on_move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(1, cx);
+        self.move_selection(1, false, cx);
     }
 
     fn on_move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-1, cx);
+        self.move_selection(-1, false, cx);
+    }
+
+    fn on_select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(1, true, cx);
+    }
+
+    fn on_select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(-1, true, cx);
+    }
+
+    fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane_state_mut(self.active_pane)
+            .tab_mut()
+            .model
+            .select_all();
+        cx.notify();
+    }
+
+    fn on_toggle_select(&mut self, _: &ToggleSelect, _: &mut Window, cx: &mut Context<Self>) {
+        let model = &mut self.pane_state_mut(self.active_pane).tab_mut().model;
+        if let Some(row) = model.selected_row {
+            model.toggle_row(row);
+            cx.notify();
+        }
     }
 
     fn on_jump_top(&mut self, _: &JumpTop, _: &mut Window, cx: &mut Context<Self>) {
@@ -514,15 +763,34 @@ impl WorkspaceView {
     }
 
     fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-(PAGE_STEP as isize), cx);
+        self.move_selection(-(PAGE_STEP as isize), false, cx);
     }
 
     fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(PAGE_STEP as isize, cx);
+        self.move_selection(PAGE_STEP as isize, false, cx);
     }
 
     fn on_open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
         self.open_selected(cx);
+    }
+
+    fn on_open_with_modal(&mut self, _: &OpenWithModal, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(uri) = self.active_pane_state().tab().model.selected_uri() else {
+            return;
+        };
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mime = interop
+                .detect_mime(&uri)
+                .await
+                .unwrap_or_else(|_| "application/octet-stream".into());
+            let apps = interop.apps_for_mime(&mime).await.unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.open_with_modal = Some(OpenWithState { uri, mime, apps });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_go_parent(&mut self, _: &GoParent, _: &mut Window, cx: &mut Context<Self>) {
@@ -534,10 +802,9 @@ impl WorkspaceView {
         let next = {
             let tab = self.pane_state_mut(pane_id).tab_mut();
             let prev = tab.back_stack.pop();
-            if let Some(ref p) = prev {
+            if prev.is_some() {
                 let current = tab.uri.clone();
                 tab.forward_stack.push(current);
-                let _ = p;
             }
             prev
         };
@@ -644,9 +911,7 @@ impl WorkspaceView {
     }
 
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
-        let pane_id = self.active_pane;
-        let uri = self.pane_state(pane_id).tab().uri.clone();
-        self.navigate_pane(pane_id, uri, false, cx);
+        self.refresh_pane(self.active_pane, cx);
     }
 
     fn on_start_filter(&mut self, _: &StartFilter, _: &mut Window, cx: &mut Context<Self>) {
@@ -656,7 +921,12 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.input_mode.is_active() {
+        if self.open_with_modal.is_some() {
+            self.open_with_modal = None;
+            cx.notify();
+        } else if self.active_conflict.is_some() {
+            self.answer_conflict(ConflictResolution::CancelAll, false, cx);
+        } else if self.input_mode.is_active() {
             self.input_mode = InputMode::None;
             cx.notify();
         } else if !self.active_pane_state().tab().model.filter.query.is_empty() {
@@ -690,7 +960,12 @@ impl WorkspaceView {
     }
 
     fn on_rename_selected(&mut self, _: &RenameSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let entry = self.active_pane_state().tab().model.selected_entry().cloned();
+        let entry = self
+            .active_pane_state()
+            .tab()
+            .model
+            .selected_entry()
+            .cloned();
         if let Some(entry) = entry {
             self.input_mode = InputMode::Rename {
                 target: entry.uri,
@@ -698,6 +973,104 @@ impl WorkspaceView {
             };
             cx.notify();
         }
+    }
+
+    fn on_copy_selected(&mut self, _: &CopySelected, _: &mut Window, cx: &mut Context<Self>) {
+        self.write_clipboard(ClipboardAction::Copy, cx);
+    }
+
+    fn on_cut_selected(&mut self, _: &CutSelected, _: &mut Window, cx: &mut Context<Self>) {
+        self.write_clipboard(ClipboardAction::Cut, cx);
+    }
+
+    fn on_paste_here(&mut self, _: &PasteHere, _: &mut Window, cx: &mut Context<Self>) {
+        let dest = self.active_pane_state().tab().uri.clone();
+        let interop = self.services.interop.clone();
+        let ops = self.services.ops.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(Some(payload)) = interop.read_file_clipboard().await else {
+                return;
+            };
+            let count = payload.uris.len();
+            let op = match payload.action {
+                ClipboardAction::Copy => FileOperation::Copy {
+                    sources: payload.uris,
+                    destination_dir: dest,
+                },
+                ClipboardAction::Cut => FileOperation::Move {
+                    sources: payload.uris,
+                    destination_dir: dest,
+                },
+            };
+            ops.enqueue(op);
+            let _ = this.update(cx, |view, cx| {
+                if payload.action == ClipboardAction::Cut {
+                    view.cut_uris.clear();
+                }
+                view.status_message = Some(format!("Queued paste of {count} item(s)"));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_trash_selected(&mut self, _: &TrashSelected, _: &mut Window, cx: &mut Context<Self>) {
+        let uris = self.active_pane_state().tab().model.selected_uris();
+        if uris.is_empty() {
+            return;
+        }
+        let count = uris.len();
+        self.services
+            .ops
+            .enqueue(FileOperation::Trash { targets: uris });
+        self.status_message = Some(format!("Moving {count} item(s) to Trash"));
+        cx.notify();
+    }
+
+    fn on_delete_permanent(&mut self, _: &DeletePermanent, _: &mut Window, cx: &mut Context<Self>) {
+        let uris = self.active_pane_state().tab().model.selected_uris();
+        if uris.is_empty() {
+            return;
+        }
+        let count = uris.len();
+        self.services
+            .ops
+            .enqueue(FileOperation::DeletePermanent { targets: uris });
+        self.status_message = Some(format!("Permanently deleting {count} item(s)"));
+        cx.notify();
+    }
+
+    fn on_extract_selected(&mut self, _: &ExtractSelected, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .active_pane_state()
+            .tab()
+            .model
+            .selected_entry()
+            .cloned()
+        else {
+            return;
+        };
+        let dest = self.active_pane_state().tab().uri.clone();
+        self.services.ops.enqueue(FileOperation::ExtractArchive {
+            archive: entry.uri,
+            destination_dir: dest,
+        });
+        self.status_message = Some(format!("Extracting {}", entry.name));
+        cx.notify();
+    }
+
+    fn on_pin_bookmark(&mut self, _: &PinBookmark, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_bookmark_current(cx);
+    }
+
+    fn on_set_view_list(&mut self, _: &SetViewList, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane_state_mut(self.active_pane).tab_mut().view_mode = ViewMode::List;
+        cx.notify();
+    }
+
+    fn on_set_view_grid(&mut self, _: &SetViewGrid, _: &mut Window, cx: &mut Context<Self>) {
+        self.pane_state_mut(self.active_pane).tab_mut().view_mode = ViewMode::Grid;
+        cx.notify();
     }
 
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
@@ -716,8 +1089,15 @@ impl WorkspaceView {
             .map(|(i, tab)| (i, tab.title()))
             .collect();
         let show_hidden = self.pane_state(pane_id).tab().model.filter.show_hidden;
+        let view_mode = self.pane_state(pane_id).tab().view_mode;
 
-        let mut tab_strip = div().flex().items_center().gap_1().flex_1().min_w_0().overflow_hidden();
+        let mut tab_strip = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden();
         for (ix, title) in tabs {
             let is_cur = ix == active_tab_ix;
             tab_strip = tab_strip.child(
@@ -749,14 +1129,20 @@ impl WorkspaceView {
             );
         }
 
-        tab_strip = tab_strip.child(toolbar_btn("btn-new-tab", "+", false, t, cx.listener(|this, _ev, _w, cx| {
-            let pane_id = this.active_pane;
-            let uri = this.pane_state(pane_id).tab().uri.clone();
-            let pane = this.pane_state_mut(pane_id);
-            pane.tabs.push(TabState::new(uri.clone()));
-            pane.active_tab = pane.tabs.len() - 1;
-            this.navigate_pane(pane_id, uri, false, cx);
-        })));
+        tab_strip = tab_strip.child(toolbar_btn(
+            "btn-new-tab",
+            "+",
+            false,
+            t,
+            cx.listener(|this, _ev, _w, cx| {
+                let pane_id = this.active_pane;
+                let uri = this.pane_state(pane_id).tab().uri.clone();
+                let pane = this.pane_state_mut(pane_id);
+                pane.tabs.push(TabState::new(uri.clone()));
+                pane.active_tab = pane.tabs.len() - 1;
+                this.navigate_pane(pane_id, uri, false, cx);
+            }),
+        ));
 
         div()
             .h(px(TAB_BAR_HEIGHT_PX))
@@ -784,56 +1170,58 @@ impl WorkspaceView {
                 "<",
                 false,
                 t,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.on_go_back(&GoBack, _w, cx);
-                }),
+                cx.listener(|this, _ev, _w, cx| this.on_go_back(&GoBack, _w, cx)),
             ))
             .child(toolbar_btn(
                 "btn-fwd",
                 ">",
                 false,
                 t,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.on_go_forward(&GoForward, _w, cx);
-                }),
+                cx.listener(|this, _ev, _w, cx| this.on_go_forward(&GoForward, _w, cx)),
             ))
             .child(toolbar_btn(
                 "btn-up",
                 "^",
                 false,
                 t,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.go_parent(cx);
-                }),
+                cx.listener(|this, _ev, _w, cx| this.go_parent(cx)),
             ))
             .child(div().w(px(1.0)).h(px(16.0)).bg(t.border))
             .child(tab_strip)
+            .child(toolbar_btn(
+                "btn-view-list",
+                "List",
+                view_mode == ViewMode::List,
+                t,
+                cx.listener(|this, _ev, _w, cx| this.on_set_view_list(&SetViewList, _w, cx)),
+            ))
+            .child(toolbar_btn(
+                "btn-view-grid",
+                "Grid",
+                view_mode == ViewMode::Grid,
+                t,
+                cx.listener(|this, _ev, _w, cx| this.on_set_view_grid(&SetViewGrid, _w, cx)),
+            ))
             .child(toolbar_btn(
                 "btn-hidden",
                 ".*",
                 show_hidden,
                 t,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.on_toggle_hidden(&ToggleHidden, _w, cx);
-                }),
+                cx.listener(|this, _ev, _w, cx| this.on_toggle_hidden(&ToggleHidden, _w, cx)),
             ))
             .child(toolbar_btn(
                 "btn-split",
                 "Split",
                 self.split_enabled,
                 t,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.on_toggle_split(&ToggleSplitPane, _w, cx);
-                }),
+                cx.listener(|this, _ev, _w, cx| this.on_toggle_split(&ToggleSplitPane, _w, cx)),
             ))
             .child(toolbar_btn(
                 "btn-refresh",
                 "Reload",
                 false,
                 t,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.on_refresh(&Refresh, _w, cx);
-                }),
+                cx.listener(|this, _ev, _w, cx| this.on_refresh(&Refresh, _w, cx)),
             ))
             .into_any_element()
     }
@@ -884,8 +1272,13 @@ impl Render for WorkspaceView {
                 .child(render_pane(self, PaneId::Right, cx));
         }
 
+        let ops_drawer = render_ops_drawer(self, cx);
+        let conflict_modal = render_conflict_modal(self, cx);
+        let open_with_modal = render_open_with_modal(self, cx);
+
         div()
             .id("scriba-workspace")
+            .relative()
             .size_full()
             .bg(t.bg_canvas)
             .text_color(t.text_primary)
@@ -912,6 +1305,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_sort_by_name))
             .on_action(cx.listener(Self::on_sort_by_size))
             .on_action(cx.listener(Self::on_sort_by_modified))
+            .on_action(cx.listener(Self::on_pin_bookmark))
+            .on_action(cx.listener(Self::on_set_view_list))
+            .on_action(cx.listener(Self::on_set_view_grid))
             .child(self.render_toolbar(cx))
             .child(
                 div()
@@ -924,16 +1320,30 @@ impl Render for WorkspaceView {
                     .track_focus(&self.focus_handle)
                     .on_action(cx.listener(Self::on_move_down))
                     .on_action(cx.listener(Self::on_move_up))
+                    .on_action(cx.listener(Self::on_select_down))
+                    .on_action(cx.listener(Self::on_select_up))
+                    .on_action(cx.listener(Self::on_select_all))
+                    .on_action(cx.listener(Self::on_toggle_select))
                     .on_action(cx.listener(Self::on_jump_top))
                     .on_action(cx.listener(Self::on_jump_bottom))
                     .on_action(cx.listener(Self::on_page_up))
                     .on_action(cx.listener(Self::on_page_down))
                     .on_action(cx.listener(Self::on_open_selected))
+                    .on_action(cx.listener(Self::on_open_with_modal))
                     .on_action(cx.listener(Self::on_go_parent))
                     .on_action(cx.listener(Self::on_start_filter))
                     .on_action(cx.listener(Self::on_focus_next_pane))
+                    .on_action(cx.listener(Self::on_copy_selected))
+                    .on_action(cx.listener(Self::on_cut_selected))
+                    .on_action(cx.listener(Self::on_paste_here))
+                    .on_action(cx.listener(Self::on_trash_selected))
+                    .on_action(cx.listener(Self::on_delete_permanent))
+                    .on_action(cx.listener(Self::on_extract_selected))
                     .child(content),
             )
+            .when_some(ops_drawer, |el, drawer| el.child(drawer))
             .child(render_status_bar(self))
+            .when_some(conflict_modal, |el, m| el.child(m))
+            .when_some(open_with_modal, |el, m| el.child(m))
     }
 }

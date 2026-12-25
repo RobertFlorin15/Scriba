@@ -15,7 +15,8 @@ pub mod volume;
 
 pub use error::{InteropError, VfsError};
 pub use interop::{
-    ClipboardAction, DesktopApp, DesktopInterop, FileClipboardPayload, ThumbnailSize,
+    ClipboardAction, DesktopApp, DesktopInterop, FileClipboardPayload, FileManagerCommand,
+    PortalThemePreference, ThumbnailSize,
 };
 pub use node::{FileKind, VfsEntry, VfsNode};
 pub use ops::{
@@ -27,7 +28,7 @@ pub use query::{
 };
 pub use uri::ScribaUri;
 pub use vfs::{
-    AuthPrompt, AuthPromptKind, AuthResponse, BoxFuture, DirChangeEvent, DirStream, VfsProvider,
-    WatchStream,
+    AuthPrompt, AuthPromptKind, AuthRequest, AuthResponse, BoxFuture, DirChangeEvent, DirStream,
+    VfsProvider, WatchStream,
 };
 pub use volume::{VolumeEvent, VolumeInfo, VolumeKind, VolumeManager};

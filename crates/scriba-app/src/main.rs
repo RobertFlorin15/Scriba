@@ -6,9 +6,9 @@ use gpui::{
 };
 use gpui_platform::application;
 use scriba_core::{DesktopInterop, ScribaUri};
-use scriba_linux_interop::{LinuxDesktopInterop, StubVolumeManager};
+use scriba_linux_interop::{LinuxDesktopInterop, StubVolumeManager, TrashVfsProvider};
 use scriba_ui::{AppServices, WorkspaceView, keymap};
-use scriba_vfs::{CompositeVfsRouter, LocalFsProvider};
+use scriba_vfs::{CompositeVfsRouter, LocalFsProvider, OpQueueEngine};
 
 fn main() {
     let mut initial_arg: Option<String> = None;
@@ -42,7 +42,10 @@ fn main() {
 
     let interop = Arc::new(LinuxDesktopInterop::new());
     let volumes = Arc::new(StubVolumeManager::new());
-    let vfs = Arc::new(CompositeVfsRouter::new(Arc::new(LocalFsProvider::new())));
+    let mut router = CompositeVfsRouter::new(Arc::new(LocalFsProvider::new()));
+    router.register_provider(Arc::new(TrashVfsProvider::new()));
+    let vfs = Arc::new(router);
+    let ops = Arc::new(OpQueueEngine::new(interop.clone()));
 
     let initial_uri = initial_arg
         .and_then(|raw| {
@@ -58,6 +61,7 @@ fn main() {
         vfs,
         interop,
         volumes,
+        ops,
     };
 
     application()

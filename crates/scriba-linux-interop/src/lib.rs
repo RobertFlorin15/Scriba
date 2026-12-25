@@ -1,11 +1,7 @@
 //! Ubuntu / GNOME desktop integration layer for Scriba.
-//!
-//! Phase 1 implements real XDG User Dirs (`~/.config/user-dirs.dirs`) and
-//! bidirectional GTK bookmarks sync (`~/.config/gtk-3.0/bookmarks`) with live
-//! `inotify` updates. Trash, MIME/AppInfo, shared thumbnails, clipboard interop,
-//! UDisks2/LUKS, `org.freedesktop.FileManager1`, and portal theme sync are wired
-//! cleanly behind [`DesktopInterop`] and [`VolumeManager`] for Phases 2–4.
 
+pub mod clipboard;
+pub mod thumbnails;
 pub mod xdg;
 
 use std::path::PathBuf;
@@ -15,10 +11,16 @@ use scriba_core::{
     ScribaUri, ThumbnailSize, UserDirs, VolumeEvent, VolumeInfo, VolumeManager,
 };
 
+pub use clipboard::LinuxClipboard;
+pub use thumbnails::ThumbnailService;
+pub use xdg::trash::TrashVfsProvider;
+
 /// Real Linux/GNOME implementation of [`DesktopInterop`].
 #[derive(Clone)]
 pub struct LinuxDesktopInterop {
     user_dirs: UserDirs,
+    clipboard: LinuxClipboard,
+    thumbnails: ThumbnailService,
 }
 
 impl Default for LinuxDesktopInterop {
@@ -31,69 +33,66 @@ impl LinuxDesktopInterop {
     pub fn new() -> Self {
         Self {
             user_dirs: xdg::user_dirs::load_user_dirs(),
+            clipboard: LinuxClipboard::new(),
+            thumbnails: ThumbnailService::new(),
         }
     }
 }
 
 impl DesktopInterop for LinuxDesktopInterop {
-    fn trash_files(&self, _uris: &[ScribaUri]) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async { Err(InteropError::Unsupported("XDG Trash lands in Phase 2".into())) })
+    fn trash_files(&self, uris: &[ScribaUri]) -> BoxFuture<'_, Result<(), InteropError>> {
+        let uris = uris.to_vec();
+        Box::pin(async move { smol::unblock(move || xdg::trash::trash_files(&uris)).await })
     }
 
-    fn restore_trashed(&self, _trash_uris: &[ScribaUri]) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async { Err(InteropError::Unsupported("XDG Trash lands in Phase 2".into())) })
+    fn restore_trashed(&self, trash_uris: &[ScribaUri]) -> BoxFuture<'_, Result<(), InteropError>> {
+        let uris = trash_uris.to_vec();
+        Box::pin(async move { smol::unblock(move || xdg::trash::restore_trashed(&uris)).await })
     }
 
     fn empty_trash(&self) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async { Err(InteropError::Unsupported("XDG Trash lands in Phase 2".into())) })
+        Box::pin(async move { smol::unblock(xdg::trash::empty_trash).await })
     }
 
-    fn detect_mime(&self, _uri: &ScribaUri) -> BoxFuture<'_, Result<String, InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "MIME detection via gio::ContentType lands in Phase 2".into(),
-            ))
-        })
+    fn detect_mime(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<String, InteropError>> {
+        let uri = uri.clone();
+        Box::pin(async move { smol::unblock(move || xdg::mime_apps::detect_mime(&uri)).await })
     }
 
-    fn apps_for_mime(&self, _mime: &str) -> BoxFuture<'_, Result<Vec<DesktopApp>, InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "AppInfo queries land in Phase 2".into(),
-            ))
-        })
+    fn apps_for_mime(&self, mime: &str) -> BoxFuture<'_, Result<Vec<DesktopApp>, InteropError>> {
+        let mime = mime.to_string();
+        Box::pin(async move { smol::unblock(move || xdg::mime_apps::apps_for_mime(&mime)).await })
     }
 
     fn open_default(
         &self,
-        _uris: &[ScribaUri],
-        _activation_token: Option<String>,
+        uris: &[ScribaUri],
+        activation_token: Option<String>,
     ) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "Default app launch lands in Phase 2".into(),
-            ))
+        let uris = uris.to_vec();
+        Box::pin(async move {
+            smol::unblock(move || xdg::mime_apps::open_default(&uris, activation_token)).await
         })
     }
 
     fn open_with(
         &self,
-        _app_id: &str,
-        _uris: &[ScribaUri],
-        _activation_token: Option<String>,
+        app_id: &str,
+        uris: &[ScribaUri],
+        activation_token: Option<String>,
     ) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "Open With app launch lands in Phase 2".into(),
-            ))
+        let app_id = app_id.to_string();
+        let uris = uris.to_vec();
+        Box::pin(async move {
+            smol::unblock(move || xdg::mime_apps::open_with(&app_id, &uris, activation_token)).await
         })
     }
 
-    fn set_default_app(&self, _mime: &str, _app_id: &str) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "Default MIME handler update lands in Phase 2".into(),
-            ))
+    fn set_default_app(&self, mime: &str, app_id: &str) -> BoxFuture<'_, Result<(), InteropError>> {
+        let mime = mime.to_string();
+        let app_id = app_id.to_string();
+        Box::pin(async move {
+            smol::unblock(move || xdg::mime_apps::set_default_app(&mime, &app_id)).await
         })
     }
 
@@ -115,36 +114,31 @@ impl DesktopInterop for LinuxDesktopInterop {
 
     fn write_file_clipboard(
         &self,
-        _payload: &FileClipboardPayload,
+        payload: &FileClipboardPayload,
     ) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "Wayland/X11 file clipboard interop lands in Phase 2".into(),
-            ))
-        })
+        let clipboard = self.clipboard.clone();
+        let payload = payload.clone();
+        Box::pin(async move { smol::unblock(move || clipboard.write(&payload)).await })
     }
 
     fn read_file_clipboard(
         &self,
     ) -> BoxFuture<'_, Result<Option<FileClipboardPayload>, InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "Wayland/X11 file clipboard interop lands in Phase 2".into(),
-            ))
-        })
+        let clipboard = self.clipboard.clone();
+        Box::pin(async move { smol::unblock(move || clipboard.read()).await })
     }
 
     fn request_thumbnail(
         &self,
-        _uri: &ScribaUri,
-        _mtime: u64,
-        _size: ThumbnailSize,
-        _epoch: u64,
+        uri: &ScribaUri,
+        mtime: u64,
+        size: ThumbnailSize,
+        epoch: u64,
     ) -> BoxFuture<'_, Result<Option<PathBuf>, InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "Shared Freedesktop thumbnail cache lands in Phase 2".into(),
-            ))
+        let thumbnails = self.thumbnails.clone();
+        let uri = uri.clone();
+        Box::pin(async move {
+            smol::unblock(move || thumbnails.fetch_or_generate(&uri, mtime, size, epoch)).await
         })
     }
 }
