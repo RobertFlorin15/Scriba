@@ -3,6 +3,7 @@ Type=Application
 Name=Scriba
 GenericName=File Manager
 Comment=GPU-accelerated Linux file manager built with Rust and GPUI
+Icon=io.github.scriba.Scriba
 Exec=scriba %U
 Terminal=false
 Categories=System;FileTools;FileManager;

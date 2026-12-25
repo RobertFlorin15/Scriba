@@ -26,7 +26,7 @@ use crate::icons::{
     ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG, ICON_GRAPH_SVG, ICON_GRID_SVG, ICON_LIST_SVG,
     ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG,
     ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG,
-    render_mono_svg,
+    render_mono_svg, render_scriba_logo,
 };
 use crate::keymap::{
     CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
@@ -4967,10 +4967,12 @@ impl WorkspaceView {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .gap_1p5()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
                         .window_control_area(WindowControlArea::Drag)
+                        .child(render_scriba_logo(17.0, t.is_dark))
                         .child("Scriba"),
                 )
                 .child(header_icon_btn(

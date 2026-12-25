@@ -1,4 +1,8 @@
-# Scriba
+<p align="center">
+  <img src="assets/icons/io.github.scriba.Scriba.png" alt="Scriba logo" width="96" />
+</p>
+
+<h1 align="center">Scriba</h1>
 
 **Scriba** (*Latin: scribe, clerk*) is a high-performance, GPU-accelerated Linux file manager written in **Rust** with **GPUI** (`0.3`), combining Zed-style dense ergonomics with native **Ubuntu / GNOME (Wayland & X11)** desktop integration.
 
@@ -139,6 +143,10 @@ cargo run --release -p scriba-app
 
 # Pass an initial path or URI
 cargo run -p scriba-app -- ~/Downloads
+
+# Build release & install launcher + app icons into ~/.local
+cargo build --release -p scriba-app
+./scripts/install-desktop.sh
 
 # Optional X11 backend (requires libxkbcommon-x11-dev)
 cargo build --release -p scriba-app --features x11

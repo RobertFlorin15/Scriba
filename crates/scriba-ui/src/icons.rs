@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    AnyElement, IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px, svg,
+    AnyElement, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Styled, StyledImage,
+    div, img, px, svg,
 };
 use scriba_core::{FileKind, VfsEntry};
 
@@ -206,6 +208,34 @@ pub const ICON_GDRIVE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" v
 pub const ICON_EXTERNAL_LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <path d="M6.5 3.5H3.75A1.25 1.25 0 0 0 2.5 4.75v7.5A1.25 1.25 0 0 0 3.75 13.5h7.5a1.25 1.25 0 0 0 1.25-1.25V9.5M9.5 2.5h4v4M13.5 2.5 7 9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"#;
+
+static SCRIBA_MARK_LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+static SCRIBA_MARK_DARK: OnceLock<Arc<Image>> = OnceLock::new();
+
+/// Renders the custom Scriba brand mark adapted for dark or light themes.
+pub fn render_scriba_logo(size_px: f32, is_dark: bool) -> AnyElement {
+    let image = if is_dark {
+        SCRIBA_MARK_LIGHT.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../assets/scriba-mark-light.png").to_vec(),
+            ))
+        })
+    } else {
+        SCRIBA_MARK_DARK.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../assets/scriba-mark-dark.png").to_vec(),
+            ))
+        })
+    };
+    img(Arc::clone(image))
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .object_fit(ObjectFit::Contain)
+        .into_any_element()
+}
 
 /// Renders a crisp monochrome SVG icon tinted with `color`.
 pub fn render_mono_svg(data: &'static [u8], size_px: f32, color: gpui::Hsla) -> AnyElement {
