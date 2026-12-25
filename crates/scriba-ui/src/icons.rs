@@ -163,6 +163,26 @@ pub const ICON_CLOSE_SM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
   <path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
 </svg>"#;
 
+/// Git inspector monochrome icons.
+pub const ICON_GIT_BRANCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <circle cx="4.5" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+  <circle cx="4.5" cy="12.5" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+  <circle cx="11.5" cy="5.5" r="1.75" stroke="currentColor" stroke-width="1.3"/>
+  <path d="M4.5 5.25V10.75M11.5 7.25C11.5 9.25 9.5 10 4.5 10" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_GIT_PULL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M8 2.5V11M8 11L4.75 7.75M8 11L11.25 7.75M3.5 13.5H12.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_GIT_PUSH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M8 13.5V5M8 5L4.75 8.25M8 5L11.25 8.25M3.5 2.5H12.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_REFRESH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M13 8A5 5 0 1 1 11.4 4.35L13 6M13 2.75V6H9.75" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
 /// Renders a crisp monochrome SVG icon tinted with `color`.
 pub fn render_mono_svg(data: &'static [u8], size_px: f32, color: gpui::Hsla) -> AnyElement {
     svg()

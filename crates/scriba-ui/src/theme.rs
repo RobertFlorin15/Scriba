@@ -155,3 +155,4 @@ pub const PATH_BAR_HEIGHT_PX: f32 = 30.0;
 pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 224.0;
 pub const PREVIEW_WIDTH_PX: f32 = 290.0;
+pub const GIT_PANEL_WIDTH_PX: f32 = 340.0;

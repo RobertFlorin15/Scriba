@@ -12,18 +12,18 @@ use gpui::{
 };
 use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
-    ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand, FileOperation, OpId,
-    OpProgress, OpState, PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs,
-    VfsEntry, VolumeInfo, compute_visible_indices,
+    ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand, FileOperation,
+    GitRepoSnapshot, OpId, OpProgress, OpState, PortalThemePreference, ScribaUri, SortField,
+    ThumbnailSize, UserDirs, VfsEntry, VolumeInfo, compute_visible_indices,
 };
 
 use crate::AppServices;
 use crate::config::{ScribaConfig, ThemeMode};
 use crate::icons::{
-    ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG, ICON_GRID_SVG,
-    ICON_LIST_SVG, ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG,
-    ICON_STAR_FILLED_SVG, ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG,
-    ICON_WIN_RESTORE_SVG, render_mono_svg,
+    ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG, ICON_GIT_BRANCH_SVG,
+    ICON_GRID_SVG, ICON_LIST_SVG, ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG,
+    ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG, ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG,
+    ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG, render_mono_svg,
 };
 use crate::keymap::{
     CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
@@ -31,8 +31,8 @@ use crate::keymap::{
     GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveUp, NewFolder, NewTab, NextTab,
     OpenCommandPalette, OpenFuzzyFinder, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere,
     PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectUp,
-    SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter, ToggleHidden,
-    TogglePreview, ToggleSelect, ToggleSidebar, ToggleSplitPane, TrashSelected,
+    SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter, ToggleGitPanel,
+    ToggleHidden, TogglePreview, ToggleSelect, ToggleSidebar, ToggleSplitPane, TrashSelected,
 };
 use crate::state::{
     DEFAULT_GRID_ZOOM_LEVEL, GRID_ZOOM_LEVELS, GridZoomMetrics, InputMode, PaneId, PaneState,
@@ -43,6 +43,7 @@ use crate::views::command_palette::{
     CommandPaletteState, PaletteCommandId, render_command_palette,
 };
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
+use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel};
 use crate::views::ops_ui::{
     render_auth_modal, render_conflict_modal, render_name_dialog, render_open_with_modal,
     render_ops_drawer, render_toast,
@@ -137,6 +138,10 @@ pub struct WorkspaceView {
     pub marquee: Option<MarqueeSelection>,
     pub toast: Option<ToastState>,
     pub toast_gen: u64,
+    pub git_snapshot: Option<GitRepoSnapshot>,
+    pub git_gen: u64,
+    pub git_panel_visible: bool,
+    pub git_panel: GitPanelState,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -363,6 +368,10 @@ impl WorkspaceView {
             marquee: None,
             toast: None,
             toast_gen: 0,
+            git_snapshot: None,
+            git_gen: 0,
+            git_panel_visible: false,
+            git_panel: GitPanelState::default(),
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -622,6 +631,7 @@ impl WorkspaceView {
             PaletteCommandId::ToggleSplit => self.on_toggle_split(&ToggleSplitPane, w, cx),
             PaletteCommandId::ToggleSidebar => self.on_toggle_sidebar(&ToggleSidebar, w, cx),
             PaletteCommandId::TogglePreview => self.on_toggle_preview(&TogglePreview, w, cx),
+            PaletteCommandId::ToggleGitPanel => self.on_toggle_git_panel(&ToggleGitPanel, w, cx),
             PaletteCommandId::ToggleHidden => self.on_toggle_hidden(&ToggleHidden, w, cx),
             PaletteCommandId::ToggleTheme => {
                 if self.theme.is_dark {
@@ -985,6 +995,312 @@ impl WorkspaceView {
         }
     }
 
+    /// Refreshes the Git repository snapshot for the active pane asynchronously.
+    pub fn refresh_git_state(&mut self, cx: &mut Context<Self>) {
+        self.git_gen = self.git_gen.wrapping_add(1);
+        let gen_id = self.git_gen;
+        let uri = self.active_pane_state().tab().uri.clone();
+        let Some(local_dir) = uri.to_local_path() else {
+            self.git_snapshot = None;
+            return;
+        };
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let snap = git.inspect_dir(&local_dir).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.git_gen != gen_id {
+                    return;
+                }
+                let changed_root = view
+                    .git_snapshot
+                    .as_ref()
+                    .map(|s| &s.repo_root)
+                    != snap.as_ref().map(|s| &s.repo_root);
+                view.git_snapshot = snap;
+                if changed_root {
+                    view.git_panel.history.clear();
+                    view.git_panel.selected_change = None;
+                    view.git_panel.selected_commit = None;
+                    view.git_panel.diff = None;
+                }
+                if view.git_snapshot.is_some()
+                    && view.git_panel_visible
+                    && view.git_panel.active_tab == GitPanelTab::History
+                    && changed_root
+                {
+                    view.git_load_history(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_load_history(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        self.git_panel.history_loading = true;
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.history(&root, 200).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.history_loading = false;
+                match res {
+                    Ok(commits) => view.git_panel.history = commits,
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Git log failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_load_working_diff(
+        &mut self,
+        rel_path: String,
+        staged: bool,
+        untracked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        self.git_panel.selected_change = Some((rel_path.clone(), staged));
+        self.git_panel.selected_commit = None;
+        self.git_panel.diff_loading = true;
+        self.git_panel.diff = None;
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.working_diff(&root, &rel_path, staged, untracked).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.diff_loading = false;
+                match res {
+                    Ok(diff) => view.git_panel.diff = Some(diff),
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Diff failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_load_commit_diff(&mut self, sha: String, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        self.git_panel.selected_commit = Some(sha.clone());
+        self.git_panel.selected_change = None;
+        self.git_panel.diff_loading = true;
+        self.git_panel.diff = None;
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.commit_diff(&root, &sha).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.diff_loading = false;
+                match res {
+                    Ok(diff) => view.git_panel.diff = Some(diff),
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Commit diff failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_stage(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.stage(&root, &[rel_path]).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = res {
+                    view.show_toast(format!("Stage failed: {err}"), true, None, Duration::from_secs(4), cx);
+                } else {
+                    view.refresh_git_state(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_stage_all(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.stage_all(&root).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = res {
+                    view.show_toast(format!("Stage all failed: {err}"), true, None, Duration::from_secs(4), cx);
+                } else {
+                    view.refresh_git_state(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_unstage(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.unstage(&root, &[rel_path]).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = res {
+                    view.show_toast(format!("Unstage failed: {err}"), true, None, Duration::from_secs(4), cx);
+                } else {
+                    view.refresh_git_state(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_unstage_all(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.unstage_all(&root).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = res {
+                    view.show_toast(format!("Unstage all failed: {err}"), true, None, Duration::from_secs(4), cx);
+                } else {
+                    view.refresh_git_state(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_commit(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        let msg = self.git_panel.commit_message.trim().to_string();
+        if msg.is_empty() || self.git_panel.busy_action.is_some() {
+            return;
+        }
+        self.git_panel.busy_action = Some("commit");
+        self.git_panel.editing_commit = false;
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.commit(&root, &msg).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.busy_action = None;
+                match res {
+                    Ok(_) => {
+                        view.git_panel.commit_message.clear();
+                        view.git_panel.diff = None;
+                        view.git_panel.selected_change = None;
+                        view.refresh_git_state(cx);
+                        view.git_load_history(cx);
+                        view.show_toast("Committed changes", false, None, Duration::from_secs(3), cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(format!("Commit failed: {err}"), true, None, Duration::from_secs(5), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_pull(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
+        self.git_panel.busy_action = Some("pull");
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.pull(&root).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.busy_action = None;
+                match res {
+                    Ok(summary) => {
+                        let active = view.active_pane;
+                        view.refresh_pane(active, cx);
+                        view.git_load_history(cx);
+                        view.show_toast(summary, false, None, Duration::from_secs(3), cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(format!("Pull failed: {err}"), true, None, Duration::from_secs(5), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_push(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
+        self.git_panel.busy_action = Some("push");
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.push(&root).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.busy_action = None;
+                match res {
+                    Ok(summary) => {
+                        view.refresh_git_state(cx);
+                        view.show_toast(summary, false, None, Duration::from_secs(3), cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(format!("Push failed: {err}"), true, None, Duration::from_secs(5), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Navigates a pane's active tab to `uri`, streaming batches off the main thread.
     pub fn navigate_pane(
         &mut self,
@@ -1099,6 +1415,9 @@ impl WorkspaceView {
         let pane = self.pane_state_mut(pane_id);
         pane.load_task = Some(load_task);
         pane.watch_task = Some(watch_task);
+        if pane_id == self.active_pane {
+            self.refresh_git_state(cx);
+        }
         cx.notify();
     }
 
@@ -1610,6 +1929,39 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        if self.git_panel.editing_commit {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => {
+                    self.git_panel.editing_commit = false;
+                    cx.notify();
+                }
+                "enter" if mods.control => {
+                    self.git_commit(cx);
+                }
+                "backspace" => {
+                    self.git_panel.commit_message.pop();
+                    cx.notify();
+                }
+                "u" if mods.control => {
+                    self.git_panel.commit_message.clear();
+                    cx.notify();
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                    {
+                        self.git_panel.commit_message.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !self.input_mode.is_active() {
             if !self.menu_open && self.open_with_modal.is_none() && self.active_conflict.is_none() {
                 let key = ev.keystroke.key.as_str();
@@ -1903,6 +2255,20 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn on_toggle_git_panel(&mut self, _: &ToggleGitPanel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.git_snapshot.is_none() {
+            self.show_toast("Not inside a Git repository", false, None, Duration::from_secs(2), cx);
+            return;
+        }
+        self.git_panel_visible = !self.git_panel_visible;
+        if self.git_panel_visible && self.git_panel.active_tab == GitPanelTab::History {
+            self.git_load_history(cx);
+        } else if !self.git_panel_visible {
+            self.git_panel.editing_commit = false;
+        }
+        cx.notify();
+    }
+
     fn on_open_fuzzy_finder(
         &mut self,
         _: &OpenFuzzyFinder,
@@ -1986,6 +2352,11 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.git_panel.editing_commit {
+            self.git_panel.editing_commit = false;
+            cx.notify();
+            return;
+        }
         if self.marquee.take().is_some() {
             cx.notify();
             return;
@@ -2567,6 +2938,48 @@ impl WorkspaceView {
                     .items_center()
                     .gap_1p5()
                     .flex_shrink_0()
+                    .when_some(self.git_snapshot.as_ref(), |el, snap| {
+                        let dirty = snap.total_dirty();
+                        let label = if dirty > 0 {
+                            format!("{} · {dirty}", snap.branch)
+                        } else {
+                            snap.branch.clone()
+                        };
+                        let active = self.git_panel_visible;
+                        el.child(
+                            div()
+                                .id("hdr-git-pill")
+                                .h(px(28.0))
+                                .px_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(if active { t.accent } else { t.border })
+                                .bg(if active { t.bg_selected } else { t.bg_input })
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(if active {
+                                    t.text_primary
+                                } else {
+                                    t.text_secondary
+                                })
+                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _ev, w, cx| {
+                                    this.on_toggle_git_panel(&ToggleGitPanel, w, cx);
+                                }))
+                                .child(render_mono_svg(
+                                    ICON_GIT_BRANCH_SVG,
+                                    12.0,
+                                    if active { t.accent } else { t.text_secondary },
+                                ))
+                                .child(div().max_w(px(120.0)).truncate().child(label)),
+                        )
+                    })
                     .child(
                         div()
                             .p(px(2.0))
@@ -2960,6 +3373,20 @@ impl WorkspaceView {
                     this.on_toggle_preview(&TogglePreview, w, cx);
                 }),
             ))
+            .when(self.git_snapshot.is_some(), |el| {
+                el.child(menu_row(
+                    "menu-git-panel",
+                    "Git Panel",
+                    "Ctrl+G",
+                    self.git_panel_visible,
+                    mono.clone(),
+                    t,
+                    cx.listener(|this, _ev, w, cx| {
+                        this.menu_open = false;
+                        this.on_toggle_git_panel(&ToggleGitPanel, w, cx);
+                    }),
+                ))
+            })
             .child(menu_row(
                 "menu-hidden",
                 "Show Hidden Files",
@@ -3429,7 +3856,12 @@ impl Render for WorkspaceView {
         } else {
             0.0
         };
-        let avail = (vw - sidebar_w - preview_w - 24.0).max(200.0);
+        let git_w = if self.git_panel_visible && self.git_snapshot.is_some() {
+            crate::theme::GIT_PANEL_WIDTH_PX
+        } else {
+            0.0
+        };
+        let avail = (vw - sidebar_w - preview_w - git_w - 24.0).max(200.0);
         let pane_w = if self.split_enabled {
             (avail - 1.0) / 2.0
         } else {
@@ -3438,6 +3870,7 @@ impl Render for WorkspaceView {
         let zoom = self.grid_zoom();
         self.last_grid_cols = (pane_w / zoom.tile_min_w).floor().clamp(2.0, 12.0) as usize;
         let inner_context = if self.input_mode.is_active()
+            || self.git_panel.editing_commit
             || self.auth_modal.is_some()
             || self.fuzzy_finder.is_some()
             || self.command_palette.is_some()
@@ -3456,6 +3889,9 @@ impl Render for WorkspaceView {
         }
         if let Some(preview) = render_preview_pane(self) {
             panes_row = panes_row.child(preview);
+        }
+        if let Some(git_panel) = render_git_panel(self, cx) {
+            panes_row = panes_row.child(git_panel);
         }
 
         let tab_strip = self.render_tab_strip(cx);
@@ -3545,6 +3981,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_toggle_split))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_preview))
+            .on_action(cx.listener(Self::on_toggle_git_panel))
             .on_action(cx.listener(Self::on_open_fuzzy_finder))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_focus_path_bar))

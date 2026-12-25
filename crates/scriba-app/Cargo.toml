@@ -19,6 +19,7 @@ x11 = ["gpui_platform/x11", "scriba-linux-interop/x11"]
 gpui.workspace = true
 gpui_platform.workspace = true
 scriba-core.workspace = true
+scriba-integrations.workspace = true
 scriba-linux-interop.workspace = true
 scriba-ui.workspace = true
 scriba-vfs.workspace = true

@@ -1,5 +1,6 @@
 pub mod command_palette;
 pub mod fuzzy_finder;
+pub mod git_panel;
 pub mod ops_ui;
 pub mod pane_view;
 pub mod preview_pane;

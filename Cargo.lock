@@ -4581,6 +4581,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "scriba-core",
+ "scriba-integrations",
  "scriba-linux-interop",
  "scriba-ui",
  "scriba-vfs",
@@ -4596,6 +4597,15 @@ dependencies = [
  "percent-encoding",
  "serde",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "scriba-integrations"
+version = "0.1.0"
+dependencies = [
+ "scriba-core",
+ "smol",
+ "tempfile",
 ]
 
 [[package]]

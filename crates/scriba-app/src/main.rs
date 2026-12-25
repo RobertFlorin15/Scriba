@@ -7,6 +7,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use scriba_core::{DesktopInterop, ScribaUri};
+use scriba_integrations::LocalGitProvider;
 use scriba_linux_interop::{
     LinuxDesktopInterop, LinuxVolumeManager, TrashVfsProvider, start_file_manager1_service,
     watch_portal_color_scheme,
@@ -56,6 +57,7 @@ fn main() {
     router.register_provider(gvfs);
     let vfs = Arc::new(router);
     let ops = Arc::new(OpQueueEngine::new(interop.clone()));
+    let git = Arc::new(LocalGitProvider::new());
 
     let initial_uri = initial_arg
         .and_then(|raw| {
@@ -75,6 +77,7 @@ fn main() {
         interop,
         volumes,
         ops,
+        git,
         auth_requests,
         file_manager_commands,
         theme_events,

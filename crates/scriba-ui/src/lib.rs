@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use gpui::SharedString;
 use scriba_core::{
-    AuthRequest, DesktopInterop, FileManagerCommand, FileOperationQueue, PortalThemePreference,
-    VfsProvider, VolumeManager,
+    AuthRequest, DesktopInterop, FileManagerCommand, FileOperationQueue, GitProvider,
+    PortalThemePreference, VfsProvider, VolumeManager,
 };
 
 pub use config::{ScribaConfig, ThemeMode};
@@ -24,6 +24,7 @@ pub struct AppServices {
     pub interop: Arc<dyn DesktopInterop>,
     pub volumes: Arc<dyn VolumeManager>,
     pub ops: Arc<dyn FileOperationQueue>,
+    pub git: Arc<dyn GitProvider>,
     pub auth_requests: async_channel::Receiver<AuthRequest>,
     pub file_manager_commands: async_channel::Receiver<FileManagerCommand>,
     pub theme_events: async_channel::Receiver<PortalThemePreference>,

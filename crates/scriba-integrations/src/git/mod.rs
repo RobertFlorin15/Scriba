@@ -1,0 +1,723 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use scriba_core::{
+    BoxFuture, GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView, GitFileChange,
+    GitFileState, GitProvider, GitRepoSnapshot, VfsError,
+};
+
+const MAX_DIFF_LINES: usize = 300;
+const MAX_UNTRACKED_PREVIEW_BYTES: usize = 32 * 1024;
+
+/// Non-blocking `git` CLI backend that respects user SSH keys, GPG signing,
+/// `.gitconfig`, and `gh` credential helpers automatically.
+#[derive(Clone, Debug, Default)]
+pub struct LocalGitProvider;
+
+impl LocalGitProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<Output, VfsError> {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| VfsError::Io(format!("failed to spawn git: {e}")))
+}
+
+fn stdout_trimmed(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn stderr_trimmed(out: &Output) -> String {
+    let s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if s.is_empty() {
+        stdout_trimmed(out)
+    } else {
+        s
+    }
+}
+
+fn ensure_ok(out: Output, context: &str) -> Result<Output, VfsError> {
+    if out.status.success() {
+        Ok(out)
+    } else {
+        Err(VfsError::Other(format!(
+            "{context}: {}",
+            stderr_trimmed(&out)
+        )))
+    }
+}
+
+fn parse_status_char(ch: char) -> Option<GitFileState> {
+    match ch {
+        'M' | 'T' => Some(GitFileState::Modified),
+        'A' => Some(GitFileState::Added),
+        'D' => Some(GitFileState::Deleted),
+        'R' | 'C' => Some(GitFileState::Renamed),
+        'U' => Some(GitFileState::Conflicted),
+        _ => None,
+    }
+}
+
+fn insert_higher_priority(map: &mut HashMap<PathBuf, GitFileState>, key: PathBuf, st: GitFileState) {
+    match map.get(&key).copied() {
+        Some(prev) if prev.priority() >= st.priority() => {}
+        _ => {
+            map.insert(key, st);
+        }
+    }
+}
+
+fn propagate_dirty_dirs(
+    dirty_dirs: &mut HashMap<PathBuf, GitFileState>,
+    repo_root: &Path,
+    abs_path: &Path,
+    st: GitFileState,
+) {
+    let mut cur = abs_path.parent();
+    while let Some(dir) = cur {
+        if dir == repo_root || !dir.starts_with(repo_root) {
+            break;
+        }
+        insert_higher_priority(dirty_dirs, dir.to_path_buf(), st);
+        cur = dir.parent();
+    }
+}
+
+fn parse_porcelain_v2_z(repo_root: &Path, raw: &[u8]) -> GitRepoSnapshot {
+    let mut branch = String::from("HEAD");
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let mut changes = Vec::new();
+    let mut ignored_paths = HashSet::new();
+    let mut status_by_path = HashMap::new();
+    let mut dirty_dirs = HashMap::new();
+
+    let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|t| !t.is_empty()).collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let rec = String::from_utf8_lossy(tokens[i]);
+        i += 1;
+
+        if let Some(rest) = rec.strip_prefix("# ") {
+            if let Some(head) = rest.strip_prefix("branch.head ") {
+                if head == "(detached)" {
+                    branch = "detached".into();
+                } else {
+                    branch = head.to_string();
+                }
+            } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
+                for part in ab.split_whitespace() {
+                    if let Some(a) = part.strip_prefix('+') {
+                        ahead = a.parse().unwrap_or(0);
+                    } else if let Some(b) = part.strip_prefix('-') {
+                        behind = b.parse().unwrap_or(0);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(path_raw) = rec.strip_prefix("! ") {
+            let rel = path_raw.trim_end_matches('/');
+            if !rel.is_empty() {
+                ignored_paths.insert(repo_root.join(rel));
+            }
+            continue;
+        }
+
+        if let Some(path_raw) = rec.strip_prefix("? ") {
+            let rel = path_raw.trim_end_matches('/').to_string();
+            if rel.is_empty() {
+                continue;
+            }
+            let abs = repo_root.join(&rel);
+            changes.push(GitFileChange {
+                repo_rel_path: rel,
+                abs_path: abs.clone(),
+                staged: None,
+                unstaged: Some(GitFileState::Untracked),
+            });
+            insert_higher_priority(&mut status_by_path, abs.clone(), GitFileState::Untracked);
+            propagate_dirty_dirs(&mut dirty_dirs, repo_root, &abs, GitFileState::Untracked);
+            continue;
+        }
+
+        if let Some(rest) = rec.strip_prefix("1 ") {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let mut parts = rest.splitn(8, ' ');
+            let Some(xy) = parts.next() else { continue };
+            let Some(rel) = parts.nth(6) else { continue };
+            let mut chars = xy.chars();
+            let staged = chars.next().and_then(parse_status_char);
+            let unstaged = chars.next().and_then(parse_status_char);
+            let abs = repo_root.join(rel);
+            if staged.is_some() || unstaged.is_some() {
+                changes.push(GitFileChange {
+                    repo_rel_path: rel.to_string(),
+                    abs_path: abs.clone(),
+                    staged,
+                    unstaged,
+                });
+                let eff = match (staged, unstaged) {
+                    (Some(a), Some(b)) if a.priority() >= b.priority() => a,
+                    (_, Some(b)) => b,
+                    (Some(a), None) => a,
+                    (None, None) => continue,
+                };
+                insert_higher_priority(&mut status_by_path, abs.clone(), eff);
+                propagate_dirty_dirs(&mut dirty_dirs, repo_root, &abs, eff);
+            }
+            continue;
+        }
+
+        if let Some(rest) = rec.strip_prefix("2 ") {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>
+            let mut parts = rest.splitn(9, ' ');
+            let Some(xy) = parts.next() else { continue };
+            let Some(rel) = parts.nth(7) else { continue };
+            // Consume the NUL-delimited original path token.
+            if i < tokens.len() {
+                i += 1;
+            }
+            let mut chars = xy.chars();
+            let staged = chars.next().and_then(parse_status_char);
+            let unstaged = chars.next().and_then(parse_status_char);
+            let abs = repo_root.join(rel);
+            changes.push(GitFileChange {
+                repo_rel_path: rel.to_string(),
+                abs_path: abs.clone(),
+                staged,
+                unstaged,
+            });
+            let eff = staged.or(unstaged).unwrap_or(GitFileState::Renamed);
+            insert_higher_priority(&mut status_by_path, abs.clone(), eff);
+            propagate_dirty_dirs(&mut dirty_dirs, repo_root, &abs, eff);
+            continue;
+        }
+
+        if let Some(rest) = rec.strip_prefix("u ") {
+            // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            let mut parts = rest.splitn(10, ' ');
+            let Some(_xy) = parts.next() else { continue };
+            let Some(rel) = parts.nth(8) else { continue };
+            let abs = repo_root.join(rel);
+            changes.push(GitFileChange {
+                repo_rel_path: rel.to_string(),
+                abs_path: abs.clone(),
+                staged: Some(GitFileState::Conflicted),
+                unstaged: Some(GitFileState::Conflicted),
+            });
+            insert_higher_priority(&mut status_by_path, abs.clone(), GitFileState::Conflicted);
+            propagate_dirty_dirs(&mut dirty_dirs, repo_root, &abs, GitFileState::Conflicted);
+        }
+    }
+
+    changes.sort_by(|a, b| a.repo_rel_path.cmp(&b.repo_rel_path));
+    let repo_name = repo_root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| repo_root.to_string_lossy().into_owned());
+
+    GitRepoSnapshot {
+        repo_root: repo_root.to_path_buf(),
+        repo_name,
+        branch,
+        ahead,
+        behind,
+        changes,
+        ignored_paths,
+        status_by_path,
+        dirty_dirs,
+    }
+}
+
+fn parse_diff_lines(title: String, raw: &str) -> GitDiffView {
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    for line in raw.lines() {
+        if lines.len() >= MAX_DIFF_LINES {
+            truncated = true;
+            break;
+        }
+        let kind = if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            GitDiffLineKind::FileHeader
+        } else if line.starts_with("@@") {
+            GitDiffLineKind::HunkHeader
+        } else if line.starts_with('+') {
+            GitDiffLineKind::Added
+        } else if line.starts_with('-') {
+            GitDiffLineKind::Removed
+        } else {
+            GitDiffLineKind::Context
+        };
+        lines.push(GitDiffLine {
+            kind,
+            text: line.to_string(),
+        });
+    }
+    GitDiffView {
+        title,
+        lines,
+        truncated,
+    }
+}
+
+fn inspect_dir_sync(dir: &Path) -> Option<GitRepoSnapshot> {
+    if !dir.exists() {
+        return None;
+    }
+    let top = run_git(dir, &["rev-parse", "--show-toplevel"]).ok()?;
+    if !top.status.success() {
+        return None;
+    }
+    let root_str = stdout_trimmed(&top);
+    if root_str.is_empty() {
+        return None;
+    }
+    let repo_root = PathBuf::from(root_str);
+    let status = run_git(
+        &repo_root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--ignored=matching",
+        ],
+    )
+    .ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    Some(parse_porcelain_v2_z(&repo_root, &status.stdout))
+}
+
+fn history_sync(repo_root: &Path, limit: usize) -> Result<Vec<GitCommitSummary>, VfsError> {
+    let limit_arg = limit.max(1).to_string();
+    let out = run_git(
+        repo_root,
+        &[
+            "log",
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%ar%x1e",
+            "-n",
+            &limit_arg,
+        ],
+    )?;
+    if !out.status.success() {
+        let err = stderr_trimmed(&out);
+        // Empty/unborn repositories have no commits yet.
+        if err.contains("does not have any commits") || err.contains("unknown revision") {
+            return Ok(Vec::new());
+        }
+        return Err(VfsError::Other(format!("git log failed: {err}")));
+    }
+
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut commits = Vec::new();
+    for rec in raw.split('\x1e') {
+        let rec = rec.trim_matches(['\n', '\r']);
+        if rec.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = rec.split('\x1f').collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        commits.push(GitCommitSummary {
+            full_sha: fields[0].to_string(),
+            short_sha: fields[1].to_string(),
+            subject: fields[2].to_string(),
+            author_name: fields[3].to_string(),
+            author_email: fields[4].to_string(),
+            relative_time: fields[5].to_string(),
+        });
+    }
+    Ok(commits)
+}
+
+fn working_diff_sync(
+    repo_root: &Path,
+    rel_path: &str,
+    staged: bool,
+    untracked: bool,
+) -> Result<GitDiffView, VfsError> {
+    if untracked {
+        let full = repo_root.join(rel_path);
+        if full.is_dir() {
+            return Ok(GitDiffView {
+                title: rel_path.to_string(),
+                lines: vec![GitDiffLine {
+                    kind: GitDiffLineKind::Context,
+                    text: "Untracked directory".into(),
+                }],
+                truncated: false,
+            });
+        }
+        let bytes = std::fs::read(&full)
+            .map_err(|e| VfsError::Io(format!("read untracked file failed: {e}")))?;
+        let truncated_bytes = bytes.len() > MAX_UNTRACKED_PREVIEW_BYTES;
+        let slice = &bytes[..bytes.len().min(MAX_UNTRACKED_PREVIEW_BYTES)];
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return Ok(GitDiffView {
+                title: rel_path.to_string(),
+                lines: vec![GitDiffLine {
+                    kind: GitDiffLineKind::Context,
+                    text: "Binary or non-UTF-8 file".into(),
+                }],
+                truncated: false,
+            });
+        };
+        let mut lines = Vec::new();
+        let mut truncated = truncated_bytes;
+        for line in text.lines() {
+            if lines.len() >= MAX_DIFF_LINES {
+                truncated = true;
+                break;
+            }
+            lines.push(GitDiffLine {
+                kind: GitDiffLineKind::Added,
+                text: format!("+{line}"),
+            });
+        }
+        return Ok(GitDiffView {
+            title: format!("{rel_path} (untracked)"),
+            lines,
+            truncated,
+        });
+    }
+
+    let mut args = vec!["diff", "--no-color"];
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.push(rel_path);
+    let out = ensure_ok(run_git(repo_root, &args)?, "git diff failed")?;
+    let label = if staged {
+        format!("{rel_path} (staged)")
+    } else {
+        rel_path.to_string()
+    };
+    Ok(parse_diff_lines(label, &String::from_utf8_lossy(&out.stdout)))
+}
+
+fn commit_diff_sync(repo_root: &Path, sha: &str) -> Result<GitDiffView, VfsError> {
+    let out = ensure_ok(
+        run_git(
+            repo_root,
+            &["show", "--stat", "--patch", "--no-color", "--format=medium", sha],
+        )?,
+        "git show failed",
+    )?;
+    let short = &sha[..sha.len().min(7)];
+    Ok(parse_diff_lines(
+        format!("commit {short}"),
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+impl GitProvider for LocalGitProvider {
+    fn inspect_dir(&self, dir: &Path) -> BoxFuture<'_, Option<GitRepoSnapshot>> {
+        let dir = dir.to_path_buf();
+        Box::pin(async move { smol::unblock(move || inspect_dir_sync(&dir)).await })
+    }
+
+    fn history(
+        &self,
+        repo_root: &Path,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<GitCommitSummary>, VfsError>> {
+        let root = repo_root.to_path_buf();
+        Box::pin(async move { smol::unblock(move || history_sync(&root, limit)).await })
+    }
+
+    fn working_diff(
+        &self,
+        repo_root: &Path,
+        rel_path: &str,
+        staged: bool,
+        untracked: bool,
+    ) -> BoxFuture<'_, Result<GitDiffView, VfsError>> {
+        let root = repo_root.to_path_buf();
+        let rel = rel_path.to_string();
+        Box::pin(async move {
+            smol::unblock(move || working_diff_sync(&root, &rel, staged, untracked)).await
+        })
+    }
+
+    fn commit_diff(
+        &self,
+        repo_root: &Path,
+        sha: &str,
+    ) -> BoxFuture<'_, Result<GitDiffView, VfsError>> {
+        let root = repo_root.to_path_buf();
+        let sha = sha.to_string();
+        Box::pin(async move { smol::unblock(move || commit_diff_sync(&root, &sha)).await })
+    }
+
+    fn stage(&self, repo_root: &Path, rel_paths: &[String]) -> BoxFuture<'_, Result<(), VfsError>> {
+        let root = repo_root.to_path_buf();
+        let paths = rel_paths.to_vec();
+        Box::pin(async move {
+            smol::unblock(move || {
+                if paths.is_empty() {
+                    return Ok(());
+                }
+                let mut args = vec!["add", "--"];
+                let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                args.extend(refs);
+                ensure_ok(run_git(&root, &args)?, "git add failed")?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn stage_all(&self, repo_root: &Path) -> BoxFuture<'_, Result<(), VfsError>> {
+        let root = repo_root.to_path_buf();
+        Box::pin(async move {
+            smol::unblock(move || {
+                ensure_ok(run_git(&root, &["add", "-A"])?, "git add -A failed")?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn unstage(
+        &self,
+        repo_root: &Path,
+        rel_paths: &[String],
+    ) -> BoxFuture<'_, Result<(), VfsError>> {
+        let root = repo_root.to_path_buf();
+        let paths = rel_paths.to_vec();
+        Box::pin(async move {
+            smol::unblock(move || {
+                if paths.is_empty() {
+                    return Ok(());
+                }
+                let mut args = vec!["reset", "HEAD", "--"];
+                let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+                args.extend(refs.clone());
+                let res = run_git(&root, &args)?;
+                if !res.status.success() {
+                    // Unborn HEAD fallback (initial commit not yet created).
+                    let mut rm_args = vec!["rm", "--cached", "-r", "--"];
+                    rm_args.extend(refs);
+                    ensure_ok(run_git(&root, &rm_args)?, "git unstage failed")?;
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn unstage_all(&self, repo_root: &Path) -> BoxFuture<'_, Result<(), VfsError>> {
+        let root = repo_root.to_path_buf();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let res = run_git(&root, &["reset", "HEAD"])?;
+                if !res.status.success() {
+                    ensure_ok(
+                        run_git(&root, &["rm", "--cached", "-r", "."])?,
+                        "git unstage all failed",
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn commit(&self, repo_root: &Path, message: &str) -> BoxFuture<'_, Result<String, VfsError>> {
+        let root = repo_root.to_path_buf();
+        let msg = message.trim().to_string();
+        Box::pin(async move {
+            smol::unblock(move || {
+                if msg.is_empty() {
+                    return Err(VfsError::Other("commit message cannot be empty".into()));
+                }
+                let out = ensure_ok(run_git(&root, &["commit", "-m", &msg])?, "git commit failed")?;
+                Ok(stdout_trimmed(&out))
+            })
+            .await
+        })
+    }
+
+    fn pull(&self, repo_root: &Path) -> BoxFuture<'_, Result<String, VfsError>> {
+        let root = repo_root.to_path_buf();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let out = ensure_ok(run_git(&root, &["pull", "--ff-only"])?, "git pull failed")?;
+                let s = stdout_trimmed(&out);
+                Ok(if s.is_empty() {
+                    "Already up to date".into()
+                } else {
+                    s.lines().next().unwrap_or("Pulled").to_string()
+                })
+            })
+            .await
+        })
+    }
+
+    fn push(&self, repo_root: &Path) -> BoxFuture<'_, Result<String, VfsError>> {
+        let root = repo_root.to_path_buf();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let out = ensure_ok(run_git(&root, &["push"])?, "git push failed")?;
+                let s = stderr_trimmed(&out);
+                Ok(if s.is_empty() {
+                    "Pushed changes".into()
+                } else {
+                    s.lines().next().unwrap_or("Pushed").to_string()
+                })
+            })
+            .await
+        })
+    }
+
+    fn clone_repo(
+        &self,
+        clone_url: &str,
+        dest_dir: &Path,
+    ) -> BoxFuture<'_, Result<PathBuf, VfsError>> {
+        let url = clone_url.to_string();
+        let dest = dest_dir.to_path_buf();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let parent = dest.parent().unwrap_or(Path::new("/"));
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| VfsError::Io(format!("create clone parent failed: {e}")))?;
+                let out = Command::new("git")
+                    .args(["clone", &url])
+                    .arg(&dest)
+                    .output()
+                    .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
+                ensure_ok(out, "git clone failed")?;
+                Ok(dest)
+            })
+            .await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Scriba Test",
+                "-c",
+                "user.email=test@scriba.local",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn inspects_status_propagates_dirs_handles_ignore_stage_commit_and_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Not a git repo yet.
+        assert!(inspect_dir_sync(root).is_none());
+
+        git_in(root, &["init"]);
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "initial commit"]);
+
+        // Create ignored dir, ignored file, untracked file, and modify tracked file.
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/app"), "bin").unwrap();
+        std::fs::write(root.join("debug.log"), "trace").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "hello\nworld\n").unwrap();
+
+        let snap = inspect_dir_sync(root).expect("should detect repo");
+        assert_eq!(snap.branch, "main");
+        assert_eq!(
+            snap.entry_status(&root.join("target"), true),
+            Some(GitFileState::Ignored)
+        );
+        assert_eq!(
+            snap.entry_status(&root.join("target/app"), false),
+            Some(GitFileState::Ignored)
+        );
+        assert_eq!(
+            snap.entry_status(&root.join("debug.log"), false),
+            Some(GitFileState::Ignored)
+        );
+        assert_eq!(
+            snap.entry_status(&root.join("src/main.rs"), false),
+            Some(GitFileState::Modified)
+        );
+        assert_eq!(
+            snap.entry_status(&root.join("src"), true),
+            Some(GitFileState::Modified)
+        );
+        assert_eq!(
+            snap.entry_status(&root.join("notes.txt"), false),
+            Some(GitFileState::Untracked)
+        );
+
+        // Working diff for modified & untracked.
+        let mod_diff = working_diff_sync(root, "src/main.rs", false, false).unwrap();
+        assert!(mod_diff.lines.iter().any(|l| l.kind == GitDiffLineKind::Added));
+        assert!(mod_diff.lines.iter().any(|l| l.kind == GitDiffLineKind::Removed));
+
+        let untracked_diff = working_diff_sync(root, "notes.txt", false, true).unwrap();
+        assert_eq!(untracked_diff.lines.len(), 2);
+
+        // Stage, unstage, re-stage, and commit.
+        let provider = LocalGitProvider::new();
+        smol::block_on(provider.stage(root, &["src/main.rs".into()])).unwrap();
+        let staged_snap = inspect_dir_sync(root).unwrap();
+        assert_eq!(staged_snap.staged_count(), 1);
+
+        smol::block_on(provider.unstage(root, &["src/main.rs".into()])).unwrap();
+        let unstaged_snap = inspect_dir_sync(root).unwrap();
+        assert_eq!(unstaged_snap.staged_count(), 0);
+
+        smol::block_on(provider.stage_all(root)).unwrap();
+        smol::block_on(provider.commit(root, "second commit")).unwrap();
+
+        let clean = inspect_dir_sync(root).unwrap();
+        assert_eq!(clean.total_dirty(), 0);
+
+        let log = history_sync(root, 10).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].subject, "second commit");
+        assert_eq!(log[1].subject, "initial commit");
+
+        let cdiff = commit_diff_sync(root, &log[0].full_sha).unwrap();
+        assert!(cdiff.lines.iter().any(|l| l.text.contains("println!")));
+    }
+}

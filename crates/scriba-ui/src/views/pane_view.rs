@@ -3,12 +3,13 @@ use gpui::{
     MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, uniform_list,
 };
-use scriba_core::{FileKind, FileOperation, ScribaUri, SortDirection, SortField};
+use scriba_core::{FileKind, FileOperation, GitFileState, ScribaUri, SortDirection, SortField};
 
 use crate::format::{format_modified, format_size, format_unix_mode};
 use crate::icons::{ICON_STAR_FILLED_SVG, ICON_STAR_SVG, render_entry_icon, render_mono_svg};
 use crate::state::{GridZoomMetrics, InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
+use crate::views::git_panel::git_status_color;
 use crate::views::workspace_view::WorkspaceView;
 
 /// Renders one browser pane: path/breadcrumb bar, sortable column headers,
@@ -365,14 +366,25 @@ fn render_list(
                 let is_selected = model.is_selected(row_ix);
                 let is_cut = this.cut_uris.contains(&entry.uri);
                 let is_dir = entry.is_dir_like();
+                let git_status = this.git_snapshot.as_ref().and_then(|snap| {
+                    entry
+                        .uri
+                        .to_local_path()
+                        .and_then(|p| snap.entry_status(&p, is_dir))
+                });
+                let is_git_ignored = git_status == Some(GitFileState::Ignored);
 
-                let name_color = match entry.kind {
-                    FileKind::Directory | FileKind::MountPoint => t.text_primary,
-                    FileKind::Symlink { broken: true, .. } => t.danger,
-                    FileKind::Symlink { .. } => t.accent_symlink,
-                    _ if entry.unix_mode.is_some_and(|m| m & 0o111 != 0) => t.accent_exec,
-                    _ if entry.is_hidden || is_cut => t.text_secondary,
-                    _ => t.text_primary,
+                let name_color = match git_status {
+                    Some(st) if st != GitFileState::Ignored => git_status_color(st, t),
+                    Some(GitFileState::Ignored) => t.text_muted,
+                    _ => match entry.kind {
+                        FileKind::Directory | FileKind::MountPoint => t.text_primary,
+                        FileKind::Symlink { broken: true, .. } => t.danger,
+                        FileKind::Symlink { .. } => t.accent_symlink,
+                        _ if entry.unix_mode.is_some_and(|m| m & 0o111 != 0) => t.accent_exec,
+                        _ if entry.is_hidden || is_cut => t.text_secondary,
+                        _ => t.text_primary,
+                    },
                 };
 
                 let icon_path = if is_dir {
@@ -412,6 +424,7 @@ fn render_list(
                         .border_b_1()
                         .border_color(t.border_subtle)
                         .when(is_cut, |el| el.opacity(0.55))
+                        .when(!is_cut && is_git_ignored, |el| el.opacity(0.50))
                         .when(is_selected && pane_is_active, |el| el.bg(t.bg_selected))
                         .when(is_selected && !pane_is_active, |el| {
                             el.bg(t.bg_selected_inactive)
@@ -469,6 +482,32 @@ fn render_list(
                                         .truncate()
                                         .text_color(name_color)
                                         .child(display_name),
+                                )
+                                .when_some(
+                                    git_status.filter(|s| *s != GitFileState::Ignored),
+                                    |el, st| {
+                                        let badge_color = git_status_color(st, t);
+                                        if is_dir {
+                                            el.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(999.0))
+                                                    .bg(badge_color),
+                                            )
+                                        } else {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono.clone())
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(badge_color)
+                                                    .child(st.badge()),
+                                            )
+                                        }
+                                    },
                                 ),
                         )
                         .child(
@@ -542,6 +581,18 @@ fn render_grid(
                     let is_selected = this.pane_state(pane_id).tab().model.is_selected(row_ix);
                     let is_cut = this.cut_uris.contains(&entry.uri);
                     let is_dir = entry.is_dir_like();
+                    let git_status = this.git_snapshot.as_ref().and_then(|snap| {
+                        entry
+                            .uri
+                            .to_local_path()
+                            .and_then(|p| snap.entry_status(&p, is_dir))
+                    });
+                    let is_git_ignored = git_status == Some(GitFileState::Ignored);
+                    let tile_name_color = match git_status {
+                        Some(GitFileState::Ignored) => t.text_muted,
+                        Some(st) => git_status_color(st, t),
+                        None => t.text_primary,
+                    };
                     let thumb_path = if is_dir {
                         None
                     } else {
@@ -587,6 +638,7 @@ fn render_grid(
                             .cursor_pointer()
                             .border_1()
                             .when(is_cut, |el| el.opacity(0.55))
+                            .when(!is_cut && is_git_ignored, |el| el.opacity(0.48))
                             .when(is_selected && pane_is_active, |el| {
                                 el.bg(t.bg_selected).border_color(t.border_focused)
                             })
@@ -628,13 +680,50 @@ fn render_grid(
                             )
                             .child(
                                 div()
+                                    .relative()
                                     .w(px(zoom.box_w + 2.0))
                                     .h(px(zoom.box_h + 2.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(preview_el),
+                                    .child(preview_el)
+                                    .when_some(
+                                        git_status.filter(|s| *s != GitFileState::Ignored),
+                                        |el, st| {
+                                            let c = git_status_color(st, t);
+                                            if is_dir {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(2.0))
+                                                        .right(px(2.0))
+                                                        .w(px(8.0))
+                                                        .h(px(8.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(c)
+                                                        .border_1()
+                                                        .border_color(t.bg_canvas),
+                                                )
+                                            } else {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(0.0))
+                                                        .right(px(-4.0))
+                                                        .px_1()
+                                                        .rounded(px(3.0))
+                                                        .bg(t.bg_panel)
+                                                        .border_1()
+                                                        .border_color(c)
+                                                        .text_size(px(9.0))
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(c)
+                                                        .child(st.badge()),
+                                                )
+                                            }
+                                        },
+                                    ),
                             )
                             .child(
                                 div()
@@ -646,7 +735,7 @@ fn render_grid(
                                     .text_xs()
                                     .line_height(px(15.0))
                                     .line_clamp(3)
-                                    .text_color(t.text_primary)
+                                    .text_color(tile_name_color)
                                     .child(entry.name),
                             )
                             .into_any_element(),

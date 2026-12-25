@@ -5,6 +5,7 @@
 //! `scriba-linux-interop` remain strictly decoupled.
 
 pub mod error;
+pub mod git;
 pub mod interop;
 pub mod node;
 pub mod ops;
@@ -14,6 +15,10 @@ pub mod vfs;
 pub mod volume;
 
 pub use error::{InteropError, VfsError};
+pub use git::{
+    GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView, GitFileChange, GitFileState,
+    GitProvider, GitRepoSnapshot,
+};
 pub use interop::{
     ClipboardAction, DesktopApp, DesktopInterop, FileClipboardPayload, FileManagerCommand,
     PortalThemePreference, ThumbnailSize,

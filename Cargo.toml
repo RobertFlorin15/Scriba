@@ -4,6 +4,7 @@ members = [
     "crates/scriba-core",
     "crates/scriba-vfs",
     "crates/scriba-linux-interop",
+    "crates/scriba-integrations",
     "crates/scriba-ui",
     "crates/scriba-app",
 ]
@@ -19,6 +20,7 @@ repository = "https://github.com/RobertFlorin15/Scriba"
 scriba-core = { path = "crates/scriba-core" }
 scriba-vfs = { path = "crates/scriba-vfs" }
 scriba-linux-interop = { path = "crates/scriba-linux-interop" }
+scriba-integrations = { path = "crates/scriba-integrations" }
 scriba-ui = { path = "crates/scriba-ui" }
 
 # UI
