@@ -18,6 +18,9 @@ use crate::secrets::KeyringStore;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const KEYRING_SERVICE: &str = "github";
 const KEYRING_ACCOUNT: &str = "token";
+const AVATAR_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+const MAX_COPY_FILES: usize = 120;
+const MAX_COPY_BYTES: u64 = 25 * 1024 * 1024;
 
 const SEG_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -319,6 +322,40 @@ fn sanitize_cache_path(root: &Path, owner: &str, repo: &str, rel_path: &str) -> 
     Ok(out)
 }
 
+fn sanitize_avatar_stem(username: &str) -> String {
+    let clean: String = username
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "user".into()
+    } else {
+        clean
+    }
+}
+
+fn avatar_sized_url(base_url: &str) -> String {
+    if base_url.contains('?') {
+        format!("{base_url}&s=64")
+    } else {
+        format!("{base_url}?s=64")
+    }
+}
+
+fn avatar_ext_from_content_type(ct: Option<&str>) -> &'static str {
+    match ct.unwrap_or("").to_ascii_lowercase().as_str() {
+        s if s.contains("jpeg") || s.contains("jpg") => "jpg",
+        s if s.contains("webp") => "webp",
+        _ => "png",
+    }
+}
+
 fn default_cache_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -550,7 +587,135 @@ impl GitHubProvider {
         if status >= 400 {
             return Err(map_api_error(status, &body, rate_limited, &format!("{owner}/{repo}/{path}")));
         }
-        parse_contents_json(owner, repo, &body)
+        let entries = parse_contents_json(owner, repo, &body)?;
+        Ok(entries)
+    }
+
+    fn download_file_to_cache(&self, owner: &str, repo: &str, rel_path: &str) -> Result<(PathBuf, u64), VfsError> {
+        let dest = sanitize_cache_path(&self.cache_dir, owner, repo, rel_path)?;
+        let enc_owner = utf8_percent_encode(owner, SEG_ENCODE_SET);
+        let enc_repo = utf8_percent_encode(repo, SEG_ENCODE_SET);
+        let url = format!(
+            "{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}/contents/{}",
+            encode_api_path(rel_path)
+        );
+        let token = self.current_token();
+        let bytes = self.api_get_bytes(&url, token.as_deref(), None)?;
+        let len = bytes.len() as u64;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| VfsError::Io(format!("create GitHub cache dir failed: {e}")))?;
+        }
+        std::fs::write(&dest, bytes)
+            .map_err(|e| VfsError::Io(format!("write GitHub cached file failed: {e}")))?;
+        Ok((dest, len))
+    }
+
+    fn materialize_dir_recursive(
+        &self,
+        owner: &str,
+        repo: &str,
+        rel_path: &str,
+        files_copied: &mut usize,
+        bytes_copied: &mut u64,
+    ) -> Result<PathBuf, VfsError> {
+        let local_dir = sanitize_cache_path(&self.cache_dir, owner, repo, rel_path)?;
+        std::fs::create_dir_all(&local_dir)
+            .map_err(|e| VfsError::Io(format!("create GitHub cache dir failed: {e}")))?;
+        let entries = self.fetch_repo_contents(owner, repo, rel_path)?;
+        for entry in entries {
+            let child_rel = match parse_github_uri(&entry.uri) {
+                Ok(GitHubPath::RepoContent { path, .. }) => path,
+                _ => continue,
+            };
+            match entry.kind {
+                FileKind::Directory => {
+                    self.materialize_dir_recursive(
+                        owner,
+                        repo,
+                        &child_rel,
+                        files_copied,
+                        bytes_copied,
+                    )?;
+                }
+                FileKind::MountPoint => {
+                    // Submodules are skipped during folder copy.
+                }
+                _ => {
+                    if *files_copied >= MAX_COPY_FILES {
+                        return Err(VfsError::Other(format!(
+                            "Folder exceeds copy limit ({MAX_COPY_FILES} files) — use Clone… instead"
+                        )));
+                    }
+                    let (_, len) = self.download_file_to_cache(owner, repo, &child_rel)?;
+                    *files_copied += 1;
+                    *bytes_copied = bytes_copied.saturating_add(len);
+                    if *bytes_copied > MAX_COPY_BYTES {
+                        return Err(VfsError::Other(
+                            "Folder exceeds 25 MB copy limit — use Clone… instead".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(local_dir)
+    }
+
+    fn fetch_avatar_sync(&self) -> Option<PathBuf> {
+        let (username, avatar_url) = {
+            let st = self.state.read().ok()?;
+            match &st.status {
+                CloudAccountStatus::SignedIn {
+                    username,
+                    avatar_url: Some(url),
+                    ..
+                } if !url.is_empty() => (username.clone(), url.clone()),
+                _ => return None,
+            }
+        };
+        let avatar_dir = self.cache_dir.join("_avatars");
+        let stem = sanitize_avatar_stem(&username);
+        for ext in ["png", "jpg", "webp"] {
+            let candidate = avatar_dir.join(format!("{stem}.{ext}"));
+            if let Ok(meta) = std::fs::metadata(&candidate)
+                && meta.len() > 0
+                && let Ok(modified) = meta.modified()
+                && modified.elapsed().is_ok_and(|age| age.as_secs() < AVATAR_CACHE_TTL_SECS)
+            {
+                return Some(candidate);
+            }
+        }
+
+        let url = avatar_sized_url(&avatar_url);
+        let resp = self
+            .agent
+            .get(&url)
+            .header("User-Agent", "Scriba/0.1")
+            .call()
+            .ok()?;
+        if resp.status().as_u16() >= 400 {
+            return None;
+        }
+        let ext = avatar_ext_from_content_type(
+            resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        );
+        let mut bytes = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .take(2 * 1024 * 1024)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        std::fs::create_dir_all(&avatar_dir).ok()?;
+        let final_path = avatar_dir.join(format!("{stem}.{ext}"));
+        let tmp_path = avatar_dir.join(format!("{stem}.{ext}.tmp"));
+        if std::fs::write(&tmp_path, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp_path, &final_path);
+            return Some(final_path);
+        }
+        None
     }
 }
 
@@ -729,25 +894,50 @@ impl GitHubService for GitHubProvider {
                 if path.is_empty() {
                     return Err(VfsError::InvalidUri("cannot download repository root as file".into()));
                 }
-                let dest = sanitize_cache_path(&this.cache_dir, &owner, &repo, &path)?;
-                let enc_owner = utf8_percent_encode(&owner, SEG_ENCODE_SET);
-                let enc_repo = utf8_percent_encode(&repo, SEG_ENCODE_SET);
-                let url = format!(
-                    "{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}/contents/{}",
-                    encode_api_path(&path)
-                );
-                let token = this.current_token();
-                let bytes = this.api_get_bytes(&url, token.as_deref(), None)?;
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| VfsError::Io(format!("create GitHub cache dir failed: {e}")))?;
-                }
-                std::fs::write(&dest, bytes)
-                    .map_err(|e| VfsError::Io(format!("write GitHub cached file failed: {e}")))?;
+                let (dest, _) = this.download_file_to_cache(&owner, &repo, &path)?;
                 Ok(dest)
             })
             .await
         })
+    }
+
+    fn materialize_for_copy(
+        &self,
+        uri: &ScribaUri,
+        is_dir: bool,
+    ) -> BoxFuture<'_, Result<PathBuf, VfsError>> {
+        let this = clone_provider(self);
+        let uri = uri.clone();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let GitHubPath::RepoContent { owner, repo, path } = parse_github_uri(&uri)? else {
+                    return Err(VfsError::Other(
+                        "Use Clone… for a full repository, or open it to copy files and folders"
+                            .into(),
+                    ));
+                };
+                if path.is_empty() {
+                    return Err(VfsError::Other(
+                        "Use Clone… for a full repository, or open it to copy files and folders"
+                            .into(),
+                    ));
+                }
+                if is_dir {
+                    let mut files = 0usize;
+                    let mut bytes = 0u64;
+                    this.materialize_dir_recursive(&owner, &repo, &path, &mut files, &mut bytes)
+                } else {
+                    let (dest, _) = this.download_file_to_cache(&owner, &repo, &path)?;
+                    Ok(dest)
+                }
+            })
+            .await
+        })
+    }
+
+    fn fetch_avatar(&self) -> BoxFuture<'_, Option<PathBuf>> {
+        let this = clone_provider(self);
+        Box::pin(async move { smol::unblock(move || this.fetch_avatar_sync()).await })
     }
 
     fn web_url(&self, uri: &ScribaUri) -> String {
@@ -1018,5 +1208,30 @@ mod tests {
         assert_eq!(entries[0].size, 45);
         assert_eq!(entries[1].kind, FileKind::Directory);
         assert_eq!(entries[2].kind, FileKind::MountPoint);
+    }
+
+    #[test]
+    fn formats_avatar_url_and_sanitizes_stem() {
+        assert_eq!(
+            avatar_sized_url("https://avatars.githubusercontent.com/u/123?v=4"),
+            "https://avatars.githubusercontent.com/u/123?v=4&s=64"
+        );
+        assert_eq!(
+            avatar_sized_url("https://avatars.githubusercontent.com/u/123"),
+            "https://avatars.githubusercontent.com/u/123?s=64"
+        );
+        assert_eq!(sanitize_avatar_stem("Robert../Florin!15"), "Robert___Florin_15");
+        assert_eq!(sanitize_avatar_stem(""), "user");
+        assert_eq!(avatar_ext_from_content_type(Some("image/jpeg; charset=utf-8")), "jpg");
+        assert_eq!(avatar_ext_from_content_type(Some("image/webp")), "webp");
+        assert_eq!(avatar_ext_from_content_type(Some("image/png")), "png");
+    }
+
+    #[test]
+    fn materialize_for_copy_rejects_repo_root() {
+        let provider = GitHubProvider::new();
+        let repo_uri = ScribaUri::parse("github://RobertFlorin15/Scriba").unwrap();
+        let err = smol::block_on(provider.materialize_for_copy(&repo_uri, true)).unwrap_err();
+        assert!(err.to_string().contains("Clone"));
     }
 }

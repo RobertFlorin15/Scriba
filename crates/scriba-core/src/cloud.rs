@@ -59,5 +59,11 @@ pub trait GitHubService: Send + Sync {
     fn sign_out(&self) -> BoxFuture<'_, Result<(), VfsError>>;
     fn repo_summary(&self, uri: &ScribaUri) -> BoxFuture<'_, Option<GitHubRepoSummary>>;
     fn materialize_file(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<PathBuf, VfsError>>;
+    fn materialize_for_copy(
+        &self,
+        uri: &ScribaUri,
+        is_dir: bool,
+    ) -> BoxFuture<'_, Result<PathBuf, VfsError>>;
+    fn fetch_avatar(&self) -> BoxFuture<'_, Option<PathBuf>>;
     fn web_url(&self, uri: &ScribaUri) -> String;
 }

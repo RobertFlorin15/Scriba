@@ -6,8 +6,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use gpui::{
     AnyElement, AsyncApp, BoxShadow, Context, Corners, CursorStyle, Decorations, FocusHandle,
     Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, ResizeEdge, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, WindowControlArea, div,
+    MouseUpEvent, ObjectFit, ParentElement, Render, ResizeEdge, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window, WindowControlArea,
+    div, img,
     prelude::FluentBuilder, px, transparent_black,
 };
 use scriba_core::{
@@ -21,10 +22,11 @@ use scriba_core::{
 use crate::AppServices;
 use crate::config::{ScribaConfig, ThemeMode};
 use crate::icons::{
-    ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG, ICON_GIT_BRANCH_SVG,
-    ICON_GRID_SVG, ICON_LIST_SVG, ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG,
-    ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG, ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG,
-    ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG, render_mono_svg,
+    ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG,
+    ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG, ICON_GRID_SVG, ICON_LIST_SVG, ICON_MENU_SVG,
+    ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG, ICON_STAR_SVG,
+    ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG,
+    render_mono_svg,
 };
 use crate::keymap::{
     CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
@@ -165,6 +167,8 @@ pub struct WorkspaceView {
     pub github_active_repo: Option<GitHubRepoSummary>,
     pub github_login_modal: Option<GitHubLoginModalState>,
     pub github_clone_modal: Option<GitHubCloneModalState>,
+    pub github_avatar_path: Option<PathBuf>,
+    pub github_account_menu_open: bool,
     github_repo_gen: u64,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
@@ -401,6 +405,8 @@ impl WorkspaceView {
             github_active_repo: None,
             github_login_modal: None,
             github_clone_modal: None,
+            github_avatar_path: None,
+            github_account_menu_open: false,
             github_repo_gen: 0,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
@@ -418,11 +424,13 @@ impl WorkspaceView {
             let status = gh.restore_session().await;
             let gh_avail = gh.has_gh_cli_session().await;
             let _ = this.update(cx, |view, cx| {
+                let signed_in = status.is_signed_in();
                 view.github_status = status;
                 view.github_gh_available = gh_avail;
-                if view.active_pane_state().tab().uri.scheme() == "github"
-                    && view.github_status.is_signed_in()
-                {
+                if signed_in {
+                    view.refresh_github_avatar(cx);
+                }
+                if view.active_pane_state().tab().uri.scheme() == "github" && signed_in {
                     let pane = view.active_pane;
                     view.refresh_pane(pane, cx);
                 }
@@ -814,6 +822,10 @@ impl WorkspaceView {
         }
         if self.menu_open {
             self.menu_open = false;
+            changed = true;
+        }
+        if self.github_account_menu_open {
+            self.github_account_menu_open = false;
             changed = true;
         }
         changed
@@ -1623,6 +1635,20 @@ impl WorkspaceView {
         .detach();
     }
 
+    pub fn refresh_github_avatar(&mut self, cx: &mut Context<Self>) {
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let path = gh.fetch_avatar().await;
+            let _ = this.update(cx, |view, cx| {
+                if view.github_avatar_path != path {
+                    view.github_avatar_path = path;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn finish_github_sign_in(
         &mut self,
         res: Result<CloudAccountStatus, scriba_core::VfsError>,
@@ -1633,6 +1659,7 @@ impl WorkspaceView {
                 let name = status.username().unwrap_or("GitHub").to_string();
                 self.github_status = status;
                 self.github_login_modal = None;
+                self.refresh_github_avatar(cx);
                 self.show_toast(
                     format!("Signed in to GitHub as @{name}"),
                     false,
@@ -1662,6 +1689,8 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| {
                 view.github_status = CloudAccountStatus::SignedOut;
                 view.github_active_repo = None;
+                view.github_avatar_path = None;
+                view.github_account_menu_open = false;
                 view.show_toast("Signed out of GitHub", false, None, Duration::from_secs(3), cx);
                 let pane = view.active_pane;
                 if view.pane_state(pane).tab().uri.scheme() == "github" {
@@ -2284,10 +2313,104 @@ impl WorkspaceView {
     }
 
     fn write_clipboard(&mut self, action: ClipboardAction, cx: &mut Context<Self>) {
-        let uris = self.active_pane_state().tab().model.selected_uris();
-        if uris.is_empty() {
+        let items: Vec<(ScribaUri, bool, String)> = {
+            let model = &self.active_pane_state().tab().model;
+            let rows: Vec<usize> = if !model.selected_rows.is_empty() {
+                let mut v: Vec<usize> = model.selected_rows.iter().copied().collect();
+                v.sort_unstable();
+                v
+            } else {
+                model.selected_row.into_iter().collect()
+            };
+            rows.into_iter()
+                .filter_map(|r| {
+                    let e = model.entry_at(r)?;
+                    Some((e.uri.clone(), e.is_dir_like(), e.name.clone()))
+                })
+                .collect()
+        };
+        if items.is_empty() {
             return;
         }
+        let has_github = items.iter().any(|(u, _, _)| u.scheme() == "github");
+        if has_github {
+            if action == ClipboardAction::Cut {
+                self.show_toast(
+                    "GitHub repositories are read-only — use Ctrl+C to copy",
+                    false,
+                    None,
+                    Duration::from_secs(3),
+                    cx,
+                );
+                return;
+            }
+            self.cut_uris.clear();
+            let count = items.len();
+            let label = if count == 1 {
+                format!("\"{}\"", items[0].2)
+            } else {
+                format!("{count} items")
+            };
+            self.show_toast(
+                format!("Copying {label} from GitHub…"),
+                false,
+                None,
+                Duration::from_secs(4),
+                cx,
+            );
+            let gh = self.services.github.clone();
+            let interop = self.services.interop.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut local_uris = Vec::with_capacity(items.len());
+                for (uri, is_dir, _) in items {
+                    if uri.scheme() == "github" {
+                        match gh.materialize_for_copy(&uri, is_dir).await {
+                            Ok(path) => local_uris.push(ScribaUri::from_local_path(&path)),
+                            Err(err) => {
+                                let _ = this.update(cx, |view, cx| {
+                                    view.show_toast(
+                                        format!("Copy from GitHub failed: {err}"),
+                                        true,
+                                        None,
+                                        Duration::from_secs(5),
+                                        cx,
+                                    );
+                                });
+                                return;
+                            }
+                        }
+                    } else {
+                        local_uris.push(uri);
+                    }
+                }
+                let payload = FileClipboardPayload {
+                    action: ClipboardAction::Copy,
+                    uris: local_uris,
+                };
+                let res = interop.write_file_clipboard(&payload).await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(()) => view.show_toast(
+                        format!("Copied {label} from GitHub — ready to Ctrl+V"),
+                        false,
+                        None,
+                        Duration::from_secs(3),
+                        cx,
+                    ),
+                    Err(err) => view.show_toast(
+                        format!("Clipboard error: {err}"),
+                        true,
+                        None,
+                        Duration::from_secs(5),
+                        cx,
+                    ),
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        let uris: Vec<ScribaUri> = items.into_iter().map(|(u, _, _)| u).collect();
         if action == ClipboardAction::Cut {
             self.cut_uris = uris.iter().cloned().collect();
         } else {
@@ -3185,6 +3308,11 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        if self.github_account_menu_open {
+            self.github_account_menu_open = false;
+            cx.notify();
+            return;
+        }
         let git_panel_active = self.git_panel_visible && self.git_snapshot.is_some();
         if git_panel_active && self.git_panel.branch_picker_open {
             self.git_panel.branch_picker_open = false;
@@ -3301,6 +3429,16 @@ impl WorkspaceView {
 
     fn on_paste_here(&mut self, _: &PasteHere, _: &mut Window, cx: &mut Context<Self>) {
         let dest = self.active_pane_state().tab().uri.clone();
+        if dest.scheme() == "github" {
+            self.show_toast(
+                "GitHub repositories are read-only — paste into a local folder",
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            return;
+        }
         let interop = self.services.interop.clone();
         let ops = self.services.ops.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -3907,6 +4045,81 @@ impl WorkspaceView {
                             ),
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(t.border))
+                    .child({
+                        let signed_in_user = self.github_status.username().map(ToOwned::to_owned);
+                        let avatar_path = self.github_avatar_path.clone();
+                        let menu_open = self.github_account_menu_open;
+                        let tip = match &signed_in_user {
+                            Some(u) => format!("@{u} — GitHub account"),
+                            None => "Sign in to GitHub".into(),
+                        };
+                        let avatar_inner: AnyElement = match (&signed_in_user, avatar_path) {
+                            (Some(_), Some(path)) => div()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(if menu_open { t.accent } else { t.border })
+                                .child(
+                                    img(path)
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .into_any_element(),
+                            (Some(u), None) => {
+                                let initial = u
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().collect::<String>())
+                                    .unwrap_or_else(|| "G".into());
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded_full()
+                                    .bg(t.accent)
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(gpui::rgb(0x0b0f14))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(initial)
+                                    .into_any_element()
+                            }
+                            (None, _) => {
+                                render_mono_svg(ICON_GITHUB_SVG, 15.0, t.text_secondary)
+                            }
+                        };
+                        div()
+                            .id("hdr-github-avatar")
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(simple_tooltip(tip, t))
+                            .when(menu_open, |el| el.bg(t.bg_selected))
+                            .when(!menu_open, |el| el.hover(|s| s.bg(t.bg_hover)))
+                            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                if this.github_status.is_signed_in() {
+                                    this.menu_open = false;
+                                    this.github_account_menu_open = !this.github_account_menu_open;
+                                    cx.notify();
+                                } else {
+                                    this.open_github_login_modal(cx);
+                                }
+                            }))
+                            .child(avatar_inner)
+                    })
                     .child(
                         div()
                             .flex()
@@ -4340,6 +4553,195 @@ impl WorkspaceView {
                     }),
                 )
                 .child(menu_panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_github_account_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.github_account_menu_open {
+            return None;
+        }
+        let CloudAccountStatus::SignedIn {
+            username,
+            display_name,
+            ..
+        } = &self.github_status
+        else {
+            return None;
+        };
+        let t = self.theme;
+        let user_handle = format!("@{username}");
+        let profile_url = format!("https://github.com/{username}");
+        let primary_name = display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(username.as_str())
+            .to_string();
+        let initial = username
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_else(|| "G".into());
+
+        let avatar_el: AnyElement = if let Some(path) = self.github_avatar_path.clone() {
+            div()
+                .w(px(28.0))
+                .h(px(28.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .overflow_hidden()
+                .border_1()
+                .border_color(t.border)
+                .child(
+                    img(path)
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(28.0))
+                .h(px(28.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(t.accent)
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(gpui::rgb(0x0b0f14))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(initial)
+                .into_any_element()
+        };
+
+        let card = div()
+            .id("gh-account-popover")
+            .mt(px(HEADER_BAR_HEIGHT_PX + 2.0))
+            .mr(px(96.0))
+            .w(px(240.0))
+            .p_1p5()
+            .rounded(px(8.0))
+            .bg(t.bg_panel)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .px_2()
+                    .py_1p5()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(avatar_el)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(primary_name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(user_handle),
+                            ),
+                    ),
+            )
+            .child(div().my_1().mx_1().h(px(1.0)).bg(t.border))
+            .child(
+                div()
+                    .id("gh-acct-repos")
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(t.text_primary)
+                    .hover(|s| s.bg(t.bg_hover))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.github_account_menu_open = false;
+                        this.open_github(cx);
+                    }))
+                    .child(render_mono_svg(ICON_GITHUB_SVG, 13.0, t.text_secondary))
+                    .child("Browse Repositories"),
+            )
+            .child(
+                div()
+                    .id("gh-acct-profile")
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(t.text_primary)
+                    .hover(|s| s.bg(t.bg_hover))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.github_account_menu_open = false;
+                        this.open_url_external(&profile_url, cx);
+                    }))
+                    .child(render_mono_svg(ICON_EXTERNAL_LINK_SVG, 13.0, t.text_secondary))
+                    .child("Open GitHub Profile"),
+            )
+            .child(div().my_1().mx_1().h(px(1.0)).bg(t.border))
+            .child(
+                div()
+                    .id("gh-acct-signout")
+                    .h(px(28.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(t.text_secondary)
+                    .hover(|s| s.bg(t.bg_hover).text_color(t.danger))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.github_account_menu_open = false;
+                        this.github_sign_out(cx);
+                    }))
+                    .child("Sign Out"),
+            );
+
+        Some(
+            div()
+                .id("gh-account-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_start()
+                .justify_end()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.github_account_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -4783,6 +5185,7 @@ impl Render for WorkspaceView {
         let fuzzy_overlay = render_fuzzy_finder(self, cx);
         let palette_overlay = render_command_palette(self, cx);
         let app_menu_overlay = self.render_app_menu(cx);
+        let github_account_menu = self.render_github_account_menu(cx);
 
         let workspace = div()
             .id("scriba-workspace")
@@ -4869,7 +5272,8 @@ impl Render for WorkspaceView {
             .when_some(name_dialog, |el, m| el.child(m))
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
-            .when_some(app_menu_overlay, |el, m| el.child(m));
+            .when_some(app_menu_overlay, |el, m| el.child(m))
+            .when_some(github_account_menu, |el, m| el.child(m));
 
         div()
             .relative()
