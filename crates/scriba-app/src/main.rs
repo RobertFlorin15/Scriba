@@ -1,0 +1,86 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{
+    App, AppContext, Bounds, Focusable, QuitMode, TaskExt, WindowBounds, WindowOptions, px, size,
+};
+use gpui_platform::application;
+use scriba_core::{DesktopInterop, ScribaUri};
+use scriba_linux_interop::{LinuxDesktopInterop, StubVolumeManager};
+use scriba_ui::{AppServices, WorkspaceView, keymap};
+use scriba_vfs::{CompositeVfsRouter, LocalFsProvider};
+
+fn main() {
+    let mut initial_arg: Option<String> = None;
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "scriba {} — GPU-accelerated Linux file manager\n\n\
+                     USAGE:\n  scriba [PATH|URI]\n\n\
+                     OPTIONS:\n  -h, --help       Show this help message\n  -V, --version    Show version",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return;
+            }
+            "-V" | "--version" => {
+                println!("scriba {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            other => {
+                initial_arg = Some(other.to_string());
+            }
+        }
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let interop = Arc::new(LinuxDesktopInterop::new());
+    let volumes = Arc::new(StubVolumeManager::new());
+    let vfs = Arc::new(CompositeVfsRouter::new(Arc::new(LocalFsProvider::new())));
+
+    let initial_uri = initial_arg
+        .and_then(|raw| {
+            ScribaUri::parse(&raw).ok().or_else(|| {
+                std::fs::canonicalize(PathBuf::from(raw))
+                    .ok()
+                    .map(|p| ScribaUri::from_local_path(&p))
+            })
+        })
+        .unwrap_or_else(|| interop.user_dirs().home);
+
+    let services = AppServices {
+        vfs,
+        interop,
+        volumes,
+    };
+
+    application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            keymap::register_keybindings(cx);
+
+            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            let services_for_win = services.clone();
+            let uri_for_win = initial_uri.clone();
+
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    app_id: Some("io.github.scriba.Scriba".into()),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let view = cx.new(|cx| WorkspaceView::new(services_for_win, uri_for_win, cx));
+                    window.focus(&view.read(cx).focus_handle(cx), cx);
+                    view
+                },
+            )
+            .detach_and_log_err(cx);
+        });
+}

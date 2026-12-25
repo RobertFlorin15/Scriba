@@ -1,0 +1,93 @@
+use std::future::Future;
+use std::pin::Pin;
+
+use crate::{ScribaUri, VfsEntry, VfsError};
+
+/// Boxed `Send` future returned by async trait methods.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Streaming directory enumeration channel. Dropping the receiver cancels scanning.
+pub type DirStream = async_channel::Receiver<Result<Vec<VfsEntry>, VfsError>>;
+
+/// Live filesystem change notification stream. Dropping the receiver stops watching.
+pub type WatchStream = async_channel::Receiver<DirChangeEvent>;
+
+/// Events emitted by local (`inotify`) and remote (`gio::FileMonitor`) watchers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirChangeEvent {
+    Created(ScribaUri),
+    Modified(ScribaUri),
+    Deleted(ScribaUri),
+    Renamed { from: ScribaUri, to: ScribaUri },
+    NeedsFullReload(ScribaUri),
+}
+
+/// Interactive credential/elevation request kind (used by Phase 3 GVfs/LUKS/Polkit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthPromptKind {
+    Password,
+    UsernameAndPassword,
+    LuksPassphrase,
+    Question { choices: Vec<String> },
+}
+
+/// Interactive prompt emitted by `gio::MountOperation` or UDisks2 toward the UI.
+#[derive(Clone, Debug)]
+pub struct AuthPrompt {
+    pub title: String,
+    pub message: String,
+    pub kind: AuthPromptKind,
+    pub default_user: Option<String>,
+    pub default_domain: Option<String>,
+}
+
+/// User response sent back to unblock a GVfs mount or LUKS unlock operation.
+#[derive(Clone, Debug)]
+pub enum AuthResponse {
+    Credentials {
+        username: Option<String>,
+        domain: Option<String>,
+        password: String,
+        save_in_keyring: bool,
+    },
+    Choice(usize),
+    Cancelled,
+}
+
+/// Core filesystem provider abstraction.
+///
+/// Implemented by `LocalFsProvider` (fast-path for `file://`), `GvfsProvider`
+/// (Phase 3 for `smb://`, `sftp://`, `dav://`, `mtp://`, `google-drive://`,
+/// `admin://`, `trash://`), and `CompositeVfsRouter`.
+pub trait VfsProvider: Send + Sync {
+    /// Returns `true` if this provider handles the given URI scheme.
+    fn supports_scheme(&self, scheme: &str) -> bool;
+
+    /// Streams directory entries in chunks. Dropping the returned receiver cancels enumeration.
+    fn read_dir(&self, uri: &ScribaUri) -> DirStream;
+
+    /// Fetches metadata for a single node.
+    fn stat(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<VfsEntry, VfsError>>;
+
+    /// Creates a directory (and missing parents when `recursive` is `true`).
+    fn create_dir(&self, uri: &ScribaUri, recursive: bool) -> BoxFuture<'_, Result<(), VfsError>>;
+
+    /// Creates an empty file.
+    fn create_file(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<(), VfsError>>;
+
+    /// Renames or moves a node within the same provider/mount.
+    fn rename(&self, from: &ScribaUri, to: &ScribaUri) -> BoxFuture<'_, Result<(), VfsError>>;
+
+    /// Permanently removes a file or directory (recursively for directories).
+    fn delete_permanent(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<(), VfsError>>;
+
+    /// Starts live monitoring of a directory (`inotify` for local, `gio::FileMonitor` for GVfs).
+    fn watch(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<WatchStream, VfsError>>;
+
+    /// Reads up to `max_bytes` from a file for quick preview or MIME sniffing.
+    fn read_preview(
+        &self,
+        uri: &ScribaUri,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, Result<Vec<u8>, VfsError>>;
+}

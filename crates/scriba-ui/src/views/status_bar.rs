@@ -1,0 +1,80 @@
+use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
+
+use crate::format::{format_size, format_unix_mode};
+use crate::theme::STATUS_BAR_HEIGHT_PX;
+use crate::views::workspace_view::WorkspaceView;
+
+/// Renders the compact bottom status bar with counts, selection info, and hints.
+pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
+    let t = view.theme;
+    let tab = view.active_pane_state().tab();
+    let total = tab.model.entries.len();
+    let visible = tab.model.visible_indices.len();
+
+    let count_text = if tab.model.loading {
+        format!("Loading… {visible} items")
+    } else if visible != total {
+        format!("{visible} / {total} items")
+    } else {
+        format!("{total} items")
+    };
+
+    let selection_text = if let Some(msg) = &view.status_message {
+        msg.clone()
+    } else if let Some(entry) = tab.model.selected_entry() {
+        format!(
+            "{}  {}  {}",
+            entry.name,
+            format_size(entry.size, entry.is_dir_like()),
+            format_unix_mode(entry.unix_mode)
+        )
+    } else {
+        tab.uri.scheme().to_string()
+    };
+
+    div()
+        .h(px(STATUS_BAR_HEIGHT_PX))
+        .flex_shrink_0()
+        .w_full()
+        .px_2p5()
+        .bg(t.bg_panel)
+        .border_t_1()
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_color(t.text_secondary)
+                        .flex_shrink_0()
+                        .child(count_text),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family("monospace")
+                        .text_color(if view.status_message.is_some() {
+                            t.accent
+                        } else {
+                            t.text_muted
+                        })
+                        .child(selection_text),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(t.text_muted)
+                .font_family("monospace")
+                .child("j/k Nav  h/l Dir  Ctrl+L Path  Ctrl+\\ Split  / Filter  . Hidden  F2 Rename"),
+        )
+        .into_any_element()
+}

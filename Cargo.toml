@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/scriba-core",
+    "crates/scriba-vfs",
+    "crates/scriba-linux-interop",
+    "crates/scriba-ui",
+    "crates/scriba-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/RobertFlorin15/Scriba"
+
+[workspace.dependencies]
+# Internal crates
+scriba-core = { path = "crates/scriba-core" }
+scriba-vfs = { path = "crates/scriba-vfs" }
+scriba-linux-interop = { path = "crates/scriba-linux-interop" }
+scriba-ui = { path = "crates/scriba-ui" }
+
+# UI
+gpui = { version = "0.3", default-features = false }
+gpui_platform = { version = "0.3", default-features = false }
+
+# Async & OS events
+async-channel = "2.5"
+smol = "2.0"
+notify = "9.0"
+
+# Data, errors, formatting
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+percent-encoding = "2.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Testing
+tempfile = "3"
+
+[workspace.lints.clippy]
+all = "warn"

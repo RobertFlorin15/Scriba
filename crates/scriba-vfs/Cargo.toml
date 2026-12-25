@@ -1,0 +1,20 @@
+[package]
+name = "scriba-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Virtual filesystem providers (local fast-path, GVfs worker) and async ops queue"
+
+[dependencies]
+async-channel.workspace = true
+notify.workspace = true
+scriba-core.workspace = true
+smol.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

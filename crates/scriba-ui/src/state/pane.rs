@@ -1,0 +1,126 @@
+use gpui::{Task, UniformListScrollHandle};
+use scriba_core::ScribaUri;
+
+use crate::state::DirModel;
+
+/// Identifier for either side of the Dual-Pane split view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaneId {
+    Left,
+    Right,
+}
+
+impl PaneId {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    pub fn element_key(self) -> &'static str {
+        match self {
+            Self::Left => "pane-left",
+            Self::Right => "pane-right",
+        }
+    }
+}
+
+/// Active inline editing / modal input mode (suppresses Vim single-key bindings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputMode {
+    None,
+    PathEdit { buffer: String },
+    Filter { buffer: String },
+    NewFolder { buffer: String },
+    Rename { target: ScribaUri, buffer: String },
+}
+
+impl InputMode {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn buffer_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::None => None,
+            Self::PathEdit { buffer }
+            | Self::Filter { buffer }
+            | Self::NewFolder { buffer }
+            | Self::Rename { buffer, .. } => Some(buffer),
+        }
+    }
+}
+
+/// State of a single directory tab inside a pane.
+pub struct TabState {
+    pub uri: ScribaUri,
+    pub back_stack: Vec<ScribaUri>,
+    pub forward_stack: Vec<ScribaUri>,
+    pub model: DirModel,
+    pub scroll_handle: UniformListScrollHandle,
+}
+
+impl TabState {
+    pub fn new(uri: ScribaUri) -> Self {
+        Self {
+            uri,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            model: DirModel::default(),
+            scroll_handle: UniformListScrollHandle::new(),
+        }
+    }
+
+    /// Short display title for the tab strip.
+    pub fn title(&self) -> String {
+        self.uri
+            .file_name()
+            .unwrap_or_else(|| self.uri.display_path())
+    }
+}
+
+/// State of a file browser pane (multi-tab container + async task handles).
+pub struct PaneState {
+    pub id: PaneId,
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
+    pub load_gen: u64,
+    pub sort_gen: u64,
+    pub load_task: Option<Task<()>>,
+    pub watch_task: Option<Task<()>>,
+    pub sort_task: Option<Task<()>>,
+}
+
+impl PaneState {
+    pub fn new(id: PaneId, initial_uri: ScribaUri) -> Self {
+        Self {
+            id,
+            tabs: vec![TabState::new(initial_uri)],
+            active_tab: 0,
+            load_gen: 0,
+            sort_gen: 0,
+            load_task: None,
+            watch_task: None,
+            sort_task: None,
+        }
+    }
+
+    pub fn tab(&self) -> &TabState {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut TabState {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn next_load_gen(&mut self) -> u64 {
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self.load_gen
+    }
+
+    pub fn next_sort_gen(&mut self) -> u64 {
+        self.sort_gen = self.sort_gen.wrapping_add(1);
+        self.sort_gen
+    }
+}

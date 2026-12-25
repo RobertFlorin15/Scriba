@@ -1,0 +1,16 @@
+[package]
+name = "scriba-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure GPUI 0.3 frontend for Scriba (Zed-style dense dark UI)"
+
+[dependencies]
+async-channel.workspace = true
+chrono.workspace = true
+gpui.workspace = true
+scriba-core.workspace = true
+
+[lints]
+workspace = true

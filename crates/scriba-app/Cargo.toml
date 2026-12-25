@@ -1,0 +1,29 @@
+[package]
+name = "scriba-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Scriba GPU-accelerated Linux file manager binary"
+
+[[bin]]
+name = "scriba"
+path = "src/main.rs"
+
+[features]
+default = ["wayland"]
+wayland = ["gpui_platform/wayland"]
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+scriba-core.workspace = true
+scriba-linux-interop.workspace = true
+scriba-ui.workspace = true
+scriba-vfs.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

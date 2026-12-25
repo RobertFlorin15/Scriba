@@ -1,0 +1,9 @@
+//! Filesystem providers, routing, live directory watching, and async operations queue.
+
+pub mod gvfs;
+pub mod local;
+pub mod ops_queue;
+pub mod router;
+
+pub use local::LocalFsProvider;
+pub use router::CompositeVfsRouter;

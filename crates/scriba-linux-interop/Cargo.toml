@@ -1,0 +1,20 @@
+[package]
+name = "scriba-linux-interop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ubuntu/GNOME desktop integration: XDG, GTK bookmarks, Trash, UDisks2, D-Bus, clipboard"
+
+[dependencies]
+async-channel.workspace = true
+notify.workspace = true
+percent-encoding.workspace = true
+scriba-core.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
