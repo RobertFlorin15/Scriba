@@ -1,5 +1,5 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
@@ -152,10 +152,19 @@ pub fn render_command_palette(
             .inset_0()
             .bg(gpui::rgba(0x00000077))
             .flex()
+            .items_start()
             .justify_center()
             .pt(px(72.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.command_palette = None;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
+                    .id("palette-card")
                     .w(px(520.0))
                     .p_2()
                     .rounded(px(6.0))
@@ -165,6 +174,9 @@ pub fn render_command_palette(
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .h(px(28.0))

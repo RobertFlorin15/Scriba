@@ -46,6 +46,9 @@ pub fn render_pane(
         .px_2()
         .text_xs()
         .text_color(t.text_muted)
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
         .child(header_cell(
             pane_id,
             "hdr-name",
@@ -131,12 +134,6 @@ pub fn render_pane(
         render_list(pane_id, visible_len, scroll_handle, cx)
     };
 
-    let inline_prompt = if is_active {
-        render_inline_prompt(view)
-    } else {
-        None
-    };
-
     let trash_bar = if is_trash {
         Some(render_trash_bar(view, pane_id, cx))
     } else {
@@ -164,7 +161,17 @@ pub fn render_pane(
                 if pane_changed {
                     this.active_pane = pane_id;
                 }
-                if cleared || pane_changed {
+                let deselected = if this.pane_state(pane_id).tab().model.has_selection() {
+                    this.pane_state_mut(pane_id)
+                        .tab_mut()
+                        .model
+                        .clear_selection();
+                    this.refresh_preview(cx);
+                    true
+                } else {
+                    false
+                };
+                if cleared || pane_changed || deselected {
                     cx.notify();
                 }
             }),
@@ -205,7 +212,6 @@ pub fn render_pane(
         }))
         .when_some(path_bar, |el, bar| el.child(bar))
         .when_some(trash_bar, |el, bar| el.child(bar))
-        .when_some(inline_prompt, |el, prompt| el.child(prompt))
         .when(view_mode == ViewMode::List, |el| el.child(header))
         .child(
             div()
@@ -319,6 +325,7 @@ fn render_list(
                                     this.refresh_preview(cx);
                                     cx.notify();
                                 }
+                                cx.stop_propagation();
                             }),
                         )
                         .child(
@@ -499,6 +506,7 @@ fn render_grid(
                                         this.refresh_preview(cx);
                                         cx.notify();
                                     }
+                                    cx.stop_propagation();
                                 }),
                             )
                             .child(
@@ -570,6 +578,9 @@ fn render_trash_bar(
         .items_center()
         .justify_between()
         .text_xs()
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
         .child(div().text_color(t.text_secondary).child("Trash"))
         .child(
             div()
@@ -640,6 +651,9 @@ fn render_path_bar(
         .items_center()
         .justify_between()
         .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             this.active_pane = pane_id;
             let buf = this.pane_state(pane_id).tab().uri.display_path();
@@ -725,55 +739,6 @@ fn render_path_bar(
     );
 
     row.into_any_element()
-}
-
-fn render_inline_prompt(view: &WorkspaceView) -> Option<AnyElement> {
-    let t = view.theme;
-    let mono = view.services.mono_font.clone();
-    let (label, buffer) = match &view.input_mode {
-        InputMode::Filter { buffer } => ("FILTER", buffer),
-        InputMode::NewFolder { buffer } => ("NEW DIR", buffer),
-        InputMode::Rename { buffer, .. } => ("RENAME", buffer),
-        InputMode::None | InputMode::PathEdit { .. } => return None,
-    };
-
-    Some(
-        div()
-            .h(px(28.0))
-            .flex_shrink_0()
-            .w_full()
-            .px_2()
-            .bg(t.bg_input)
-            .border_b_1()
-            .border_color(t.border_focused)
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(px(2.0))
-                    .bg(t.bg_selected)
-                    .font_family(mono.clone())
-                    .text_color(t.accent)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .font_family(mono)
-                    .text_color(t.text_primary)
-                    .child(format!("{buffer}▏")),
-            )
-            .child(
-                div()
-                    .text_color(t.text_muted)
-                    .child("Enter confirm · Esc cancel"),
-            )
-            .into_any_element(),
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

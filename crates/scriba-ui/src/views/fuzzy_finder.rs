@@ -1,6 +1,7 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img,
+    prelude::FluentBuilder, px,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -150,10 +151,19 @@ pub fn render_fuzzy_finder(
             .inset_0()
             .bg(gpui::rgba(0x00000077))
             .flex()
+            .items_start()
             .justify_center()
             .pt(px(72.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.fuzzy_finder = None;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
+                    .id("fuzzy-card")
                     .w(px(520.0))
                     .p_2()
                     .rounded(px(6.0))
@@ -163,6 +173,9 @@ pub fn render_fuzzy_finder(
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .h(px(28.0))

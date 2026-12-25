@@ -43,7 +43,8 @@ use crate::views::command_palette::{
 };
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::ops_ui::{
-    render_auth_modal, render_conflict_modal, render_open_with_modal, render_ops_drawer,
+    render_auth_modal, render_conflict_modal, render_name_dialog, render_open_with_modal,
+    render_ops_drawer,
 };
 use crate::views::pane_view::render_pane;
 use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
@@ -846,6 +847,12 @@ impl WorkspaceView {
                 } else {
                     model.clamp_selection();
                 }
+                if !model.filter.query.is_empty()
+                    && model.selected_row.is_none()
+                    && !model.visible_indices.is_empty()
+                {
+                    model.select_single(0);
+                }
                 cx.notify();
             });
         });
@@ -965,8 +972,11 @@ impl WorkspaceView {
         if len == 0 {
             return;
         }
-        let current = tab.model.selected_row.unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, (len - 1) as isize) as usize;
+        let next = match tab.model.selected_row {
+            None if delta > 0 => 0,
+            None => len - 1,
+            Some(current) => (current as isize + delta).clamp(0, (len - 1) as isize) as usize,
+        };
         if extend {
             tab.model.select_range_to(next);
         } else {
@@ -1046,7 +1056,43 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn commit_input(&mut self, cx: &mut Context<Self>) {
+    pub fn commit_input(&mut self, cx: &mut Context<Self>) {
+        // Validate modal name dialogs before consuming input_mode so Enter on an invalid name
+        // keeps the dialog open with its inline error message.
+        match &self.input_mode {
+            InputMode::NewFolder { buffer } => {
+                let name = buffer.trim();
+                let duplicate = self
+                    .active_pane_state()
+                    .tab()
+                    .model
+                    .entries
+                    .iter()
+                    .any(|e| e.name == name);
+                if name.is_empty() || name.contains('/') || duplicate {
+                    cx.notify();
+                    return;
+                }
+            }
+            InputMode::Rename { target, buffer } => {
+                let name = buffer.trim();
+                let unchanged = target.file_name().as_deref() == Some(name);
+                let duplicate = !unchanged
+                    && self
+                        .active_pane_state()
+                        .tab()
+                        .model
+                        .entries
+                        .iter()
+                        .any(|e| e.name == name);
+                if name.is_empty() || name.contains('/') || duplicate {
+                    cx.notify();
+                    return;
+                }
+            }
+            _ => {}
+        }
+
         let mode = std::mem::replace(&mut self.input_mode, InputMode::None);
         let pane_id = self.active_pane;
         match mode {
@@ -1273,6 +1319,29 @@ impl WorkspaceView {
             return;
         }
         if !self.input_mode.is_active() {
+            if !self.menu_open && self.open_with_modal.is_none() && self.active_conflict.is_none() {
+                let key = ev.keystroke.key.as_str();
+                let mods = ev.keystroke.modifiers;
+                if !mods.control
+                    && !mods.alt
+                    && !mods.platform
+                    && !matches!(key, "space" | "enter" | "escape" | "tab" | "backspace")
+                    && let Some(ch) = &ev.keystroke.key_char
+                    && !ch.is_empty()
+                    && !ch.chars().all(|c| c.is_control())
+                {
+                    let q = ch.clone();
+                    self.input_mode = InputMode::Filter { buffer: q.clone() };
+                    self.pane_state_mut(self.active_pane)
+                        .tab_mut()
+                        .model
+                        .filter
+                        .query = q;
+                    self.schedule_sort(self.active_pane, None, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
             return;
         }
         let key = ev.keystroke.key.as_str();
@@ -1299,8 +1368,20 @@ impl WorkspaceView {
                 cx.notify();
                 cx.stop_propagation();
             }
+            "down" if matches!(self.input_mode, InputMode::Filter { .. }) => {
+                self.move_selection(1, false, cx);
+                cx.stop_propagation();
+            }
+            "up" if matches!(self.input_mode, InputMode::Filter { .. }) => {
+                self.move_selection(-1, false, cx);
+                cx.stop_propagation();
+            }
             "enter" => {
-                self.commit_input(cx);
+                if matches!(self.input_mode, InputMode::Filter { .. }) {
+                    self.open_selected(cx);
+                } else {
+                    self.commit_input(cx);
+                }
                 cx.stop_propagation();
             }
             "backspace" => {
@@ -1308,11 +1389,15 @@ impl WorkspaceView {
                     buf.pop();
                     if let InputMode::Filter { buffer } = &self.input_mode {
                         let q = buffer.clone();
+                        let empty = q.is_empty();
                         self.pane_state_mut(self.active_pane)
                             .tab_mut()
                             .model
                             .filter
                             .query = q;
+                        if empty {
+                            self.input_mode = InputMode::None;
+                        }
                         self.schedule_sort(self.active_pane, None, cx);
                     }
                     cx.notify();
@@ -1329,6 +1414,7 @@ impl WorkspaceView {
                             .filter
                             .query
                             .clear();
+                        self.input_mode = InputMode::None;
                         self.schedule_sort(self.active_pane, None, cx);
                     }
                     cx.notify();
@@ -1797,6 +1883,8 @@ impl WorkspaceView {
         let is_bookmarked = self.bookmarks.iter().any(|b| b.uri == active_uri);
         let is_maximized = window.is_maximized();
         let editing_path = matches!(self.input_mode, InputMode::PathEdit { .. });
+        let filtering = matches!(self.input_mode, InputMode::Filter { .. });
+        let match_count = tab.model.visible_indices.len();
 
         let path_pill_content: AnyElement = if let InputMode::PathEdit { buffer } = &self.input_mode
         {
@@ -1808,6 +1896,57 @@ impl WorkspaceView {
                 .font_family(mono)
                 .text_color(t.text_primary)
                 .child(format!("{buffer}▏"))
+                .into_any_element()
+        } else if let InputMode::Filter { buffer } = &self.input_mode {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(render_mono_svg(ICON_SEARCH_SVG, 13.0, t.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(t.text_primary)
+                        .child(format!("{buffer}▏")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_family(mono)
+                        .text_color(t.text_muted)
+                        .child(format!("{match_count}")),
+                )
+                .child(
+                    div()
+                        .id("hdr-filter-clear")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.bg_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.input_mode = InputMode::None;
+                                let p = this.active_pane;
+                                this.pane_state_mut(p).tab_mut().model.filter.query.clear();
+                                this.schedule_sort(p, None, cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(render_mono_svg(ICON_CLOSE_SM_SVG, 11.0, t.text_muted)),
+                )
                 .into_any_element()
         } else {
             let crumbs = active_uri.breadcrumbs();
@@ -1990,7 +2129,7 @@ impl WorkspaceView {
                     .rounded(px(7.0))
                     .bg(t.bg_input)
                     .border_1()
-                    .border_color(if editing_path {
+                    .border_color(if editing_path || filtering {
                         t.border_focused
                     } else {
                         t.border
@@ -2005,14 +2144,17 @@ impl WorkspaceView {
                     })
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.menu_open = false;
-                        if !matches!(this.input_mode, InputMode::PathEdit { .. }) {
+                        if !matches!(
+                            this.input_mode,
+                            InputMode::PathEdit { .. } | InputMode::Filter { .. }
+                        ) {
                             let buf = this.active_pane_state().tab().uri.display_path();
                             this.input_mode = InputMode::PathEdit { buffer: buf };
                             cx.notify();
                         }
                     }))
                     .child(path_pill_content)
-                    .when(!editing_path, |el| {
+                    .when(!editing_path && !filtering, |el| {
                         el.child(
                             div()
                                 .id("hdr-star")
@@ -2929,6 +3071,7 @@ impl Render for WorkspaceView {
         let conflict_modal = render_conflict_modal(self, cx);
         let open_with_modal = render_open_with_modal(self, cx);
         let auth_modal = render_auth_modal(self, cx);
+        let name_dialog = render_name_dialog(self, cx);
         let fuzzy_overlay = render_fuzzy_finder(self, cx);
         let palette_overlay = render_command_palette(self, cx);
         let app_menu_overlay = self.render_app_menu(cx);
@@ -3011,6 +3154,7 @@ impl Render for WorkspaceView {
             .when_some(conflict_modal, |el, m| el.child(m))
             .when_some(open_with_modal, |el, m| el.child(m))
             .when_some(auth_modal, |el, m| el.child(m))
+            .when_some(name_dialog, |el, m| el.child(m))
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
             .when_some(app_menu_overlay, |el, m| el.child(m))

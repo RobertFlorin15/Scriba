@@ -1,10 +1,11 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use scriba_core::{ConflictResolution, OpState};
 
 use crate::format::format_size;
+use crate::state::InputMode;
 use crate::views::workspace_view::WorkspaceView;
 
 /// Renders the bottom ops progress drawer when background file operations exist.
@@ -321,8 +322,16 @@ pub fn render_open_with_modal(
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.open_with_modal = None;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
+                    .id("open-with-card")
                     .w(px(420.0))
                     .p_4()
                     .rounded(px(6.0))
@@ -332,6 +341,9 @@ pub fn render_open_with_modal(
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .flex()
@@ -506,6 +518,190 @@ pub fn render_auth_modal(
                                     this.submit_auth_modal(cx);
                                 }),
                             )),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders a clean GNOME/Nautilus-style popup dialog for New Folder and Rename.
+pub fn render_name_dialog(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let (title, field_label, confirm_label, placeholder, buffer, current_name) =
+        match &view.input_mode {
+            InputMode::NewFolder { buffer } => (
+                "New Folder",
+                "Folder Name",
+                "Create",
+                "Folder name",
+                buffer.as_str(),
+                None,
+            ),
+            InputMode::Rename { target, buffer } => (
+                "Rename",
+                "Name",
+                "Rename",
+                "Enter new name",
+                buffer.as_str(),
+                target.file_name(),
+            ),
+            _ => return None,
+        };
+
+    let t = view.theme;
+    let trimmed = buffer.trim();
+    let entries = &view.active_pane_state().tab().model.entries;
+    let validation_error: Option<&'static str> = if trimmed.contains('/') {
+        Some("Name cannot contain \u{201C}/\u{201D}")
+    } else if !trimmed.is_empty()
+        && current_name.as_deref() != Some(trimmed)
+        && entries.iter().any(|e| e.name == trimmed)
+    {
+        Some("An item with this name already exists")
+    } else {
+        None
+    };
+    let can_submit = !trimmed.is_empty() && validation_error.is_none();
+
+    let input_content = if buffer.is_empty() {
+        div()
+            .flex()
+            .items_center()
+            .child(div().text_color(t.text_muted).child(placeholder))
+            .child(div().text_color(t.text_primary).child("▏"))
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(t.text_primary)
+            .child(format!("{buffer}▏"))
+    };
+
+    Some(
+        div()
+            .id("name-dialog-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000066))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.input_mode = InputMode::None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("name-dialog-card")
+                    .w(px(380.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .text_base()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(t.text_primary)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_secondary)
+                                    .child(field_label),
+                            )
+                            .child(
+                                div()
+                                    .h(px(34.0))
+                                    .px_3()
+                                    .rounded(px(7.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(if validation_error.is_some() {
+                                        t.danger
+                                    } else {
+                                        t.border_focused
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .overflow_hidden()
+                                    .child(input_content),
+                            )
+                            .when_some(validation_error, |el, msg| {
+                                el.child(div().text_xs().text_color(t.danger).child(msg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .id("name-dialog-cancel")
+                                    .h(px(32.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.bg_badge)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.text_primary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.input_mode = InputMode::None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("name-dialog-confirm")
+                                    .h(px(32.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.accent)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(can_submit, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            |this, _ev, _w, cx| {
+                                                this.commit_input(cx);
+                                            },
+                                        ))
+                                    })
+                                    .when(!can_submit, |el| el.opacity(0.45))
+                                    .child(confirm_label),
+                            ),
                     ),
             )
             .into_any_element(),

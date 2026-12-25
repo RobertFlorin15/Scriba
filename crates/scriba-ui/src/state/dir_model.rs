@@ -72,6 +72,18 @@ impl DirModel {
         self.selected_rows.contains(&row) || self.selected_row == Some(row)
     }
 
+    /// Clears all selection state (empty canvas click).
+    pub fn clear_selection(&mut self) {
+        self.selected_row = None;
+        self.selected_rows.clear();
+        self.selection_anchor = None;
+    }
+
+    /// Returns `true` if any row or cursor is currently selected.
+    pub fn has_selection(&self) -> bool {
+        self.selected_row.is_some() || !self.selected_rows.is_empty()
+    }
+
     /// Replaces selection with a single row.
     pub fn select_single(&mut self, row: usize) {
         self.selected_row = Some(row);
@@ -137,12 +149,11 @@ impl DirModel {
         if len == 0 {
             self.selected_row = None;
             self.selection_anchor = None;
-        } else {
-            let max = len - 1;
-            let row = self.selected_row.unwrap_or(0).min(max);
-            self.selected_row = Some(row);
+        } else if let Some(row) = self.selected_row {
+            let clamped = row.min(len - 1);
+            self.selected_row = Some(clamped);
             if self.selected_rows.is_empty() {
-                self.selected_rows.insert(row);
+                self.selected_rows.insert(clamped);
             }
         }
     }

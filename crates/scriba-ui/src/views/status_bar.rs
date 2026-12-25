@@ -75,7 +75,7 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
                 .flex_shrink_0()
                 .text_color(t.text_muted)
                 .font_family(mono)
-                .child("Ctrl+P Find  Ctrl+Shift+P Cmds  Ctrl +/- Zoom  F4 Preview  Ctrl+\\ Split  / Filter"),
+                .child("Type to filter  Ctrl+P Fuzzy  Ctrl+Shift+P Cmds  Ctrl +/- Zoom  F4 Preview"),
         )
         .into_any_element()
 }
