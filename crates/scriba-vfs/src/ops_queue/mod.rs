@@ -388,6 +388,7 @@ fn execute_op(
                     });
                 }
             })
+            .map(|_| ())
         }
     }
 }
@@ -661,5 +662,48 @@ mod tests {
                 "from archive"
             );
         });
+    }
+
+    #[test]
+    fn extracts_flat_zip_into_smart_folder_with_collision_suffix_and_single_gz() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let zip_path = tmp.path().join("multi.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("a.txt", opts).unwrap();
+            zw.write_all(b"alpha").unwrap();
+            zw.start_file("b.txt", opts).unwrap();
+            zw.write_all(b"beta").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let first = extract_archive(&zip_path, &out_dir, &OpControl::new(), |_, _| {}).unwrap();
+        assert_eq!(first, out_dir.join("multi"));
+        assert!(!out_dir.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(first.join("a.txt")).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(first.join("b.txt")).unwrap(), "beta");
+
+        let second = extract_archive(&zip_path, &out_dir, &OpControl::new(), |_, _| {}).unwrap();
+        assert_eq!(second, out_dir.join("multi (2)"));
+        assert_eq!(fs::read_to_string(second.join("a.txt")).unwrap(), "alpha");
+
+        let gz_path = tmp.path().join("note.txt.gz");
+        {
+            let f = fs::File::create(&gz_path).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            enc.write_all(b"hello gz").unwrap();
+            enc.finish().unwrap();
+        }
+        let gz_out = extract_archive(&gz_path, &out_dir, &OpControl::new(), |_, _| {}).unwrap();
+        assert_eq!(gz_out, out_dir.join("note.txt"));
+        assert_eq!(fs::read_to_string(gz_out).unwrap(), "hello gz");
     }
 }

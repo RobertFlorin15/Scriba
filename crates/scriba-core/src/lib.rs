@@ -28,7 +28,7 @@ pub use interop::{
 pub use node::{FileKind, VfsEntry, VfsNode};
 pub use ops::{
     ConflictRequest, ConflictResolution, FileOperation, FileOperationQueue, OpId, OpProgress,
-    OpState,
+    OpState, archive_stem, is_archive_filename,
 };
 pub use query::{
     Bookmark, FilterSpec, SortDirection, SortField, SortSpec, UserDirs, compute_visible_indices,

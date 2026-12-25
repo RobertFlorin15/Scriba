@@ -86,3 +86,62 @@ pub trait FileOperationQueue: Send + Sync {
     fn subscribe_progress(&self) -> async_channel::Receiver<OpProgress>;
     fn subscribe_conflicts(&self) -> async_channel::Receiver<ConflictRequest>;
 }
+
+const COMPOUND_ARCHIVE_EXTS: &[&str] = &[
+    ".tar.gz",
+    ".tar.xz",
+    ".tar.bz2",
+    ".tar.zst",
+    ".tar.lzma",
+];
+
+const SINGLE_ARCHIVE_EXTS: &[&str] = &[
+    ".zip", ".tgz", ".txz", ".tbz2", ".tzst", ".tlz", ".tar", ".gz", ".7z", ".rar",
+];
+
+/// Returns `true` if `name` ends with a supported archive extension (case-insensitive).
+pub fn is_archive_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    COMPOUND_ARCHIVE_EXTS.iter().any(|ext| lower.ends_with(ext))
+        || SINGLE_ARCHIVE_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Strips the archive extension (compound extensions first) while preserving original casing.
+/// Falls back to `"extracted"` if nothing remains.
+pub fn archive_stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let stripped = COMPOUND_ARCHIVE_EXTS
+        .iter()
+        .chain(SINGLE_ARCHIVE_EXTS.iter())
+        .find_map(|ext| lower.strip_suffix(ext).map(|prefix| &name[..prefix.len()]))
+        .unwrap_or(name);
+    let cleaned = stripped.trim().trim_end_matches('.');
+    if cleaned.is_empty() {
+        "extracted".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_and_strips_archive_extensions() {
+        assert!(is_archive_filename("proiect.zip"));
+        assert!(is_archive_filename("backup.TAR.GZ"));
+        assert!(is_archive_filename("notes.txt.gz"));
+        assert!(is_archive_filename("data.7z"));
+        assert!(is_archive_filename("files.rar"));
+        assert!(is_archive_filename("pkg.tar.xz"));
+        assert!(!is_archive_filename("readme.md"));
+        assert!(!is_archive_filename("photo.png"));
+
+        assert_eq!(archive_stem("proiect.zip"), "proiect");
+        assert_eq!(archive_stem("backup.TAR.GZ"), "backup");
+        assert_eq!(archive_stem("notes.txt.gz"), "notes.txt");
+        assert_eq!(archive_stem("My Archive.tar.zst"), "My Archive");
+        assert_eq!(archive_stem(".zip"), "extracted");
+    }
+}

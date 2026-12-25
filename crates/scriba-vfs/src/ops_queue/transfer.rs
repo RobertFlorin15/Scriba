@@ -1,12 +1,14 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use rustix::fs::{copy_file_range, ioctl_ficlone};
-use scriba_core::VfsError;
+use scriba_core::{VfsError, archive_stem};
 
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -186,35 +188,258 @@ fn measure_one(path: &Path, bytes: &mut u64, items: &mut usize) {
     }
 }
 
-/// Extracts `.zip`, `.tar`, `.tar.gz`, or `.tgz` safely (rejecting path traversal).
+/// Extracts an archive into `dest_dir` using Nautilus-style smart anti-tarbomb placement:
+/// - 0 items -> creates an empty `<stem>` folder
+/// - 1 top-level item -> moves that item directly into `dest_dir` (no `foo/foo/` nesting)
+/// - 2+ top-level items -> keeps them inside `<stem>` (never scatters loose files)
+///
+/// Always picks a collision-safe name (`name (2)`, `file (2).txt`, ...).
 pub fn extract_archive(
     archive_path: &Path,
     dest_dir: &Path,
     control: &OpControl,
     mut on_item: impl FnMut(&str, u64),
-) -> Result<(), VfsError> {
+) -> Result<PathBuf, VfsError> {
     control.check_pause_or_cancel()?;
     fs::create_dir_all(dest_dir)?;
 
-    let name_lower = archive_path
+    let orig_name = archive_path
         .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let name_lower = orig_name.to_ascii_lowercase();
 
-    if name_lower.ends_with(".zip") {
-        extract_zip(archive_path, dest_dir, control, &mut on_item)
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = dest_dir.join(format!(".scriba-extract-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&staging)?;
+
+    let extract_res = if name_lower.ends_with(".zip") {
+        extract_zip(archive_path, &staging, control, &mut on_item)
     } else if name_lower.ends_with(".tar.gz") || name_lower.ends_with(".tgz") {
         let file = File::open(archive_path)?;
         let gz = GzDecoder::new(file);
-        extract_tar_reader(gz, dest_dir, control, &mut on_item)
+        extract_tar_reader(gz, &staging, control, &mut on_item)
     } else if name_lower.ends_with(".tar") {
         let file = File::open(archive_path)?;
-        extract_tar_reader(file, dest_dir, control, &mut on_item)
+        extract_tar_reader(file, &staging, control, &mut on_item)
+    } else if name_lower.ends_with(".tar.xz")
+        || name_lower.ends_with(".txz")
+        || name_lower.ends_with(".tar.bz2")
+        || name_lower.ends_with(".tbz2")
+        || name_lower.ends_with(".tar.zst")
+        || name_lower.ends_with(".tzst")
+        || name_lower.ends_with(".tar.lzma")
+        || name_lower.ends_with(".tlz")
+    {
+        extract_with_tar_cli(archive_path, &staging, &orig_name, &mut on_item)
+    } else if name_lower.ends_with(".gz") {
+        extract_single_gz(archive_path, &staging, &orig_name, &mut on_item)
+    } else if name_lower.ends_with(".7z") {
+        extract_with_7z(
+            archive_path,
+            &staging,
+            &orig_name,
+            "Install p7zip-full (7z) to extract .7z archives",
+            &mut on_item,
+        )
+    } else if name_lower.ends_with(".rar") {
+        extract_rar(archive_path, &staging, &orig_name, &mut on_item)
     } else {
         Err(VfsError::Other(format!(
             "unsupported archive format: {name_lower}"
         )))
+    };
+
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
     }
+
+    match finalize_extraction(&staging, dest_dir, &orig_name) {
+        Ok(target) => Ok(target),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging);
+            Err(err)
+        }
+    }
+}
+
+fn finalize_extraction(staging: &Path, dest_dir: &Path, orig_name: &str) -> Result<PathBuf, VfsError> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(staging)? {
+        children.push(entry?);
+    }
+
+    match children.len() {
+        0 => {
+            let _ = fs::remove_dir_all(staging);
+            let target = unique_destination_path(dest_dir, &archive_stem(orig_name), true);
+            fs::create_dir_all(&target)?;
+            Ok(target)
+        }
+        1 => {
+            let entry = &children[0];
+            let entry_path = entry.path();
+            let is_dir = entry_path.is_dir();
+            let entry_name = entry.file_name().to_string_lossy().into_owned();
+            let target = unique_destination_path(dest_dir, &entry_name, is_dir);
+            fs::rename(&entry_path, &target)?;
+            let _ = fs::remove_dir_all(staging);
+            Ok(target)
+        }
+        _ => {
+            let target = unique_destination_path(dest_dir, &archive_stem(orig_name), true);
+            fs::rename(staging, &target)?;
+            Ok(target)
+        }
+    }
+}
+
+fn unique_destination_path(parent: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let candidate = parent.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+
+    let (stem, ext) = if is_dir {
+        (name, None)
+    } else if let Some(dot) = name.rfind('.')
+        && dot > 0
+    {
+        (&name[..dot], Some(&name[dot + 1..]))
+    } else {
+        (name, None)
+    };
+
+    for n in 2u32.. {
+        let next_name = match ext {
+            Some(ext) => format!("{stem} ({n}).{ext}"),
+            None => format!("{stem} ({n})"),
+        };
+        let next = parent.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    unreachable!("exhausted u32 suffix range")
+}
+
+fn extract_single_gz(
+    archive_path: &Path,
+    staging: &Path,
+    orig_name: &str,
+    on_item: &mut impl FnMut(&str, u64),
+) -> Result<(), VfsError> {
+    let out_name = archive_stem(orig_name);
+    let out_path = staging.join(&out_name);
+    let file = File::open(archive_path)?;
+    let mut gz = GzDecoder::new(file);
+    let mut out = File::create(&out_path)?;
+    let bytes = io::copy(&mut gz, &mut out)?;
+    on_item(&out_name, bytes);
+    Ok(())
+}
+
+fn extract_with_tar_cli(
+    archive_path: &Path,
+    staging: &Path,
+    orig_name: &str,
+    on_item: &mut impl FnMut(&str, u64),
+) -> Result<(), VfsError> {
+    let out = Command::new("tar")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(staging)
+        .output()
+        .map_err(|e| VfsError::Other(format!("failed to run tar: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(VfsError::Other(if stderr.is_empty() {
+            format!("tar extraction failed for {orig_name}")
+        } else {
+            stderr
+        }));
+    }
+    on_item(orig_name, 0);
+    Ok(())
+}
+
+fn extract_with_7z(
+    archive_path: &Path,
+    staging: &Path,
+    orig_name: &str,
+    missing_hint: &str,
+    on_item: &mut impl FnMut(&str, u64),
+) -> Result<(), VfsError> {
+    let out_arg = format!("-o{}", staging.display());
+    for bin in ["7z", "7zz"] {
+        match Command::new(bin)
+            .args(["x", "-y", &out_arg])
+            .arg(archive_path)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                on_item(orig_name, 0);
+                return Ok(());
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(VfsError::Other(if stderr.is_empty() {
+                    format!("{bin} extraction failed for {orig_name}")
+                } else {
+                    stderr
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(VfsError::Other(format!("failed to run {bin}: {e}"))),
+        }
+    }
+    Err(VfsError::Other(missing_hint.to_string()))
+}
+
+fn extract_rar(
+    archive_path: &Path,
+    staging: &Path,
+    orig_name: &str,
+    on_item: &mut impl FnMut(&str, u64),
+) -> Result<(), VfsError> {
+    let mut dest_with_sep = staging.to_string_lossy().into_owned();
+    if !dest_with_sep.ends_with('/') {
+        dest_with_sep.push('/');
+    }
+    match Command::new("unrar")
+        .args(["x", "-o+"])
+        .arg(archive_path)
+        .arg(&dest_with_sep)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            on_item(orig_name, 0);
+            return Ok(());
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(VfsError::Other(if stderr.is_empty() {
+                format!("unrar extraction failed for {orig_name}")
+            } else {
+                stderr
+            }));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(VfsError::Other(format!("failed to run unrar: {e}"))),
+    }
+
+    extract_with_7z(
+        archive_path,
+        staging,
+        orig_name,
+        "Install unrar or p7zip-full to extract .rar archives",
+        on_item,
+    )
 }
 
 fn sanitize_relative_path(entry_path: &Path) -> Option<PathBuf> {

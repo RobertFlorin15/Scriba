@@ -16,7 +16,7 @@ use scriba_core::{
     ConflictRequest, ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand,
     FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress, OpState,
     PortalAppearance, PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs,
-    VfsEntry, VolumeInfo, compute_visible_indices,
+    VfsEntry, VolumeInfo, compute_visible_indices, is_archive_filename,
 };
 
 use crate::AppServices;
@@ -227,6 +227,15 @@ impl WorkspaceView {
                                 view.refresh_pane(active, cx);
                                 if view.split_enabled {
                                     view.refresh_pane(active.other(), cx);
+                                }
+                                if let Some(name) = prog.label.strip_prefix("Extract ") {
+                                    view.show_toast(
+                                        format!("Extracted {name}"),
+                                        false,
+                                        None,
+                                        Duration::from_secs(3),
+                                        cx,
+                                    );
                                 }
                             }
                             OpState::Cancelled => {
@@ -2209,6 +2218,31 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn extract_archive_entry(&mut self, entry: &VfsEntry, cx: &mut Context<Self>) {
+        if entry.uri.scheme() != "file" {
+            self.show_toast(
+                "Only local archives can be extracted here",
+                true,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            return;
+        }
+        let dest = self.active_pane_state().tab().uri.clone();
+        self.services.ops.enqueue(FileOperation::ExtractArchive {
+            archive: entry.uri.clone(),
+            destination_dir: dest,
+        });
+        self.show_toast(
+            format!("Extracting {}…", entry.name),
+            false,
+            None,
+            Duration::from_secs(3),
+            cx,
+        );
+    }
+
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
         let entry = self
@@ -2222,6 +2256,8 @@ impl WorkspaceView {
         };
         if entry.is_dir_like() {
             self.navigate_pane(pane_id, entry.uri, true, cx);
+        } else if entry.uri.scheme() == "file" && is_archive_filename(&entry.name) {
+            self.extract_archive_entry(&entry, cx);
         } else if entry.uri.scheme() == "github" {
             let uri = entry.uri.clone();
             let name = entry.name.clone();
@@ -3649,13 +3685,7 @@ impl WorkspaceView {
         else {
             return;
         };
-        let dest = self.active_pane_state().tab().uri.clone();
-        self.services.ops.enqueue(FileOperation::ExtractArchive {
-            archive: entry.uri,
-            destination_dir: dest,
-        });
-        self.status_message = Some(format!("Extracting {}", entry.name));
-        cx.notify();
+        self.extract_archive_entry(&entry, cx);
     }
 
     fn on_pin_bookmark(&mut self, _: &PinBookmark, _: &mut Window, cx: &mut Context<Self>) {
