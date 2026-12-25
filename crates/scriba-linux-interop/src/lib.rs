@@ -153,4 +153,9 @@ impl DesktopInterop for LinuxDesktopInterop {
     fn resolve_file_icon_path(&self, filename: &str, mime_hint: Option<&str>) -> Option<PathBuf> {
         self.icons.resolve(filename, mime_hint)
     }
+
+    fn open_in_terminal(&self, dir_uri: &ScribaUri) -> BoxFuture<'_, Result<(), InteropError>> {
+        let uri = dir_uri.clone();
+        Box::pin(async move { smol::unblock(move || xdg::mime_apps::open_in_terminal(&uri)).await })
+    }
 }

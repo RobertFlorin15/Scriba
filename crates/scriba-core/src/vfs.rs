@@ -3,6 +3,15 @@ use std::pin::Pin;
 
 use crate::{ScribaUri, VfsEntry, VfsError};
 
+/// Aggregate byte size and entry counts returned by `VfsProvider::dir_stats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirStats {
+    pub total_bytes: u64,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub truncated: bool,
+}
+
 /// Single node captured by `VfsProvider::scan_graph` for Graph View.
 #[derive(Clone, Debug)]
 pub struct GraphScanNode {
@@ -141,5 +150,19 @@ pub trait VfsProvider: Send + Sync {
         _include_files: bool,
     ) -> BoxFuture<'_, Result<Option<GraphSnapshot>, VfsError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Updates Unix permission mode bits on a local filesystem entry.
+    fn set_permissions(
+        &self,
+        _uri: &ScribaUri,
+        _unix_mode: u32,
+    ) -> BoxFuture<'_, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::Other("permissions not supported".into())) })
+    }
+
+    /// Computes recursive byte size and item counts for a directory (without following symlinks).
+    fn dir_stats(&self, _uri: &ScribaUri) -> BoxFuture<'_, Result<DirStats, VfsError>> {
+        Box::pin(async { Ok(DirStats::default()) })
     }
 }

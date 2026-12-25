@@ -1,5 +1,7 @@
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 use gio::prelude::*;
 use scriba_core::{DesktopApp, InteropError, ScribaUri};
@@ -91,6 +93,61 @@ pub fn set_default_app(mime: &str, app_id: &str) -> Result<(), InteropError> {
     Ok(())
 }
 
+fn find_in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+/// Resolves the best installed Linux terminal emulator command and working-dir arguments.
+pub fn resolve_terminal_command(dir: &Path) -> Option<(String, Vec<String>)> {
+    let dir_str = dir.to_string_lossy().into_owned();
+    let candidates: &[(&str, Vec<String>)] = &[
+        ("ptyxis", vec!["--new-window".into(), "-d".into(), dir_str.clone()]),
+        ("kgx", vec!["--working-directory".into(), dir_str.clone()]),
+        ("gnome-terminal", vec![format!("--working-directory={dir_str}")]),
+        ("kitty", vec!["--directory".into(), dir_str.clone()]),
+        ("alacritty", vec!["--working-directory".into(), dir_str.clone()]),
+        ("wezterm", vec!["start".into(), "--cwd".into(), dir_str.clone()]),
+        ("ghostty", vec![format!("--working-directory={dir_str}")]),
+        ("x-terminal-emulator", Vec::new()),
+    ];
+    candidates
+        .iter()
+        .find(|(bin, _)| find_in_path(bin))
+        .map(|(bin, args)| ((*bin).to_string(), args.clone()))
+}
+
+/// Spawns the detected system terminal emulator rooted at `dir_uri` (or its parent if it is a file).
+pub fn open_in_terminal(dir_uri: &ScribaUri) -> Result<(), InteropError> {
+    let mut path = dir_uri
+        .to_local_path()
+        .ok_or_else(|| InteropError::Other("cannot open terminal on non-local URI".into()))?;
+    if path.is_file()
+        && let Some(parent) = path.parent()
+    {
+        path = parent.to_path_buf();
+    }
+    if !path.exists() {
+        return Err(InteropError::NotFound(format!(
+            "directory not found: {}",
+            path.display()
+        )));
+    }
+    let (bin, args) = resolve_terminal_command(&path)
+        .ok_or_else(|| InteropError::NotFound("no supported terminal emulator found in PATH".into()))?;
+    Command::new(&bin)
+        .args(&args)
+        .current_dir(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| InteropError::Other(format!("failed to launch {bin}: {e}")))?;
+    Ok(())
+}
+
 fn find_app_info(app_id: &str) -> Option<gio::AppInfo> {
     if let Some(desktop) = gio_unix::DesktopAppInfo::new(app_id) {
         return Some(desktop.upcast());
@@ -131,5 +188,17 @@ mod tests {
             rs_mime.contains("rust") || rs_mime.starts_with("text/"),
             "unexpected mime: {rs_mime}"
         );
+    }
+
+    #[test]
+    fn resolve_terminal_command_finds_installed_terminal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        if let Some((bin, args)) = resolve_terminal_command(tmp.path()) {
+            assert!(!bin.is_empty());
+            if bin != "x-terminal-emulator" {
+                let path_str = tmp.path().to_string_lossy();
+                assert!(args.iter().any(|a| a.contains(path_str.as_ref())));
+            }
+        }
     }
 }

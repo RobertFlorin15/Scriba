@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use scriba_core::{
-    BoxFuture, DirStream, GraphSnapshot, ScribaUri, VfsEntry, VfsError, VfsProvider, WatchStream,
+    BoxFuture, DirStats, DirStream, GraphSnapshot, ScribaUri, VfsEntry, VfsError, VfsProvider,
+    WatchStream,
 };
 
 /// Routes URI schemes to the fastest matching [`VfsProvider`].
@@ -156,6 +157,27 @@ impl VfsProvider for CompositeVfsRouter {
                 provider.scan_graph(root_uri, max_depth, max_nodes, show_hidden, include_files)
             }
             None => Box::pin(async { Ok(None) }),
+        }
+    }
+
+    fn set_permissions(
+        &self,
+        uri: &ScribaUri,
+        unix_mode: u32,
+    ) -> BoxFuture<'_, Result<(), VfsError>> {
+        match self.resolve(uri) {
+            Some(provider) => provider.set_permissions(uri, unix_mode),
+            None => {
+                let scheme = uri.scheme().to_string();
+                Box::pin(async move { Err(VfsError::UnsupportedScheme(scheme)) })
+            }
+        }
+    }
+
+    fn dir_stats(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<DirStats, VfsError>> {
+        match self.resolve(uri) {
+            Some(provider) => provider.dir_stats(uri),
+            None => Box::pin(async { Ok(DirStats::default()) }),
         }
     }
 }

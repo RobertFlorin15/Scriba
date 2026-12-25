@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::Compression;
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use rustix::fs::{copy_file_range, ioctl_ficlone};
-use scriba_core::{VfsError, archive_stem};
+use scriba_core::{ArchiveFormat, VfsError, archive_stem};
+use std::os::unix::fs::PermissionsExt;
 
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -523,5 +526,179 @@ fn extract_tar_reader<R: Read>(
         }
         on_item(&rel.to_string_lossy(), size);
     }
+    Ok(())
+}
+
+fn unique_archive_path(archive_path: &Path, format: ArchiveFormat) -> PathBuf {
+    if !archive_path.exists() {
+        return archive_path.to_path_buf();
+    }
+    let parent = archive_path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("archive{}", format.extension()));
+    let ext = format.extension();
+    let stem = fname
+        .strip_suffix(ext)
+        .or_else(|| {
+            fname
+                .to_ascii_lowercase()
+                .strip_suffix(ext)
+                .map(|p| &fname[..p.len()])
+        })
+        .unwrap_or(&fname);
+    for n in 2..=10_000 {
+        let candidate = parent.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem} (copy){ext}"))
+}
+
+/// Compresses one or more local files/directories into a collision-safe `.zip` or `.tar.gz` archive.
+pub fn compress_sources(
+    sources: &[PathBuf],
+    archive_path: &Path,
+    format: ArchiveFormat,
+    control: &OpControl,
+    mut on_progress: impl FnMut(&str, u64, usize),
+) -> Result<PathBuf, VfsError> {
+    if sources.is_empty() {
+        return Err(VfsError::Other("no sources to compress".into()));
+    }
+    if let Some(parent) = archive_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let out_path = unique_archive_path(archive_path, format);
+    let res = match format {
+        ArchiveFormat::Zip => compress_zip(sources, &out_path, control, &mut on_progress),
+        ArchiveFormat::TarGz => compress_tar_gz(sources, &out_path, control, &mut on_progress),
+    };
+    if let Err(err) = res {
+        let _ = fs::remove_file(&out_path);
+        return Err(err);
+    }
+    Ok(out_path)
+}
+
+fn collect_relative_entries(sources: &[PathBuf]) -> Vec<(PathBuf, PathBuf, bool)> {
+    let mut out = Vec::new();
+    for src in sources {
+        let Some(root_name) = src.file_name() else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            continue;
+        };
+        let rel_root = PathBuf::from(root_name);
+        if meta.file_type().is_dir() {
+            out.push((src.clone(), rel_root.clone(), true));
+            let mut stack = vec![(src.clone(), rel_root)];
+            while let Some((dir, rel_dir)) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for item in rd.flatten() {
+                    let p = item.path();
+                    let rel = rel_dir.join(item.file_name());
+                    let Ok(m) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if m.file_type().is_dir() {
+                        out.push((p.clone(), rel.clone(), true));
+                        stack.push((p, rel));
+                    } else if m.file_type().is_file() {
+                        out.push((p, rel, false));
+                    }
+                }
+            }
+        } else if meta.file_type().is_file() {
+            out.push((src.clone(), rel_root, false));
+        }
+    }
+    out
+}
+
+fn compress_zip(
+    sources: &[PathBuf],
+    out_path: &Path,
+    control: &OpControl,
+    on_progress: &mut impl FnMut(&str, u64, usize),
+) -> Result<(), VfsError> {
+    let file = File::create(out_path)?;
+    let mut writer = zip::ZipWriter::new(file);
+    let entries = collect_relative_entries(sources);
+    let mut bytes_done = 0u64;
+    let mut items_done = 0usize;
+
+    for (abs, rel, is_dir) in entries {
+        control.check_pause_or_cancel()?;
+        let name = rel.to_string_lossy().replace('\\', "/");
+        if is_dir {
+            let dir_name = if name.ends_with('/') {
+                name
+            } else {
+                format!("{name}/")
+            };
+            writer
+                .add_directory(&dir_name, zip::write::SimpleFileOptions::default())
+                .map_err(|e| VfsError::Other(e.to_string()))?;
+            items_done += 1;
+            on_progress(&dir_name, bytes_done, items_done);
+        } else {
+            let mut opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            if let Ok(meta) = fs::metadata(&abs) {
+                opts = opts.unix_permissions(meta.permissions().mode());
+            }
+            writer
+                .start_file(&name, opts)
+                .map_err(|e| VfsError::Other(e.to_string()))?;
+            let mut src_f = File::open(&abs)?;
+            let copied = io::copy(&mut src_f, &mut writer)?;
+            bytes_done = bytes_done.saturating_add(copied);
+            items_done += 1;
+            on_progress(&name, bytes_done, items_done);
+        }
+    }
+
+    writer
+        .finish()
+        .map_err(|e| VfsError::Other(e.to_string()))?;
+    Ok(())
+}
+
+fn compress_tar_gz(
+    sources: &[PathBuf],
+    out_path: &Path,
+    control: &OpControl,
+    on_progress: &mut impl FnMut(&str, u64, usize),
+) -> Result<(), VfsError> {
+    let file = File::create(out_path)?;
+    let enc = GzEncoder::new(file, Compression::default());
+    let mut builder = tar::Builder::new(enc);
+    let entries = collect_relative_entries(sources);
+    let mut bytes_done = 0u64;
+    let mut items_done = 0usize;
+
+    for (abs, rel, is_dir) in entries {
+        control.check_pause_or_cancel()?;
+        let name = rel.to_string_lossy().into_owned();
+        if is_dir {
+            builder.append_dir(&rel, &abs)?;
+        } else {
+            let mut src_f = File::open(&abs)?;
+            let meta = src_f.metadata()?;
+            builder.append_file(&rel, &mut src_f)?;
+            bytes_done = bytes_done.saturating_add(meta.len());
+        }
+        items_done += 1;
+        on_progress(&name, bytes_done, items_done);
+    }
+
+    let enc = builder.into_inner()?;
+    enc.finish()?;
     Ok(())
 }

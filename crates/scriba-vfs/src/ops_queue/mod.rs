@@ -12,7 +12,9 @@ use scriba_core::{
     OpProgress, OpState, ScribaUri, VfsError,
 };
 
-use crate::ops_queue::transfer::{OpControl, copy_file_fast, extract_archive, measure_sources};
+use crate::ops_queue::transfer::{
+    OpControl, compress_sources, copy_file_fast, extract_archive, measure_sources,
+};
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(50);
 
@@ -153,6 +155,11 @@ fn operation_label(op: &FileOperation) -> String {
         FileOperation::DeletePermanent { targets } => format!("Delete {} item(s)", targets.len()),
         FileOperation::ExtractArchive { archive, .. } => {
             format!("Extract {}", archive.file_name().unwrap_or_default())
+        }
+        FileOperation::Compress {
+            sources, format, ..
+        } => {
+            format!("Compress {} item(s) ({})", sources.len(), format.label())
         }
     }
 }
@@ -388,6 +395,40 @@ fn execute_op(
                         bytes_total: None,
                         items_done,
                         items_total: None,
+                        current_item: Some(name.to_string()),
+                        bytes_per_sec: (bytes_done as f64 / secs) as u64,
+                        result_uri: None,
+                    });
+                }
+            })
+            .map(|out| Some(ScribaUri::from_local_path(&out)))
+        }
+        FileOperation::Compress {
+            sources,
+            archive_path,
+            format,
+        } => {
+            let src_paths: Vec<PathBuf> = sources
+                .iter()
+                .filter_map(ScribaUri::to_local_path)
+                .collect();
+            let dst_path = archive_path
+                .to_local_path()
+                .ok_or_else(|| VfsError::UnsupportedScheme(archive_path.scheme().into()))?;
+            let (bytes_total, items_total) = measure_sources(&src_paths);
+            compress_sources(&src_paths, &dst_path, format, control, |name, bytes_done, items_done| {
+                let now = Instant::now();
+                if now.duration_since(last_emit) >= PROGRESS_THROTTLE {
+                    last_emit = now;
+                    let secs = now.duration_since(start).as_secs_f64().max(0.001);
+                    let _ = progress_tx.try_send(OpProgress {
+                        op_id,
+                        label: label.to_string(),
+                        state: OpState::Running,
+                        bytes_done,
+                        bytes_total: Some(bytes_total),
+                        items_done,
+                        items_total: Some(items_total),
                         current_item: Some(name.to_string()),
                         bytes_per_sec: (bytes_done as f64 / secs) as u64,
                         result_uri: None,
@@ -736,6 +777,88 @@ mod tests {
         assert_eq!(
             completed_uri,
             Some(ScribaUri::from_local_path(&out_dir.join("multi (3)")))
+        );
+    }
+
+    #[test]
+    fn compresses_files_and_dirs_to_zip_and_tar_gz_with_collision_suffix() {
+        use scriba_core::ArchiveFormat;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_dir = tmp.path().join("sample");
+        fs::create_dir_all(src_dir.join("nested")).unwrap();
+        fs::write(src_dir.join("hello.txt"), b"hello world").unwrap();
+        fs::write(src_dir.join("nested/data.bin"), b"0123456789").unwrap();
+
+        let out_dir = tmp.path().join("archives");
+        fs::create_dir_all(&out_dir).unwrap();
+        let zip_target = out_dir.join("sample.zip");
+        let tgz_target = out_dir.join("sample.tar.gz");
+
+        let zip1 = compress_sources(
+            std::slice::from_ref(&src_dir),
+            &zip_target,
+            ArchiveFormat::Zip,
+            &OpControl::new(),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(zip1, zip_target);
+
+        let zip2 = compress_sources(
+            std::slice::from_ref(&src_dir),
+            &zip_target,
+            ArchiveFormat::Zip,
+            &OpControl::new(),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(zip2, out_dir.join("sample (2).zip"));
+
+        let tgz1 = compress_sources(
+            std::slice::from_ref(&src_dir),
+            &tgz_target,
+            ArchiveFormat::TarGz,
+            &OpControl::new(),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(tgz1, tgz_target);
+
+        // Round-trip extract both archives and verify contents.
+        let unz_dir = tmp.path().join("unz");
+        let unz_out = extract_archive(&zip1, &unz_dir, &OpControl::new(), |_, _| {}).unwrap();
+        assert_eq!(fs::read_to_string(unz_out.join("hello.txt")).unwrap(), "hello world");
+        assert_eq!(fs::read_to_string(unz_out.join("nested/data.bin")).unwrap(), "0123456789");
+
+        let unt_dir = tmp.path().join("unt");
+        let unt_out = extract_archive(&tgz1, &unt_dir, &OpControl::new(), |_, _| {}).unwrap();
+        assert_eq!(fs::read_to_string(unt_out.join("hello.txt")).unwrap(), "hello world");
+        assert_eq!(fs::read_to_string(unt_out.join("nested/data.bin")).unwrap(), "0123456789");
+
+        // Ensure OpQueueEngine emits result_uri on FileOperation::Compress.
+        let engine = OpQueueEngine::new(Arc::new(DummyInterop));
+        let rx = engine.subscribe_progress();
+        let op_id = engine.enqueue(FileOperation::Compress {
+            sources: vec![ScribaUri::from_local_path(&src_dir)],
+            archive_path: ScribaUri::from_local_path(&tgz_target),
+            format: ArchiveFormat::TarGz,
+        });
+        let mut completed_uri = None;
+        while let Ok(prog) = rx.recv_blocking() {
+            if prog.op_id != op_id {
+                continue;
+            }
+            if prog.state == OpState::Completed {
+                completed_uri = prog.result_uri;
+                break;
+            }
+            if matches!(prog.state, OpState::Failed(_) | OpState::Cancelled) {
+                panic!("unexpected op state: {:?}", prog.state);
+            }
+        }
+        assert_eq!(
+            completed_uri,
+            Some(ScribaUri::from_local_path(&out_dir.join("sample (2).tar.gz")))
         );
     }
 }

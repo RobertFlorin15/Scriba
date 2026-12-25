@@ -3,13 +3,13 @@ pub mod watcher;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use scriba_core::{
-    BoxFuture, DirStream, FileKind, GraphScanNode, GraphSnapshot, ScribaUri, VfsEntry, VfsError,
-    VfsProvider, WatchStream, search_match_rank,
+    BoxFuture, DirStats, DirStream, FileKind, GraphScanNode, GraphSnapshot, ScribaUri, VfsEntry,
+    VfsError, VfsProvider, WatchStream, search_match_rank,
 };
 
 /// Size of the very first streamed directory batch for sub-10ms first paint.
@@ -572,6 +572,69 @@ impl VfsProvider for LocalFsProvider {
             .await
         })
     }
+
+    fn set_permissions(
+        &self,
+        uri: &ScribaUri,
+        unix_mode: u32,
+    ) -> BoxFuture<'_, Result<(), VfsError>> {
+        let uri = uri.clone();
+        Box::pin(async move {
+            let path = require_local_path(&uri)?;
+            smol::unblock(move || {
+                let perms = fs::Permissions::from_mode(unix_mode & 0o7777);
+                fs::set_permissions(&path, perms)?;
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn dir_stats(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<DirStats, VfsError>> {
+        let uri = uri.clone();
+        Box::pin(async move {
+            let root = require_local_path(&uri)?;
+            smol::unblock(move || {
+                const MAX_ENTRIES: usize = 250_000;
+                let mut stats = DirStats::default();
+                let root_meta = fs::symlink_metadata(&root)?;
+                if !root_meta.file_type().is_dir() {
+                    stats.total_bytes = root_meta.len();
+                    stats.file_count = 1;
+                    return Ok(stats);
+                }
+                let mut queue = VecDeque::new();
+                queue.push_back(root);
+                let mut seen = 0usize;
+                while let Some(dir) = queue.pop_front() {
+                    let Ok(rd) = fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for item in rd.flatten() {
+                        if seen >= MAX_ENTRIES {
+                            stats.truncated = true;
+                            return Ok(stats);
+                        }
+                        seen += 1;
+                        let p = item.path();
+                        let Ok(meta) = fs::symlink_metadata(&p) else {
+                            continue;
+                        };
+                        let ft = meta.file_type();
+                        if ft.is_dir() {
+                            stats.dir_count += 1;
+                            queue.push_back(p);
+                        } else {
+                            stats.file_count += 1;
+                            stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+                        }
+                    }
+                }
+                Ok(stats)
+            })
+            .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -814,6 +877,34 @@ mod tests {
                 .unwrap();
             assert!(snap_dirs.nodes.iter().all(|n| n.entry.is_dir_like()));
             assert!(!snap_dirs.nodes.iter().any(|n| n.entry.name == "root.txt"));
+        });
+    }
+
+    #[test]
+    fn local_set_permissions_and_dir_stats() {
+        smol::block_on(async {
+            let tmp = TempDir::new().unwrap();
+            let sub = tmp.path().join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let f1 = tmp.path().join("script.sh");
+            let f2 = sub.join("data.bin");
+            fs::write(&f1, b"#!/bin/sh\n").unwrap();
+            fs::write(&f2, vec![0u8; 42]).unwrap();
+
+            let provider = LocalFsProvider::new();
+            let f1_uri = ScribaUri::from_local_path(&f1);
+            provider.set_permissions(&f1_uri, 0o755).await.unwrap();
+            let meta = fs::symlink_metadata(&f1).unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o755);
+
+            let stats = provider
+                .dir_stats(&ScribaUri::from_local_path(tmp.path()))
+                .await
+                .unwrap();
+            assert_eq!(stats.dir_count, 1);
+            assert_eq!(stats.file_count, 2);
+            assert_eq!(stats.total_bytes, 10 + 42);
+            assert!(!stats.truncated);
         });
     }
 }

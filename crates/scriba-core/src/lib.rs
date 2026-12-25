@@ -30,8 +30,8 @@ pub use interop::{
 };
 pub use node::{FileKind, VfsEntry, VfsNode};
 pub use ops::{
-    ConflictRequest, ConflictResolution, FileOperation, FileOperationQueue, OpId, OpProgress,
-    OpState, archive_stem, is_archive_filename,
+    ArchiveFormat, ConflictRequest, ConflictResolution, FileOperation, FileOperationQueue, OpId,
+    OpProgress, OpState, archive_stem, is_archive_filename,
 };
 pub use query::{
     Bookmark, FilterSpec, SortDirection, SortField, SortSpec, UserDirs, compute_search_indices,
@@ -39,7 +39,7 @@ pub use query::{
 };
 pub use uri::ScribaUri;
 pub use vfs::{
-    AuthPrompt, AuthPromptKind, AuthRequest, AuthResponse, BoxFuture, DirChangeEvent, DirStream,
-    GraphScanNode, GraphSnapshot, VfsProvider, WatchStream,
+    AuthPrompt, AuthPromptKind, AuthRequest, AuthResponse, BoxFuture, DirChangeEvent, DirStats,
+    DirStream, GraphScanNode, GraphSnapshot, VfsProvider, WatchStream,
 };
 pub use volume::{VolumeEvent, VolumeInfo, VolumeKind, VolumeManager};

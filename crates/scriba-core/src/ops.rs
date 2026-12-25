@@ -4,6 +4,29 @@ use crate::ScribaUri;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OpId(pub u64);
 
+/// Supported archive formats for compression operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Zip,
+    TarGz,
+}
+
+impl ArchiveFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => ".zip",
+            Self::TarGz => ".tar.gz",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zip => ".zip",
+            Self::TarGz => ".tar.gz",
+        }
+    }
+}
+
 /// High-level asynchronous file operations managed by the operations queue.
 #[derive(Clone, Debug)]
 pub enum FileOperation {
@@ -28,6 +51,11 @@ pub enum FileOperation {
     ExtractArchive {
         archive: ScribaUri,
         destination_dir: ScribaUri,
+    },
+    Compress {
+        sources: Vec<ScribaUri>,
+        archive_path: ScribaUri,
+        format: ArchiveFormat,
     },
 }
 
