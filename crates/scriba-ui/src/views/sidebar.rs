@@ -7,8 +7,8 @@ use gpui::{
 use scriba_core::ScribaUri;
 
 use crate::icons::{
-    ICON_DRIVE_SVG, ICON_EJECT_SVG, ICON_HOME_SVG, ICON_LOCK_SVG, ICON_NETWORK_SVG,
-    ICON_RECENT_SVG, ICON_TRASH_SVG, render_mono_svg, render_sidebar_folder_icon,
+    ICON_DRIVE_SVG, ICON_EJECT_SVG, ICON_GITHUB_SVG, ICON_HOME_SVG, ICON_LOCK_SVG,
+    ICON_NETWORK_SVG, ICON_RECENT_SVG, ICON_TRASH_SVG, render_mono_svg, render_sidebar_folder_icon,
 };
 use crate::theme::SIDEBAR_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
@@ -173,6 +173,58 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
         );
     }
 
+    let github_active = active_uri.scheme() == "github";
+    let github_icon_color = if github_active {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
+    let github_user = view.github_status.username().map(|u| format!("@{u}"));
+    let group_cloud = div().flex().flex_col().gap_0p5().child(
+        div()
+            .id("cloud-github")
+            .mx_2()
+            .px_2p5()
+            .h(px(30.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .cursor_pointer()
+            .text_xs()
+            .when(github_active, |el| {
+                el.bg(t.bg_selected).text_color(t.text_primary)
+            })
+            .when(!github_active, |el| {
+                el.text_color(t.text_secondary)
+                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+            })
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.open_github(cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .min_w_0()
+                    .child(render_mono_svg(ICON_GITHUB_SVG, 15.0, github_icon_color))
+                    .child(div().truncate().child("GitHub")),
+            )
+            .when_some(github_user, |el, handle| {
+                el.child(
+                    div()
+                        .max_w(px(88.0))
+                        .truncate()
+                        .text_size(px(10.5))
+                        .text_color(t.text_muted)
+                        .child(handle),
+                )
+            }),
+    );
+
     let has_folders = !view.bookmarks.is_empty() || view.user_dirs.sidebar_places().len() > 1;
     let has_volumes = !view.volumes.is_empty();
 
@@ -192,6 +244,8 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
             el.child(sidebar_divider(t.border))
                 .child(group_folders)
         })
+        .child(sidebar_divider(t.border))
+        .child(group_cloud)
         .when(has_volumes, |el| {
             el.child(sidebar_divider(t.border))
                 .child(group_volumes)

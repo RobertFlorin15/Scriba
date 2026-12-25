@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use scriba_core::{DesktopInterop, ScribaUri};
-use scriba_integrations::LocalGitProvider;
+use scriba_integrations::{GitHubProvider, LocalGitProvider};
 use scriba_linux_interop::{
     LinuxDesktopInterop, LinuxVolumeManager, TrashVfsProvider, start_file_manager1_service,
     watch_portal_color_scheme,
@@ -53,7 +53,9 @@ fn main() {
     let theme_events = watch_portal_color_scheme();
 
     let mut router = CompositeVfsRouter::new(Arc::new(LocalFsProvider::new()));
+    let github = Arc::new(GitHubProvider::new());
     router.register_provider(Arc::new(TrashVfsProvider::new()));
+    router.register_provider(github.clone());
     router.register_provider(gvfs);
     let vfs = Arc::new(router);
     let ops = Arc::new(OpQueueEngine::new(interop.clone()));
@@ -78,6 +80,7 @@ fn main() {
         volumes,
         ops,
         git,
+        github,
         auth_requests,
         file_manager_commands,
         theme_events,

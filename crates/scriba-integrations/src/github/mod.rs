@@ -1,0 +1,1022 @@
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
+
+use chrono::DateTime;
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use scriba_core::{
+    BoxFuture, CloudAccountStatus, DirStream, FileKind, GitHubRepoSummary, GitHubService,
+    ScribaUri, VfsEntry, VfsError, VfsProvider, WatchStream,
+};
+use serde::Deserialize;
+
+use crate::secrets::KeyringStore;
+
+const GITHUB_API_BASE: &str = "https://api.github.com";
+const KEYRING_SERVICE: &str = "github";
+const KEYRING_ACCOUNT: &str = "token";
+
+const SEG_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GitHubPath {
+    Root,
+    Owner {
+        owner: String,
+    },
+    RepoContent {
+        owner: String,
+        repo: String,
+        path: String,
+    },
+}
+
+fn parse_github_uri(uri: &ScribaUri) -> Result<GitHubPath, VfsError> {
+    if uri.scheme() != "github" {
+        return Err(VfsError::UnsupportedScheme(uri.scheme().to_string()));
+    }
+    let rest = uri
+        .as_str()
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or("");
+    let segs: Vec<String> = rest
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .collect();
+    match segs.as_slice() {
+        [] => Ok(GitHubPath::Root),
+        [owner] => Ok(GitHubPath::Owner {
+            owner: owner.clone(),
+        }),
+        [owner, repo, tail @ ..] => Ok(GitHubPath::RepoContent {
+            owner: owner.clone(),
+            repo: repo.clone(),
+            path: tail.join("/"),
+        }),
+    }
+}
+
+fn encode_api_path(rel_path: &str) -> String {
+    rel_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| utf8_percent_encode(s, SEG_ENCODE_SET).to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn github_uri(owner: &str, repo: Option<&str>, rel_path: Option<&str>) -> ScribaUri {
+    let mut raw = format!("github://{}", utf8_percent_encode(owner, SEG_ENCODE_SET));
+    if let Some(r) = repo {
+        raw.push('/');
+        raw.push_str(&utf8_percent_encode(r, SEG_ENCODE_SET).to_string());
+    }
+    if let Some(p) = rel_path
+        && !p.is_empty()
+    {
+        raw.push('/');
+        raw.push_str(&encode_api_path(p));
+    }
+    ScribaUri::parse(&raw).unwrap_or_else(|_| ScribaUri::parse("github:///").expect("valid uri"))
+}
+
+fn build_web_url(uri: &ScribaUri) -> String {
+    match parse_github_uri(uri) {
+        Ok(GitHubPath::Root) => "https://github.com".into(),
+        Ok(GitHubPath::Owner { owner }) => {
+            format!("https://github.com/{}", utf8_percent_encode(&owner, SEG_ENCODE_SET))
+        }
+        Ok(GitHubPath::RepoContent { owner, repo, path }) if path.is_empty() => {
+            format!(
+                "https://github.com/{}/{}",
+                utf8_percent_encode(&owner, SEG_ENCODE_SET),
+                utf8_percent_encode(&repo, SEG_ENCODE_SET)
+            )
+        }
+        Ok(GitHubPath::RepoContent { owner, repo, path }) => {
+            format!(
+                "https://github.com/{}/{}/blob/HEAD/{}",
+                utf8_percent_encode(&owner, SEG_ENCODE_SET),
+                utf8_percent_encode(&repo, SEG_ENCODE_SET),
+                encode_api_path(&path)
+            )
+        }
+        Err(_) => "https://github.com".into(),
+    }
+}
+
+fn parse_rfc3339(raw: Option<&str>) -> Option<SystemTime> {
+    let dt = DateTime::parse_from_rfc3339(raw?).ok()?;
+    Some(SystemTime::from(dt))
+}
+
+#[derive(Deserialize)]
+struct ApiUser {
+    login: String,
+    name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiOwner {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct ApiRepo {
+    name: String,
+    full_name: String,
+    owner: ApiOwner,
+    description: Option<String>,
+    #[serde(default = "default_branch")]
+    default_branch: String,
+    clone_url: String,
+    html_url: String,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    stargazers_count: u32,
+    language: Option<String>,
+    #[serde(default)]
+    size: u64,
+    pushed_at: Option<String>,
+}
+
+fn default_branch() -> String {
+    "main".into()
+}
+
+impl ApiRepo {
+    fn into_summary(self) -> (GitHubRepoSummary, u64, Option<SystemTime>) {
+        let modified = parse_rfc3339(self.pushed_at.as_deref());
+        let bytes = self.size.saturating_mul(1024);
+        let summary = GitHubRepoSummary {
+            owner: self.owner.login,
+            name: self.name,
+            full_name: self.full_name,
+            description: self.description,
+            default_branch: self.default_branch,
+            clone_url: self.clone_url,
+            html_url: self.html_url,
+            is_private: self.private,
+            stars: self.stargazers_count,
+            language: self.language,
+        };
+        (summary, bytes, modified)
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiContentItem {
+    name: String,
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+fn repo_to_entry(
+    summary: &GitHubRepoSummary,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+    current_user: Option<&str>,
+) -> VfsEntry {
+    let display = if current_user.is_some_and(|u| u.eq_ignore_ascii_case(&summary.owner)) {
+        summary.name.clone()
+    } else {
+        summary.full_name.clone()
+    };
+    VfsEntry {
+        uri: github_uri(&summary.owner, Some(&summary.name), None),
+        name: display,
+        display_name: None,
+        kind: FileKind::Directory,
+        size: size_bytes,
+        modified,
+        accessed: None,
+        created: None,
+        mime_type: Some("inode/directory".into()),
+        icon_name: None,
+        is_hidden: false,
+        is_readable: true,
+        is_writable: false,
+        unix_mode: None,
+        symlink_target: None,
+        trash_orig_path: None,
+        trash_deleted_at: None,
+    }
+}
+
+fn content_to_entry(owner: &str, repo: &str, item: ApiContentItem) -> VfsEntry {
+    let kind = match item.kind.as_str() {
+        "dir" => FileKind::Directory,
+        "symlink" => FileKind::Symlink {
+            target_is_dir: false,
+            broken: false,
+        },
+        "submodule" => FileKind::MountPoint,
+        _ => FileKind::File,
+    };
+    let is_dir = kind.is_dir_like();
+    let is_hidden = item.name.starts_with('.');
+    VfsEntry {
+        uri: github_uri(owner, Some(repo), Some(&item.path)),
+        name: item.name,
+        display_name: None,
+        kind,
+        size: if is_dir { 0 } else { item.size },
+        modified: None,
+        accessed: None,
+        created: None,
+        mime_type: if is_dir {
+            Some("inode/directory".into())
+        } else {
+            None
+        },
+        icon_name: None,
+        is_hidden,
+        is_readable: true,
+        is_writable: false,
+        unix_mode: None,
+        symlink_target: item.target,
+        trash_orig_path: None,
+        trash_deleted_at: None,
+    }
+}
+
+fn parse_repos_json(
+    raw: &str,
+    current_user: Option<&str>,
+) -> Result<Vec<(GitHubRepoSummary, VfsEntry)>, VfsError> {
+    let api_repos: Vec<ApiRepo> = serde_json::from_str(raw)
+        .map_err(|e| VfsError::Other(format!("failed to parse GitHub repos response: {e}")))?;
+    Ok(api_repos
+        .into_iter()
+        .map(|r| {
+            let (summary, bytes, modified) = r.into_summary();
+            let entry = repo_to_entry(&summary, bytes, modified, current_user);
+            (summary, entry)
+        })
+        .collect())
+}
+
+fn parse_contents_json(owner: &str, repo: &str, raw: &str) -> Result<Vec<VfsEntry>, VfsError> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('[') {
+        let items: Vec<ApiContentItem> = serde_json::from_str(raw)
+            .map_err(|e| VfsError::Other(format!("failed to parse GitHub directory: {e}")))?;
+        Ok(items
+            .into_iter()
+            .map(|item| content_to_entry(owner, repo, item))
+            .collect())
+    } else {
+        let single: ApiContentItem = serde_json::from_str(raw)
+            .map_err(|e| VfsError::Other(format!("failed to parse GitHub entry: {e}")))?;
+        Ok(vec![content_to_entry(owner, repo, single)])
+    }
+}
+
+fn sanitize_cache_path(root: &Path, owner: &str, repo: &str, rel_path: &str) -> Result<PathBuf, VfsError> {
+    let mut out = root.to_path_buf();
+    for seg in [owner, repo] {
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(name)), None) => out.push(name),
+            _ => return Err(VfsError::InvalidUri(format!("unsafe GitHub path segment: {seg}"))),
+        }
+    }
+    for seg in rel_path.split('/').filter(|s| !s.is_empty()) {
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(name)), None) => out.push(name),
+            _ => return Err(VfsError::InvalidUri(format!("unsafe GitHub file segment: {seg}"))),
+        }
+    }
+    Ok(out)
+}
+
+fn default_cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("scriba").join("github")
+}
+
+struct GitHubState {
+    token: Option<String>,
+    status: CloudAccountStatus,
+    repos_cache: HashMap<(String, String), GitHubRepoSummary>,
+}
+
+/// GitHub REST API v3 provider implementing both [`GitHubService`] and [`VfsProvider`]
+/// for the `github://` virtual filesystem scheme.
+pub struct GitHubProvider {
+    agent: ureq::Agent,
+    keyring: KeyringStore,
+    cache_dir: PathBuf,
+    state: Arc<RwLock<GitHubState>>,
+}
+
+impl Default for GitHubProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GitHubProvider {
+    pub fn new() -> Self {
+        let config = ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(25)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: config.into(),
+            keyring: KeyringStore::new(),
+            cache_dir: default_cache_dir(),
+            state: Arc::new(RwLock::new(GitHubState {
+                token: None,
+                status: CloudAccountStatus::SignedOut,
+                repos_cache: HashMap::new(),
+            })),
+        }
+    }
+
+    fn current_token(&self) -> Option<String> {
+        self.state.read().ok().and_then(|s| s.token.clone())
+    }
+
+    fn current_username(&self) -> Option<String> {
+        self.state
+            .read()
+            .ok()
+            .and_then(|s| s.status.username().map(ToOwned::to_owned))
+    }
+
+    fn api_get(&self, url: &str, token: Option<&str>, accept: &str) -> Result<(u16, String, bool), VfsError> {
+        let mut req = self
+            .agent
+            .get(url)
+            .header("User-Agent", "Scriba/0.1")
+            .header("Accept", accept)
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .call()
+            .map_err(|e| VfsError::Io(format!("GitHub request failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let rate_limited = status == 403
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v == "0");
+        let body = resp
+            .into_body()
+            .read_to_string()
+            .map_err(|e| VfsError::Io(format!("failed reading GitHub response: {e}")))?;
+        Ok((status, body, rate_limited))
+    }
+
+    fn api_get_bytes(&self, url: &str, token: Option<&str>, max_bytes: Option<usize>) -> Result<Vec<u8>, VfsError> {
+        let mut req = self
+            .agent
+            .get(url)
+            .header("User-Agent", "Scriba/0.1")
+            .header("Accept", "application/vnd.github.raw+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .call()
+            .map_err(|e| VfsError::Io(format!("GitHub download failed: {e}")))?;
+        let status = resp.status().as_u16();
+        let rate_limited = status == 403
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v == "0");
+        if status >= 400 {
+            let body = resp.into_body().read_to_string().unwrap_or_default();
+            return Err(map_api_error(status, &body, rate_limited, url));
+        }
+        let mut buf = Vec::new();
+        let mut reader = resp.into_body().into_reader();
+        if let Some(limit) = max_bytes {
+            reader
+                .by_ref()
+                .take(limit as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| VfsError::Io(format!("failed reading GitHub preview: {e}")))?;
+        } else {
+            reader
+                .read_to_end(&mut buf)
+                .map_err(|e| VfsError::Io(format!("failed reading GitHub file: {e}")))?;
+        }
+        Ok(buf)
+    }
+
+    fn validate_token_sync(&self, token: &str) -> Result<CloudAccountStatus, VfsError> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Err(VfsError::PermissionDenied("GitHub token cannot be empty".into()));
+        }
+        let (status, body, rate_limited) = self.api_get(
+            &format!("{GITHUB_API_BASE}/user"),
+            Some(tok),
+            "application/vnd.github+json",
+        )?;
+        if status >= 400 {
+            return Err(map_api_error(status, &body, rate_limited, "/user"));
+        }
+        let user: ApiUser = serde_json::from_str(&body)
+            .map_err(|e| VfsError::Other(format!("failed to parse GitHub user: {e}")))?;
+        Ok(CloudAccountStatus::SignedIn {
+            username: user.login,
+            display_name: user.name,
+            avatar_url: user.avatar_url,
+        })
+    }
+
+    fn cache_repo(&self, summary: GitHubRepoSummary) {
+        if let Ok(mut st) = self.state.write() {
+            st.repos_cache.insert(
+                (summary.owner.to_ascii_lowercase(), summary.name.to_ascii_lowercase()),
+                summary,
+            );
+        }
+    }
+
+    fn fetch_repos_for_root(&self) -> Result<Vec<VfsEntry>, VfsError> {
+        let Some(token) = self.current_token() else {
+            return Err(VfsError::PermissionDenied(
+                "Sign in to GitHub to browse your repositories".into(),
+            ));
+        };
+        let url = format!(
+            "{GITHUB_API_BASE}/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member"
+        );
+        let (status, body, rate_limited) =
+            self.api_get(&url, Some(&token), "application/vnd.github+json")?;
+        if status >= 400 {
+            return Err(map_api_error(status, &body, rate_limited, "github:///"));
+        }
+        let user = self.current_username();
+        let pairs = parse_repos_json(&body, user.as_deref())?;
+        let mut entries = Vec::with_capacity(pairs.len());
+        for (summary, entry) in pairs {
+            self.cache_repo(summary);
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    fn fetch_repos_for_owner(&self, owner: &str) -> Result<Vec<VfsEntry>, VfsError> {
+        let token = self.current_token();
+        let user = self.current_username();
+        if token.is_some()
+            && user
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(owner))
+        {
+            let all = self.fetch_repos_for_root()?;
+            let prefix = format!("github://{}/", owner.to_ascii_lowercase());
+            return Ok(all
+                .into_iter()
+                .filter(|e| e.uri.as_str().to_ascii_lowercase().starts_with(&prefix))
+                .collect());
+        }
+        let enc_owner = utf8_percent_encode(owner, SEG_ENCODE_SET);
+        let url = format!("{GITHUB_API_BASE}/users/{enc_owner}/repos?per_page=100&sort=pushed");
+        let (status, body, rate_limited) =
+            self.api_get(&url, token.as_deref(), "application/vnd.github+json")?;
+        if status >= 400 {
+            return Err(map_api_error(status, &body, rate_limited, owner));
+        }
+        let pairs = parse_repos_json(&body, user.as_deref())?;
+        let mut entries = Vec::with_capacity(pairs.len());
+        for (summary, entry) in pairs {
+            self.cache_repo(summary);
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    fn fetch_repo_contents(&self, owner: &str, repo: &str, path: &str) -> Result<Vec<VfsEntry>, VfsError> {
+        let token = self.current_token();
+        let enc_owner = utf8_percent_encode(owner, SEG_ENCODE_SET);
+        let enc_repo = utf8_percent_encode(repo, SEG_ENCODE_SET);
+        let url = if path.is_empty() {
+            format!("{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}/contents")
+        } else {
+            format!(
+                "{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}/contents/{}",
+                encode_api_path(path)
+            )
+        };
+        let (status, body, rate_limited) =
+            self.api_get(&url, token.as_deref(), "application/vnd.github+json")?;
+        if status == 404 && body.to_ascii_lowercase().contains("empty") {
+            return Ok(Vec::new());
+        }
+        if status >= 400 {
+            return Err(map_api_error(status, &body, rate_limited, &format!("{owner}/{repo}/{path}")));
+        }
+        parse_contents_json(owner, repo, &body)
+    }
+}
+
+fn map_api_error(status: u16, body: &str, rate_limited: bool, target: &str) -> VfsError {
+    if status == 401 {
+        return VfsError::PermissionDenied("GitHub token is invalid or expired".into());
+    }
+    if rate_limited {
+        return VfsError::PermissionDenied("GitHub API rate limit exceeded — sign in or wait a moment".into());
+    }
+    if status == 404 {
+        return VfsError::NotFound(format!("GitHub resource not found: {target}"));
+    }
+    let msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(ToOwned::to_owned))
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    VfsError::Other(format!("GitHub API error ({status}): {msg}"))
+}
+
+fn gh_cli_token_sync() -> Option<String> {
+    let out = Command::new("gh").args(["auth", "token"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tok.is_empty() { None } else { Some(tok) }
+}
+
+fn clone_provider(p: &GitHubProvider) -> GitHubProvider {
+    GitHubProvider {
+        agent: p.agent.clone(),
+        keyring: p.keyring.clone(),
+        cache_dir: p.cache_dir.clone(),
+        state: p.state.clone(),
+    }
+}
+
+impl GitHubService for GitHubProvider {
+    fn status(&self) -> CloudAccountStatus {
+        self.state
+            .read()
+            .map(|s| s.status.clone())
+            .unwrap_or(CloudAccountStatus::SignedOut)
+    }
+
+    fn restore_session(&self) -> BoxFuture<'_, CloudAccountStatus> {
+        let this = clone_provider(self);
+        Box::pin(async move {
+            smol::unblock(move || {
+                let Some(tok) = this.keyring.load_secret(KEYRING_SERVICE, KEYRING_ACCOUNT) else {
+                    return CloudAccountStatus::SignedOut;
+                };
+                match this.validate_token_sync(&tok) {
+                    Ok(status) => {
+                        if let Ok(mut st) = this.state.write() {
+                            st.token = Some(tok);
+                            st.status = status.clone();
+                        }
+                        status
+                    }
+                    Err(VfsError::PermissionDenied(_)) => {
+                        let _ = this.keyring.delete_secret(KEYRING_SERVICE, KEYRING_ACCOUNT);
+                        if let Ok(mut st) = this.state.write() {
+                            st.token = None;
+                            st.status = CloudAccountStatus::SignedOut;
+                        }
+                        CloudAccountStatus::SignedOut
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to validate stored GitHub token");
+                        CloudAccountStatus::SignedOut
+                    }
+                }
+            })
+            .await
+        })
+    }
+
+    fn has_gh_cli_session(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { smol::unblock(|| gh_cli_token_sync().is_some()).await })
+    }
+
+    fn sign_in_with_gh_cli(&self) -> BoxFuture<'_, Result<CloudAccountStatus, VfsError>> {
+        let this = clone_provider(self);
+        Box::pin(async move {
+            let tok = smol::unblock(gh_cli_token_sync)
+                .await
+                .ok_or_else(|| {
+                    VfsError::PermissionDenied("No active GitHub CLI session found (run `gh auth login`)".into())
+                })?;
+            this.sign_in_with_token(&tok).await
+        })
+    }
+
+    fn sign_in_with_token(&self, token: &str) -> BoxFuture<'_, Result<CloudAccountStatus, VfsError>> {
+        let this = clone_provider(self);
+        let tok = token.trim().to_string();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let status = this.validate_token_sync(&tok)?;
+                if let Err(err) = this
+                    .keyring
+                    .store_secret(KEYRING_SERVICE, KEYRING_ACCOUNT, &tok)
+                {
+                    tracing::warn!(%err, "failed to persist GitHub token");
+                }
+                if let Ok(mut st) = this.state.write() {
+                    st.token = Some(tok);
+                    st.status = status.clone();
+                    st.repos_cache.clear();
+                }
+                Ok(status)
+            })
+            .await
+        })
+    }
+
+    fn sign_out(&self) -> BoxFuture<'_, Result<(), VfsError>> {
+        let this = clone_provider(self);
+        Box::pin(async move {
+            smol::unblock(move || {
+                let _ = this.keyring.delete_secret(KEYRING_SERVICE, KEYRING_ACCOUNT);
+                if let Ok(mut st) = this.state.write() {
+                    st.token = None;
+                    st.status = CloudAccountStatus::SignedOut;
+                    st.repos_cache.clear();
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    fn repo_summary(&self, uri: &ScribaUri) -> BoxFuture<'_, Option<GitHubRepoSummary>> {
+        let this = clone_provider(self);
+        let uri = uri.clone();
+        Box::pin(async move {
+            let Ok(GitHubPath::RepoContent { owner, repo, .. }) = parse_github_uri(&uri) else {
+                return None;
+            };
+            let key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+            if let Ok(st) = this.state.read()
+                && let Some(cached) = st.repos_cache.get(&key)
+            {
+                return Some(cached.clone());
+            }
+            smol::unblock(move || {
+                let token = this.current_token();
+                let enc_owner = utf8_percent_encode(&owner, SEG_ENCODE_SET);
+                let enc_repo = utf8_percent_encode(&repo, SEG_ENCODE_SET);
+                let url = format!("{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}");
+                let (status, body, _) = this
+                    .api_get(&url, token.as_deref(), "application/vnd.github+json")
+                    .ok()?;
+                if status >= 400 {
+                    return None;
+                }
+                let api_repo: ApiRepo = serde_json::from_str(&body).ok()?;
+                let (summary, _, _) = api_repo.into_summary();
+                this.cache_repo(summary.clone());
+                Some(summary)
+            })
+            .await
+        })
+    }
+
+    fn materialize_file(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<PathBuf, VfsError>> {
+        let this = clone_provider(self);
+        let uri = uri.clone();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let GitHubPath::RepoContent { owner, repo, path } = parse_github_uri(&uri)? else {
+                    return Err(VfsError::InvalidUri("not a GitHub file URI".into()));
+                };
+                if path.is_empty() {
+                    return Err(VfsError::InvalidUri("cannot download repository root as file".into()));
+                }
+                let dest = sanitize_cache_path(&this.cache_dir, &owner, &repo, &path)?;
+                let enc_owner = utf8_percent_encode(&owner, SEG_ENCODE_SET);
+                let enc_repo = utf8_percent_encode(&repo, SEG_ENCODE_SET);
+                let url = format!(
+                    "{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}/contents/{}",
+                    encode_api_path(&path)
+                );
+                let token = this.current_token();
+                let bytes = this.api_get_bytes(&url, token.as_deref(), None)?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| VfsError::Io(format!("create GitHub cache dir failed: {e}")))?;
+                }
+                std::fs::write(&dest, bytes)
+                    .map_err(|e| VfsError::Io(format!("write GitHub cached file failed: {e}")))?;
+                Ok(dest)
+            })
+            .await
+        })
+    }
+
+    fn web_url(&self, uri: &ScribaUri) -> String {
+        build_web_url(uri)
+    }
+}
+
+impl VfsProvider for GitHubProvider {
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        scheme == "github"
+    }
+
+    fn read_dir(&self, uri: &ScribaUri) -> DirStream {
+        let (tx, rx) = async_channel::bounded(4);
+        let this = clone_provider(self);
+        let uri = uri.clone();
+        std::thread::spawn(move || {
+            let res = match parse_github_uri(&uri) {
+                Ok(GitHubPath::Root) => this.fetch_repos_for_root(),
+                Ok(GitHubPath::Owner { owner }) => this.fetch_repos_for_owner(&owner),
+                Ok(GitHubPath::RepoContent { owner, repo, path }) => {
+                    this.fetch_repo_contents(&owner, &repo, &path)
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send_blocking(res);
+        });
+        rx
+    }
+
+    fn stat(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<VfsEntry, VfsError>> {
+        let this = clone_provider(self);
+        let uri = uri.clone();
+        Box::pin(async move {
+            smol::unblock(move || match parse_github_uri(&uri)? {
+                GitHubPath::Root => Ok(VfsEntry {
+                    uri,
+                    name: "GitHub".into(),
+                    display_name: Some("GitHub".into()),
+                    kind: FileKind::Directory,
+                    size: 0,
+                    modified: None,
+                    accessed: None,
+                    created: None,
+                    mime_type: Some("inode/directory".into()),
+                    icon_name: None,
+                    is_hidden: false,
+                    is_readable: true,
+                    is_writable: false,
+                    unix_mode: None,
+                    symlink_target: None,
+                    trash_orig_path: None,
+                    trash_deleted_at: None,
+                }),
+                GitHubPath::Owner { owner } => Ok(VfsEntry {
+                    uri,
+                    name: owner,
+                    display_name: None,
+                    kind: FileKind::Directory,
+                    size: 0,
+                    modified: None,
+                    accessed: None,
+                    created: None,
+                    mime_type: Some("inode/directory".into()),
+                    icon_name: None,
+                    is_hidden: false,
+                    is_readable: true,
+                    is_writable: false,
+                    unix_mode: None,
+                    symlink_target: None,
+                    trash_orig_path: None,
+                    trash_deleted_at: None,
+                }),
+                GitHubPath::RepoContent { owner, repo, path } if path.is_empty() => {
+                    let user = this.current_username();
+                    let token = this.current_token();
+                    let enc_owner = utf8_percent_encode(&owner, SEG_ENCODE_SET);
+                    let enc_repo = utf8_percent_encode(&repo, SEG_ENCODE_SET);
+                    let url = format!("{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}");
+                    let (status, body, rate_limited) =
+                        this.api_get(&url, token.as_deref(), "application/vnd.github+json")?;
+                    if status >= 400 {
+                        return Err(map_api_error(status, &body, rate_limited, &format!("{owner}/{repo}")));
+                    }
+                    let api_repo: ApiRepo = serde_json::from_str(&body)
+                        .map_err(|e| VfsError::Other(format!("parse repo failed: {e}")))?;
+                    let (summary, bytes, modified) = api_repo.into_summary();
+                    let entry = repo_to_entry(&summary, bytes, modified, user.as_deref());
+                    this.cache_repo(summary);
+                    Ok(entry)
+                }
+                GitHubPath::RepoContent { owner, repo, path } => {
+                    let entries = this.fetch_repo_contents(&owner, &repo, &path)?;
+                    entries
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| VfsError::NotFound(format!("GitHub path not found: {path}")))
+                }
+            })
+            .await
+        })
+    }
+
+    fn create_dir(&self, _uri: &ScribaUri, _recursive: bool) -> BoxFuture<'_, Result<(), VfsError>> {
+        Box::pin(async {
+            Err(VfsError::PermissionDenied(
+                "GitHub repositories are read-only — clone locally to edit".into(),
+            ))
+        })
+    }
+
+    fn create_file(&self, _uri: &ScribaUri) -> BoxFuture<'_, Result<(), VfsError>> {
+        Box::pin(async {
+            Err(VfsError::PermissionDenied(
+                "GitHub repositories are read-only — clone locally to edit".into(),
+            ))
+        })
+    }
+
+    fn rename(&self, _from: &ScribaUri, _to: &ScribaUri) -> BoxFuture<'_, Result<(), VfsError>> {
+        Box::pin(async {
+            Err(VfsError::PermissionDenied(
+                "GitHub repositories are read-only — clone locally to edit".into(),
+            ))
+        })
+    }
+
+    fn delete_permanent(&self, _uri: &ScribaUri) -> BoxFuture<'_, Result<(), VfsError>> {
+        Box::pin(async {
+            Err(VfsError::PermissionDenied(
+                "GitHub repositories are read-only — clone locally to edit".into(),
+            ))
+        })
+    }
+
+    fn watch(&self, _uri: &ScribaUri) -> BoxFuture<'_, Result<WatchStream, VfsError>> {
+        Box::pin(async { Err(VfsError::Other("watch not supported for github://".into())) })
+    }
+
+    fn read_preview(
+        &self,
+        uri: &ScribaUri,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, Result<Vec<u8>, VfsError>> {
+        let this = clone_provider(self);
+        let uri = uri.clone();
+        Box::pin(async move {
+            smol::unblock(move || {
+                let GitHubPath::RepoContent { owner, repo, path } = parse_github_uri(&uri)? else {
+                    return Err(VfsError::InvalidUri("cannot preview GitHub directory".into()));
+                };
+                if path.is_empty() {
+                    return Err(VfsError::InvalidUri("cannot preview repository root".into()));
+                }
+                let enc_owner = utf8_percent_encode(&owner, SEG_ENCODE_SET);
+                let enc_repo = utf8_percent_encode(&repo, SEG_ENCODE_SET);
+                let url = format!(
+                    "{GITHUB_API_BASE}/repos/{enc_owner}/{enc_repo}/contents/{}",
+                    encode_api_path(&path)
+                );
+                let token = this.current_token();
+                this.api_get_bytes(&url, token.as_deref(), Some(max_bytes))
+            })
+            .await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_uris_and_web_urls() {
+        let root = ScribaUri::parse("github:///").unwrap();
+        assert_eq!(parse_github_uri(&root).unwrap(), GitHubPath::Root);
+        assert_eq!(build_web_url(&root), "https://github.com");
+
+        let owner = ScribaUri::parse("github://RobertFlorin15/").unwrap();
+        assert_eq!(
+            parse_github_uri(&owner).unwrap(),
+            GitHubPath::Owner {
+                owner: "RobertFlorin15".into()
+            }
+        );
+        assert_eq!(build_web_url(&owner), "https://github.com/RobertFlorin15");
+
+        let repo = ScribaUri::parse("github://RobertFlorin15/Scriba").unwrap();
+        assert_eq!(
+            parse_github_uri(&repo).unwrap(),
+            GitHubPath::RepoContent {
+                owner: "RobertFlorin15".into(),
+                repo: "Scriba".into(),
+                path: String::new(),
+            }
+        );
+        assert_eq!(
+            build_web_url(&repo),
+            "https://github.com/RobertFlorin15/Scriba"
+        );
+
+        let file = ScribaUri::parse("github://RobertFlorin15/Scriba/crates/app/My%20File.rs").unwrap();
+        assert_eq!(
+            parse_github_uri(&file).unwrap(),
+            GitHubPath::RepoContent {
+                owner: "RobertFlorin15".into(),
+                repo: "Scriba".into(),
+                path: "crates/app/My File.rs".into(),
+            }
+        );
+        assert_eq!(
+            build_web_url(&file),
+            "https://github.com/RobertFlorin15/Scriba/blob/HEAD/crates/app/My%20File.rs"
+        );
+
+        assert!(sanitize_cache_path(Path::new("/cache"), "me", "repo", "../etc/passwd").is_err());
+        assert_eq!(
+            sanitize_cache_path(Path::new("/cache"), "me", "repo", "src/main.rs").unwrap(),
+            PathBuf::from("/cache/me/repo/src/main.rs")
+        );
+    }
+
+    #[test]
+    fn parses_github_repos_and_contents_json() {
+        let repos_json = r#"[
+            {
+                "name": "Scriba",
+                "full_name": "RobertFlorin15/Scriba",
+                "owner": { "login": "RobertFlorin15" },
+                "description": "GPU file manager",
+                "default_branch": "main",
+                "clone_url": "https://github.com/RobertFlorin15/Scriba.git",
+                "html_url": "https://github.com/RobertFlorin15/Scriba",
+                "private": false,
+                "stargazers_count": 42,
+                "language": "Rust",
+                "size": 128,
+                "pushed_at": "2026-12-25T10:00:00Z"
+            },
+            {
+                "name": "team-app",
+                "full_name": "my-org/team-app",
+                "owner": { "login": "my-org" },
+                "default_branch": "develop",
+                "clone_url": "https://github.com/my-org/team-app.git",
+                "html_url": "https://github.com/my-org/team-app",
+                "private": true,
+                "size": 10
+            }
+        ]"#;
+        let repos = parse_repos_json(repos_json, Some("RobertFlorin15")).unwrap();
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].1.name, "Scriba");
+        assert_eq!(repos[0].1.size, 128 * 1024);
+        assert!(repos[0].1.modified.is_some());
+        assert_eq!(repos[0].0.stars, 42);
+        assert_eq!(repos[1].1.name, "my-org/team-app");
+        assert!(repos[1].0.is_private);
+
+        let contents_json = r#"[
+            { "name": ".gitignore", "path": ".gitignore", "type": "file", "size": 45 },
+            { "name": "src", "path": "src", "type": "dir", "size": 0 },
+            { "name": "vendor", "path": "vendor", "type": "submodule", "size": 0 }
+        ]"#;
+        let entries = parse_contents_json("RobertFlorin15", "Scriba", contents_json).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_hidden);
+        assert_eq!(entries[0].size, 45);
+        assert_eq!(entries[1].kind, FileKind::Directory);
+        assert_eq!(entries[2].kind, FileKind::MountPoint);
+    }
+}

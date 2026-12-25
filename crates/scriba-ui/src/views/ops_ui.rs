@@ -5,7 +5,7 @@ use gpui::{
 use scriba_core::{ConflictResolution, OpState};
 
 use crate::format::format_size;
-use crate::icons::{ICON_CLOSE_SM_SVG, render_mono_svg};
+use crate::icons::{ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GITHUB_SVG, render_mono_svg};
 use crate::state::InputMode;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -802,6 +802,401 @@ pub fn render_toast(
                                 this.dismiss_toast(cx);
                             }))
                             .child(render_mono_svg(ICON_CLOSE_SM_SVG, 12.0, t.text_secondary)),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders the GitHub Sign-In modal (1-click `gh` CLI import + Personal Access Token).
+pub fn render_github_login_modal(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let modal = view.github_login_modal.as_ref()?;
+    let t = view.theme;
+    let mono = view.services.mono_font.clone();
+    let masked = "•".repeat(modal.token_buf.chars().count());
+    let loading = modal.loading;
+    let can_submit = !loading && !modal.token_buf.trim().is_empty();
+
+    Some(
+        div()
+            .id("gh-login-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.github_login_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("gh-login-card")
+                    .w(px(430.0))
+                    .p_4()
+                    .rounded(px(10.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border_focused)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(render_mono_svg(ICON_GITHUB_SVG, 16.0, t.text_primary))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child("Sign in to GitHub"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("gh-login-close")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.github_login_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child(render_mono_svg(ICON_CLOSE_SM_SVG, 12.0, t.text_secondary)),
+                            ),
+                    )
+                    .when(view.github_gh_available, |el| {
+                        el.child(
+                            div()
+                                .id("gh-login-cli")
+                                .h(px(34.0))
+                                .px_3()
+                                .rounded(px(6.0))
+                                .bg(t.accent)
+                                .text_color(gpui::rgb(0x0b0f14))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .when(!loading, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.github_sign_in_gh_cli(cx);
+                                    }))
+                                })
+                                .when(loading, |el| el.opacity(0.6))
+                                .child(render_mono_svg(
+                                    ICON_GITHUB_SVG,
+                                    13.0,
+                                    gpui::rgb(0x0b0f14).into(),
+                                ))
+                                .child(if loading {
+                                    "Connecting…"
+                                } else {
+                                    "Connect with GitHub CLI (gh)"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().h(px(1.0)).bg(t.border))
+                                .child(div().text_size(px(10.0)).text_color(t.text_muted).child("OR"))
+                                .child(div().flex_1().h(px(1.0)).bg(t.border)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_color(t.text_secondary)
+                                            .child("Personal Access Token (repo, read:org)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("gh-login-create-pat")
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_color(t.accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.85))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.open_url_external(
+                                                    "https://github.com/settings/tokens/new?scopes=repo,read:org&description=Scriba",
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Create token")
+                                            .child(render_mono_svg(ICON_EXTERNAL_LINK_SVG, 10.0, t.accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(32.0))
+                                    .px_2p5()
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.border_focused)
+                                    .flex()
+                                    .items_center()
+                                    .font_family(mono)
+                                    .overflow_hidden()
+                                    .when(modal.token_buf.is_empty(), |el| {
+                                        el.child(div().w(px(1.5)).h(px(14.0)).mr_0p5().bg(t.accent))
+                                            .child(
+                                                div()
+                                                    .text_color(t.text_muted)
+                                                    .child("Paste ghp_… or github_pat_… (Ctrl+V)"),
+                                            )
+                                    })
+                                    .when(!modal.token_buf.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .text_color(t.text_primary)
+                                                .child(format!("{masked}▏")),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when_some(modal.error.as_ref(), |el, err| {
+                        el.child(div().text_color(t.danger).child(err.clone()))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(t.text_muted)
+                                    .child("Stored securely in GNOME Keyring"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(conflict_btn(
+                                        "gh-login-cancel",
+                                        "Cancel",
+                                        t,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            this.github_login_modal = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("gh-login-submit")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(4.0))
+                                            .bg(if can_submit { t.accent } else { t.bg_badge })
+                                            .text_color(if can_submit {
+                                                gpui::rgb(0x0b0f14).into()
+                                            } else {
+                                                t.text_muted
+                                            })
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .when(can_submit, |el| {
+                                                el.cursor_pointer().on_click(cx.listener(
+                                                    |this, _ev, _w, cx| {
+                                                        this.github_sign_in_token(cx);
+                                                    },
+                                                ))
+                                            })
+                                            .child(if loading { "Signing in…" } else { "Sign In" }),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders the repository clone dialog targeting a local filesystem path.
+pub fn render_clone_modal(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let modal = view.github_clone_modal.as_ref()?;
+    let t = view.theme;
+    let mono = view.services.mono_font.clone();
+    let trimmed = modal.dest_buf.trim();
+    let exists = !trimmed.is_empty() && std::path::Path::new(trimmed).exists();
+    let can_clone = !modal.cloning && !trimmed.is_empty() && !exists;
+
+    Some(
+        div()
+            .id("gh-clone-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    if this.github_clone_modal.as_ref().is_some_and(|m| !m.cloning) {
+                        this.github_clone_modal = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("gh-clone-card")
+                    .w(px(460.0))
+                    .p_4()
+                    .rounded(px(10.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border_focused)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(render_mono_svg(ICON_GITHUB_SVG, 16.0, t.text_primary))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(format!("Clone {}", modal.repo_full_name)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .truncate()
+                            .child(modal.clone_url.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_color(t.text_secondary).child("Destination folder"))
+                            .child(
+                                div()
+                                    .h(px(32.0))
+                                    .px_2p5()
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(if exists { t.danger } else { t.border_focused })
+                                    .flex()
+                                    .items_center()
+                                    .font_family(mono)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(t.text_primary)
+                                            .child(format!("{}▏", modal.dest_buf)),
+                                    ),
+                            ),
+                    )
+                    .when(exists, |el| {
+                        el.child(
+                            div()
+                                .text_color(t.danger)
+                                .child("Destination already exists — choose a different folder name."),
+                        )
+                    })
+                    .when_some(modal.error.as_ref(), |el, err| {
+                        el.child(div().text_color(t.danger).child(err.clone()))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_1()
+                            .child(conflict_btn(
+                                "gh-clone-cancel",
+                                "Cancel",
+                                t,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    if this.github_clone_modal.as_ref().is_some_and(|m| !m.cloning) {
+                                        this.github_clone_modal = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("gh-clone-submit")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .bg(if can_clone { t.accent } else { t.bg_badge })
+                                    .text_color(if can_clone {
+                                        gpui::rgb(0x0b0f14).into()
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .when(can_clone, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            |this, _ev, _w, cx| {
+                                                this.submit_github_clone(cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(if modal.cloning { "Cloning…" } else { "Clone" }),
+                            ),
                     ),
             )
             .into_any_element(),

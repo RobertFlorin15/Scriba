@@ -3,10 +3,15 @@ use gpui::{
     MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, uniform_list,
 };
-use scriba_core::{FileKind, FileOperation, GitFileState, ScribaUri, SortDirection, SortField};
+use scriba_core::{
+    CloudAccountStatus, FileKind, FileOperation, GitFileState, ScribaUri, SortDirection, SortField,
+};
 
 use crate::format::{format_modified, format_size, format_unix_mode};
-use crate::icons::{ICON_STAR_FILLED_SVG, ICON_STAR_SVG, render_entry_icon, render_mono_svg};
+use crate::icons::{
+    ICON_EXTERNAL_LINK_SVG, ICON_GITHUB_SVG, ICON_STAR_FILLED_SVG, ICON_STAR_SVG,
+    render_entry_icon, render_mono_svg,
+};
 use crate::state::{GridZoomMetrics, InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
 use crate::views::git_panel::git_status_color;
@@ -30,6 +35,8 @@ pub fn render_pane(
     let scroll_handle = tab.scroll_handle.clone();
     let show_split_accent = view.split_enabled;
     let is_trash = tab.uri.scheme() == "trash";
+    let is_github = tab.uri.scheme() == "github";
+    let is_github_root = is_github && tab.uri.display_path().trim_end_matches('/') == "github:/";
 
     let path_bar = view
         .split_enabled
@@ -95,7 +102,56 @@ pub fn render_pane(
                 .child("Mode"),
         );
 
-    let list_body: AnyElement = if let Some(err) = &tab.model.error {
+    let list_body: AnyElement = if is_github
+        && is_github_root
+        && view.github_status == CloudAccountStatus::SignedOut
+    {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_6()
+            .child(render_mono_svg(ICON_GITHUB_SVG, 42.0, t.text_muted))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child("Browse your GitHub repositories"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(t.text_secondary)
+                    .child("Sign in to browse repositories, preview code, and clone locally."),
+            )
+            .child(
+                div()
+                    .id("github-empty-signin")
+                    .mt_1()
+                    .h(px(32.0))
+                    .px_4()
+                    .rounded(px(6.0))
+                    .bg(t.accent)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui::rgb(0x0b0f14))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.open_github_login_modal(cx);
+                    }))
+                    .child("Sign in to GitHub"),
+            )
+            .into_any_element()
+    } else if let Some(err) = &tab.model.error {
         div()
             .flex_1()
             .flex()
@@ -137,6 +193,8 @@ pub fn render_pane(
 
     let trash_bar = if is_trash {
         Some(render_trash_bar(view, pane_id, cx))
+    } else if is_github {
+        Some(render_github_bar(view, pane_id, cx))
     } else {
         None
     };
@@ -832,6 +890,226 @@ fn render_trash_bar(
                         .child("Empty Trash"),
                 ),
         )
+        .into_any_element()
+}
+
+fn render_github_bar(
+    view: &WorkspaceView,
+    pane_id: PaneId,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let t = view.theme;
+    let uri = view.pane_state(pane_id).tab().uri.clone();
+    let segs: Vec<&str> = uri
+        .as_str()
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or("")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_repo_view = segs.len() >= 2;
+    let has_selected_repo = !is_repo_view
+        && view
+            .pane_state(pane_id)
+            .tab()
+            .model
+            .selected_entry()
+            .is_some();
+    let signed_in_user = view.github_status.username().map(ToOwned::to_owned);
+
+    let left_info = if is_repo_view {
+        let fallback_name = format!("{}/{}", segs[0], segs[1]);
+        let repo_meta = view.github_active_repo.as_ref();
+        let title = repo_meta
+            .map(|r| r.full_name.clone())
+            .unwrap_or(fallback_name);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(render_mono_svg(ICON_GITHUB_SVG, 13.0, t.text_primary))
+            .child(
+                div()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child(title),
+            )
+            .when_some(repo_meta, |el, meta| {
+                el.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .bg(t.bg_badge)
+                        .text_size(px(10.0))
+                        .text_color(t.text_secondary)
+                        .child(if meta.is_private { "Private" } else { "Public" }),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .bg(t.bg_badge)
+                        .text_size(px(10.0))
+                        .text_color(t.text_muted)
+                        .child(meta.default_branch.clone()),
+                )
+                .when(meta.stars > 0, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(format!("★ {}", meta.stars)),
+                    )
+                })
+            })
+            .into_any_element()
+    } else {
+        let label = match signed_in_user {
+            Some(ref u) => format!("GitHub · @{u}"),
+            None => "GitHub · Not signed in".into(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(render_mono_svg(ICON_GITHUB_SVG, 13.0, t.text_primary))
+            .child(div().text_color(t.text_secondary).child(label))
+            .into_any_element()
+    };
+
+    let mut right_actions = div().flex().items_center().gap_1p5().flex_shrink_0();
+    if is_repo_view {
+        right_actions = right_actions
+            .child(
+                div()
+                    .id("gh-bar-clone")
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .bg(t.accent)
+                    .text_color(gpui::rgb(0x0b0f14))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.open_github_clone_modal(cx);
+                    }))
+                    .child("Clone…"),
+            )
+            .child(
+                div()
+                    .id("gh-bar-open-web")
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .bg(t.bg_badge)
+                    .text_color(t.text_primary)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_selected))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.open_github_in_browser(cx);
+                    }))
+                    .child(render_mono_svg(
+                        ICON_EXTERNAL_LINK_SVG,
+                        11.0,
+                        t.text_secondary,
+                    ))
+                    .child("Open on GitHub"),
+            );
+    } else {
+        if has_selected_repo {
+            right_actions = right_actions.child(
+                div()
+                    .id("gh-bar-clone-sel")
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .bg(t.accent)
+                    .text_color(gpui::rgb(0x0b0f14))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.open_github_clone_selected(cx);
+                    }))
+                    .child("Clone Selected…"),
+            );
+        }
+        right_actions = right_actions.child(
+            div()
+                .id("gh-bar-refresh")
+                .px_2()
+                .py_0p5()
+                .rounded(px(4.0))
+                .bg(t.bg_badge)
+                .text_color(t.text_primary)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_selected))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.refresh_pane(pane_id, cx);
+                }))
+                .child("Refresh"),
+        );
+        if view.github_status.is_signed_in() {
+            right_actions = right_actions.child(
+                div()
+                    .id("gh-bar-signout")
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .bg(t.bg_badge)
+                    .text_color(t.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.bg_selected).text_color(t.text_primary))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.github_sign_out(cx);
+                    }))
+                    .child("Sign Out"),
+            );
+        } else {
+            right_actions = right_actions.child(
+                div()
+                    .id("gh-bar-signin")
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded(px(4.0))
+                    .bg(t.accent)
+                    .text_color(gpui::rgb(0x0b0f14))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.open_github_login_modal(cx);
+                    }))
+                    .child("Sign In…"),
+            );
+        }
+    }
+
+    div()
+        .h(px(32.0))
+        .flex_shrink_0()
+        .w_full()
+        .px_2p5()
+        .bg(t.bg_input)
+        .border_b_1()
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .child(left_info)
+        .child(right_actions)
         .into_any_element()
 }
 

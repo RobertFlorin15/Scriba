@@ -4,6 +4,7 @@
 //! `notify`, or `rustix` so that `scriba-ui`, `scriba-vfs`, and
 //! `scriba-linux-interop` remain strictly decoupled.
 
+pub mod cloud;
 pub mod error;
 pub mod git;
 pub mod interop;
@@ -14,6 +15,7 @@ pub mod uri;
 pub mod vfs;
 pub mod volume;
 
+pub use cloud::{CloudAccountStatus, CloudProviderId, GitHubRepoSummary, GitHubService};
 pub use error::{InteropError, VfsError};
 pub use git::{
     GitBranchInfo, GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView, GitFileChange,

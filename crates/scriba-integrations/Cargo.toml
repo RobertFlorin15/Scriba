@@ -7,8 +7,16 @@ repository.workspace = true
 description = "Git inspector, GitHub remote VFS, and Google Drive integrations for Scriba"
 
 [dependencies]
+async-channel.workspace = true
+chrono.workspace = true
+percent-encoding.workspace = true
 scriba-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 smol.workspace = true
+tracing.workspace = true
+ureq.workspace = true
+zbus.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -11,10 +11,11 @@ use gpui::{
     prelude::FluentBuilder, px, transparent_black,
 };
 use scriba_core::{
-    AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
-    ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand, FileOperation,
-    GitRepoSnapshot, OpId, OpProgress, OpState, PortalThemePreference, ScribaUri, SortField,
-    ThumbnailSize, UserDirs, VfsEntry, VolumeInfo, compute_visible_indices,
+    AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, CloudAccountStatus,
+    ConflictRequest, ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand,
+    FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress, OpState,
+    PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs, VfsEntry, VolumeInfo,
+    compute_visible_indices,
 };
 
 use crate::AppServices;
@@ -46,8 +47,8 @@ use crate::views::command_palette::{
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel, simple_tooltip};
 use crate::views::ops_ui::{
-    render_auth_modal, render_conflict_modal, render_name_dialog, render_open_with_modal,
-    render_ops_drawer, render_toast,
+    render_auth_modal, render_clone_modal, render_conflict_modal, render_github_login_modal,
+    render_name_dialog, render_open_with_modal, render_ops_drawer, render_toast,
 };
 use crate::views::pane_view::{compute_marquee_hits, render_pane};
 use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
@@ -80,6 +81,22 @@ pub struct AuthModalState {
     pub username_buf: String,
     pub password_buf: String,
     pub kind: AuthModalKind,
+}
+
+/// State for the GitHub Sign-In modal (`gh` CLI 1-click import + PAT).
+pub struct GitHubLoginModalState {
+    pub token_buf: String,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// State for the GitHub Clone modal targeting a local folder.
+pub struct GitHubCloneModalState {
+    pub repo_full_name: String,
+    pub clone_url: String,
+    pub dest_buf: String,
+    pub cloning: bool,
+    pub error: Option<String>,
 }
 
 /// Transient Nautilus-style pill notification shown at the bottom of the active pane.
@@ -143,6 +160,12 @@ pub struct WorkspaceView {
     pub git_gen: u64,
     pub git_panel_visible: bool,
     pub git_panel: GitPanelState,
+    pub github_status: CloudAccountStatus,
+    pub github_gh_available: bool,
+    pub github_active_repo: Option<GitHubRepoSummary>,
+    pub github_login_modal: Option<GitHubLoginModalState>,
+    pub github_clone_modal: Option<GitHubCloneModalState>,
+    github_repo_gen: u64,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -373,6 +396,12 @@ impl WorkspaceView {
             git_gen: 0,
             git_panel_visible: false,
             git_panel: GitPanelState::default(),
+            github_status: CloudAccountStatus::SignedOut,
+            github_gh_available: false,
+            github_active_repo: None,
+            github_login_modal: None,
+            github_clone_modal: None,
+            github_repo_gen: 0,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -383,6 +412,25 @@ impl WorkspaceView {
         };
 
         view.navigate_pane(PaneId::Left, initial_uri, false, cx);
+
+        let gh = view.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let status = gh.restore_session().await;
+            let gh_avail = gh.has_gh_cli_session().await;
+            let _ = this.update(cx, |view, cx| {
+                view.github_status = status;
+                view.github_gh_available = gh_avail;
+                if view.active_pane_state().tab().uri.scheme() == "github"
+                    && view.github_status.is_signed_in()
+                {
+                    let pane = view.active_pane;
+                    view.refresh_pane(pane, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
         view
     }
 
@@ -667,6 +715,8 @@ impl WorkspaceView {
                     self.navigate_pane(pane, u, true, cx);
                 }
             }
+            PaletteCommandId::OpenGitHub => self.open_github(cx),
+            PaletteCommandId::GitHubSignIn => self.open_github_login_modal(cx),
             PaletteCommandId::SortName => self.on_sort_by_name(&SortByName, w, cx),
             PaletteCommandId::SortSize => self.on_sort_by_size(&SortBySize, w, cx),
             PaletteCommandId::SortModified => self.on_sort_by_modified(&SortByModified, w, cx),
@@ -1504,6 +1554,297 @@ impl WorkspaceView {
         }
     }
 
+    pub fn open_github(&mut self, cx: &mut Context<Self>) {
+        if let Ok(uri) = ScribaUri::parse("github:///") {
+            let pane = self.active_pane;
+            self.navigate_pane(pane, uri, true, cx);
+        }
+        if !self.github_status.is_signed_in() {
+            self.open_github_login_modal(cx);
+        }
+    }
+
+    pub fn open_github_login_modal(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_transient_inputs();
+        self.github_login_modal = Some(GitHubLoginModalState {
+            token_buf: String::new(),
+            loading: false,
+            error: None,
+        });
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let avail = gh.has_gh_cli_session().await;
+            let _ = this.update(cx, |view, cx| {
+                view.github_gh_available = avail;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn github_sign_in_gh_cli(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = &mut self.github_login_modal {
+            m.loading = true;
+            m.error = None;
+        }
+        cx.notify();
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = gh.sign_in_with_gh_cli().await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_github_sign_in(res, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn github_sign_in_token(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self
+            .github_login_modal
+            .as_ref()
+            .map(|m| m.token_buf.trim().to_string())
+            .filter(|t| !t.is_empty())
+        else {
+            return;
+        };
+        if let Some(m) = &mut self.github_login_modal {
+            m.loading = true;
+            m.error = None;
+        }
+        cx.notify();
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = gh.sign_in_with_token(&token).await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_github_sign_in(res, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_github_sign_in(
+        &mut self,
+        res: Result<CloudAccountStatus, scriba_core::VfsError>,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(status) => {
+                let name = status.username().unwrap_or("GitHub").to_string();
+                self.github_status = status;
+                self.github_login_modal = None;
+                self.show_toast(
+                    format!("Signed in to GitHub as @{name}"),
+                    false,
+                    None,
+                    Duration::from_secs(3),
+                    cx,
+                );
+                if let Ok(uri) = ScribaUri::parse("github:///") {
+                    let pane = self.active_pane;
+                    self.navigate_pane(pane, uri, true, cx);
+                }
+            }
+            Err(err) => {
+                if let Some(m) = &mut self.github_login_modal {
+                    m.loading = false;
+                    m.error = Some(err.to_string());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn github_sign_out(&mut self, cx: &mut Context<Self>) {
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let _ = gh.sign_out().await;
+            let _ = this.update(cx, |view, cx| {
+                view.github_status = CloudAccountStatus::SignedOut;
+                view.github_active_repo = None;
+                view.show_toast("Signed out of GitHub", false, None, Duration::from_secs(3), cx);
+                let pane = view.active_pane;
+                if view.pane_state(pane).tab().uri.scheme() == "github" {
+                    view.refresh_pane(pane, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn default_clone_destination(&self, repo_name: &str) -> String {
+        if self.split_enabled {
+            let other = self.active_pane.other();
+            if let Some(dir) = self.pane_state(other).tab().uri.to_local_path()
+                && dir.is_dir()
+            {
+                return dir.join(repo_name).to_string_lossy().into_owned();
+            }
+        }
+        if let Some(home) = self.user_dirs.home.to_local_path() {
+            let prog = home.join("Programare");
+            if prog.is_dir() {
+                return prog.join(repo_name).to_string_lossy().into_owned();
+            }
+            return home.join(repo_name).to_string_lossy().into_owned();
+        }
+        format!("/tmp/{repo_name}")
+    }
+
+    pub fn open_github_clone_modal(&mut self, cx: &mut Context<Self>) {
+        let uri = self.active_pane_state().tab().uri.clone();
+        if let Some(meta) = self.github_active_repo.clone() {
+            let dest_buf = self.default_clone_destination(&meta.name);
+            self.github_clone_modal = Some(GitHubCloneModalState {
+                repo_full_name: meta.full_name,
+                clone_url: meta.clone_url,
+                dest_buf,
+                cloning: false,
+                error: None,
+            });
+            cx.notify();
+            return;
+        }
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Some(meta) = gh.repo_summary(&uri).await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let dest_buf = view.default_clone_destination(&meta.name);
+                view.github_active_repo = Some(meta.clone());
+                view.github_clone_modal = Some(GitHubCloneModalState {
+                    repo_full_name: meta.full_name,
+                    clone_url: meta.clone_url,
+                    dest_buf,
+                    cloning: false,
+                    error: None,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_github_clone_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.active_pane_state().tab().model.selected_entry().cloned() else {
+            return;
+        };
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Some(meta) = gh.repo_summary(&entry.uri).await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let dest_buf = view.default_clone_destination(&meta.name);
+                view.github_clone_modal = Some(GitHubCloneModalState {
+                    repo_full_name: meta.full_name,
+                    clone_url: meta.clone_url,
+                    dest_buf,
+                    cloning: false,
+                    error: None,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_github_clone(&mut self, cx: &mut Context<Self>) {
+        let (url, dest_str, full_name) = match &self.github_clone_modal {
+            Some(m) if !m.cloning => (
+                m.clone_url.clone(),
+                m.dest_buf.trim().to_string(),
+                m.repo_full_name.clone(),
+            ),
+            _ => return,
+        };
+        if dest_str.is_empty() {
+            return;
+        }
+        let dest_path = PathBuf::from(&dest_str);
+        if dest_path.exists() {
+            if let Some(m) = &mut self.github_clone_modal {
+                m.error = Some("Destination already exists".into());
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(m) = &mut self.github_clone_modal {
+            m.cloning = true;
+            m.error = None;
+        }
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.clone_repo(&url, &dest_path).await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(cloned) => {
+                    view.github_clone_modal = None;
+                    let pane = view.active_pane;
+                    let uri = ScribaUri::from_local_path(&cloned);
+                    view.navigate_pane(pane, uri, true, cx);
+                    view.show_toast(
+                        format!("Cloned {full_name}"),
+                        false,
+                        None,
+                        Duration::from_secs(3),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    if let Some(m) = &mut view.github_clone_modal {
+                        m.cloning = false;
+                        m.error = Some(err.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_github_in_browser(&mut self, cx: &mut Context<Self>) {
+        let uri = self.active_pane_state().tab().uri.clone();
+        let url = self.services.github.web_url(&uri);
+        self.open_url_external(&url, cx);
+    }
+
+    pub fn open_url_external(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Ok(uri) = ScribaUri::parse(url) else {
+            return;
+        };
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |_this: WeakEntity<Self>, _cx: &mut AsyncApp| {
+            let _ = interop.open_default(&[uri], None).await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn refresh_github_repo_meta(&mut self, cx: &mut Context<Self>) {
+        self.github_repo_gen = self.github_repo_gen.wrapping_add(1);
+        let gen_id = self.github_repo_gen;
+        let uri = self.active_pane_state().tab().uri.clone();
+        if uri.scheme() != "github" {
+            self.github_active_repo = None;
+            return;
+        }
+        let gh = self.services.github.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let meta = gh.repo_summary(&uri).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.github_repo_gen != gen_id {
+                    return;
+                }
+                view.github_active_repo = meta;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Navigates a pane's active tab to `uri`, streaming batches off the main thread.
     pub fn navigate_pane(
         &mut self,
@@ -1621,6 +1962,7 @@ impl WorkspaceView {
         pane.watch_task = Some(watch_task);
         if pane_id == self.active_pane {
             self.refresh_git_state(cx);
+            self.refresh_github_repo_meta(cx);
         }
         cx.notify();
     }
@@ -1775,6 +2117,55 @@ impl WorkspaceView {
         };
         if entry.is_dir_like() {
             self.navigate_pane(pane_id, entry.uri, true, cx);
+        } else if entry.uri.scheme() == "github" {
+            let uri = entry.uri.clone();
+            let name = entry.name.clone();
+            let gh = self.services.github.clone();
+            let interop = self.services.interop.clone();
+            self.show_toast(
+                format!("Downloading {name}…"),
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = gh.materialize_file(&uri).await;
+                match res {
+                    Ok(local_path) => {
+                        let open_res = interop
+                            .open_default(&[ScribaUri::from_local_path(&local_path)], None)
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            match open_res {
+                                Ok(()) => view.status_message = Some(format!("Opened {name}")),
+                                Err(err) => {
+                                    view.show_toast(
+                                        format!("Failed to open {name}: {err}"),
+                                        true,
+                                        None,
+                                        Duration::from_secs(4),
+                                        cx,
+                                    );
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.show_toast(
+                                format!("Download failed: {err}"),
+                                true,
+                                None,
+                                Duration::from_secs(4),
+                                cx,
+                            );
+                        });
+                    }
+                }
+            })
+            .detach();
         } else {
             let uri = entry.uri.clone();
             let name = entry.name.clone();
@@ -2041,6 +2432,96 @@ impl WorkspaceView {
     ) {
         if !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
+        }
+        if self.github_login_modal.is_some() {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => {
+                    self.github_login_modal = None;
+                    cx.notify();
+                }
+                "enter" => self.github_sign_in_token(cx),
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                        && let Some(m) = &mut self.github_login_modal
+                    {
+                        m.token_buf.push_str(text.trim());
+                        cx.notify();
+                    }
+                }
+                "u" if mods.control => {
+                    if let Some(m) = &mut self.github_login_modal {
+                        m.token_buf.clear();
+                        cx.notify();
+                    }
+                }
+                "backspace" => {
+                    if let Some(m) = &mut self.github_login_modal {
+                        m.token_buf.pop();
+                        cx.notify();
+                    }
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                        && let Some(m) = &mut self.github_login_modal
+                    {
+                        m.token_buf.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.github_clone_modal.is_some() {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => {
+                    if self.github_clone_modal.as_ref().is_some_and(|m| !m.cloning) {
+                        self.github_clone_modal = None;
+                        cx.notify();
+                    }
+                }
+                "enter" => self.submit_github_clone(cx),
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                        && let Some(m) = &mut self.github_clone_modal
+                    {
+                        m.dest_buf.push_str(text.trim());
+                        cx.notify();
+                    }
+                }
+                "u" if mods.control => {
+                    if let Some(m) = &mut self.github_clone_modal {
+                        m.dest_buf.clear();
+                        cx.notify();
+                    }
+                }
+                "backspace" => {
+                    if let Some(m) = &mut self.github_clone_modal {
+                        m.dest_buf.pop();
+                        cx.notify();
+                    }
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                        && let Some(m) = &mut self.github_clone_modal
+                    {
+                        m.dest_buf.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
         }
         if self.fuzzy_finder.is_some() {
             let key = ev.keystroke.key.as_str();
@@ -2694,6 +3175,16 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.github_login_modal.is_some() {
+            self.github_login_modal = None;
+            cx.notify();
+            return;
+        }
+        if self.github_clone_modal.as_ref().is_some_and(|m| !m.cloning) {
+            self.github_clone_modal = None;
+            cx.notify();
+            return;
+        }
         let git_panel_active = self.git_panel_visible && self.git_snapshot.is_some();
         if git_panel_active && self.git_panel.branch_picker_open {
             self.git_panel.branch_picker_open = false;
@@ -4237,6 +4728,8 @@ impl Render for WorkspaceView {
             && (self.git_panel.branch_picker_open || self.git_panel.editing_commit);
         let inner_context = if self.input_mode.is_active()
             || git_input_active
+            || self.github_login_modal.is_some()
+            || self.github_clone_modal.is_some()
             || self.auth_modal.is_some()
             || self.fuzzy_finder.is_some()
             || self.command_palette.is_some()
@@ -4284,6 +4777,8 @@ impl Render for WorkspaceView {
         let conflict_modal = render_conflict_modal(self, cx);
         let open_with_modal = render_open_with_modal(self, cx);
         let auth_modal = render_auth_modal(self, cx);
+        let github_login_modal = render_github_login_modal(self, cx);
+        let github_clone_modal = render_clone_modal(self, cx);
         let name_dialog = render_name_dialog(self, cx);
         let fuzzy_overlay = render_fuzzy_finder(self, cx);
         let palette_overlay = render_command_palette(self, cx);
@@ -4369,6 +4864,8 @@ impl Render for WorkspaceView {
             .when_some(conflict_modal, |el, m| el.child(m))
             .when_some(open_with_modal, |el, m| el.child(m))
             .when_some(auth_modal, |el, m| el.child(m))
+            .when_some(github_login_modal, |el, m| el.child(m))
+            .when_some(github_clone_modal, |el, m| el.child(m))
             .when_some(name_dialog, |el, m| el.child(m))
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
