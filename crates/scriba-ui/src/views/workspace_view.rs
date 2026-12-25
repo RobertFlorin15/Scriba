@@ -57,7 +57,9 @@ use crate::views::ops_ui::{
     render_github_login_modal, render_name_dialog, render_open_with_modal, render_ops_drawer,
     render_properties_modal, render_toast, toggle_permission_bit,
 };
-use crate::views::pane_view::{compute_marquee_hits, render_pane};
+use crate::views::pane_view::{
+    DraggedEntries, compute_marquee_hits, render_pane, validate_internal_drop,
+};
 use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
 use crate::views::sidebar::render_sidebar;
 use crate::views::status_bar::render_status_bar;
@@ -211,6 +213,7 @@ pub struct WorkspaceView {
     pub context_menu: Option<ContextMenuState>,
     pub properties_modal: Option<PropertiesModalState>,
     pub properties_gen: u64,
+    pub suppress_next_pane_mouse_down: bool,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -481,6 +484,7 @@ impl WorkspaceView {
             context_menu: None,
             properties_modal: None,
             properties_gen: 0,
+            suppress_next_pane_mouse_down: false,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -3038,6 +3042,92 @@ impl WorkspaceView {
         });
         self.show_toast(
             format!("Compressing to {archive_name}…"),
+            false,
+            None,
+            Duration::from_secs(3),
+            cx,
+        );
+    }
+
+    pub fn handle_internal_drop(
+        &mut self,
+        drag: &DraggedEntries,
+        dest_dir: ScribaUri,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.entries.is_empty() {
+            return;
+        }
+        if dest_dir.scheme() == "trash" {
+            let targets: Vec<ScribaUri> = drag
+                .entries
+                .iter()
+                .map(|(u, _)| u.clone())
+                .filter(|u| u.is_local_file())
+                .collect();
+            if targets.is_empty() {
+                return;
+            }
+            let count = targets.len();
+            self.services
+                .ops
+                .enqueue(FileOperation::Trash { targets });
+            self.pane_state_mut(drag.source_pane)
+                .tab_mut()
+                .model
+                .clear_selection();
+            self.show_toast(
+                format!("Moved {count} item(s) to Trash"),
+                false,
+                None,
+                Duration::from_secs(4),
+                cx,
+            );
+            return;
+        }
+        if dest_dir.scheme() == "gdrive" {
+            let local_paths: Vec<PathBuf> = drag
+                .entries
+                .iter()
+                .filter_map(|(u, _)| u.to_local_path())
+                .collect();
+            if !local_paths.is_empty() {
+                self.upload_local_paths_to_gdrive(self.active_pane, local_paths, dest_dir, cx);
+            }
+            return;
+        }
+        if !dest_dir.is_local_file() {
+            return;
+        }
+        let sources = validate_internal_drop(&drag.entries, &dest_dir);
+        if sources.is_empty() {
+            return;
+        }
+        let count = sources.len();
+        let op = if copy {
+            FileOperation::Copy {
+                sources,
+                destination_dir: dest_dir.clone(),
+            }
+        } else {
+            FileOperation::Move {
+                sources,
+                destination_dir: dest_dir.clone(),
+            }
+        };
+        self.services.ops.enqueue(op);
+        self.pane_state_mut(drag.source_pane)
+            .tab_mut()
+            .model
+            .clear_selection();
+        let dest_name = dest_dir.file_name().unwrap_or_else(|| dest_dir.display_path());
+        self.show_toast(
+            if copy {
+                format!("Copying {count} item(s) to {dest_name}")
+            } else {
+                format!("Moving {count} item(s) to {dest_name}")
+            },
             false,
             None,
             Duration::from_secs(3),

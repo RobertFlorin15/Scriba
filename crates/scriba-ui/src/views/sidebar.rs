@@ -12,6 +12,7 @@ use crate::icons::{
     render_sidebar_folder_icon,
 };
 use crate::theme::SIDEBAR_WIDTH_PX;
+use crate::views::pane_view::DraggedEntries;
 use crate::views::workspace_view::WorkspaceView;
 
 /// Clean, deduplicated sidebar separated by crisp 1px dividers.
@@ -101,6 +102,9 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
         let show_eject_btn = vol.is_mounted && (can_eject || vol.id.starts_with("udisks2:"));
         let is_active = mount_uri.as_ref().is_some_and(|u| u == &active_uri);
         let label = vol.label.clone();
+        let drop_mount_uri = mount_uri.clone();
+        let hl = t.border_focused;
+        let bg_hl = t.bg_selected;
         let icon_color = if is_locked {
             t.warning
         } else if is_active {
@@ -133,6 +137,19 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
                 .when(!is_active, |el| {
                     el.text_color(t.text_secondary)
                         .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                })
+                .when_some(drop_mount_uri, |el, target_uri| {
+                    el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
+                        style.bg(bg_hl).border_1().border_color(hl)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
+                        this.handle_internal_drop(
+                            drag,
+                            target_uri.clone(),
+                            window.modifiers().control,
+                            cx,
+                        );
+                    }))
                 })
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     if let Some(uri) = mount_uri.clone() {
@@ -330,6 +347,9 @@ fn sidebar_row(
     t: crate::theme::Theme,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
+    let drop_uri = (uri.is_local_file() || uri.scheme() == "trash").then(|| uri.clone());
+    let hl = t.border_focused;
+    let bg_hl = t.bg_selected;
     div()
         .id(id)
         .mx_2()
@@ -347,6 +367,19 @@ fn sidebar_row(
         .when(!is_active, |el| {
             el.text_color(t.text_secondary)
                 .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+        })
+        .when_some(drop_uri, |el, target_uri| {
+            el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
+                style.bg(bg_hl).border_1().border_color(hl)
+            })
+            .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
+                this.handle_internal_drop(
+                    drag,
+                    target_uri.clone(),
+                    window.modifiers().control,
+                    cx,
+                );
+            }))
         })
         .on_click(cx.listener(move |this, _ev, window, cx| {
             window.focus(&this.focus_handle, cx);

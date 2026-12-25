@@ -1,7 +1,8 @@
 use gpui::{
-    AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, AppContext, Context, ExternalDragPayload, ExternalPaths, FileDragPaths,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 use scriba_core::{
     CloudAccountStatus, FileKind, FileOperation, GitFileState, ScribaUri, SortDirection, SortField,
@@ -13,9 +14,98 @@ use crate::icons::{
     ICON_STAR_FILLED_SVG, ICON_STAR_SVG, render_entry_icon, render_mono_svg,
 };
 use crate::state::{GridZoomMetrics, InputMode, PaneId, ViewMode};
-use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
+use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX, Theme};
 use crate::views::git_panel::git_status_color;
 use crate::views::workspace_view::WorkspaceView;
+
+/// Payload carried by internal drags (into folders, sidebar, Trash, split pane)
+/// and exported as `text/uri-list` via `external_drag_payload` when leaving the window.
+#[derive(Clone, Debug)]
+pub struct DraggedEntries {
+    pub source_pane: PaneId,
+    pub source_dir: ScribaUri,
+    pub entries: Vec<(ScribaUri, bool)>,
+    pub label: String,
+}
+
+struct DragBadgeView {
+    label: String,
+    count: usize,
+    theme: Theme,
+}
+
+impl Render for DragBadgeView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let text = if self.count > 1 {
+            format!("{} (+{} more)", self.label, self.count - 1)
+        } else {
+            self.label.clone()
+        };
+        div()
+            .px_2p5()
+            .py_1p5()
+            .rounded(px(8.0))
+            .bg(t.bg_panel)
+            .border_1()
+            .border_color(t.accent)
+            .shadow_md()
+            .text_xs()
+            .text_color(t.text_primary)
+            .child(text)
+    }
+}
+
+/// Validates dragged source URIs against `dest_dir`, rejecting self-drops,
+/// drops into a folder's own descendant, and no-op drops into the same parent.
+pub fn validate_internal_drop(sources: &[(ScribaUri, bool)], dest_dir: &ScribaUri) -> Vec<ScribaUri> {
+    let dest_local = dest_dir.to_local_path();
+    sources
+        .iter()
+        .filter(|(src, is_dir)| {
+            if src == dest_dir {
+                return false;
+            }
+            if src.parent().as_ref() == Some(dest_dir) {
+                return false;
+            }
+            if *is_dir
+                && let (Some(sp), Some(dp)) = (src.to_local_path(), dest_local.as_ref())
+                && dp.starts_with(&sp)
+            {
+                return false;
+            }
+            true
+        })
+        .map(|(src, _)| src.clone())
+        .collect()
+}
+
+fn build_drag_payload(
+    this: &WorkspaceView,
+    pane_id: PaneId,
+    row_ix: usize,
+    entry: &scriba_core::VfsEntry,
+) -> DraggedEntries {
+    let tab = this.pane_state(pane_id).tab();
+    let entries = if tab.model.is_selected(row_ix) && tab.model.selected_rows.len() > 1 {
+        let mut selected: Vec<(ScribaUri, bool)> = Vec::new();
+        for &ix in &tab.model.selected_rows {
+            if let Some(e) = tab.model.entry_at(ix) {
+                selected.push((e.uri.clone(), e.is_dir_like()));
+            }
+        }
+        selected
+    } else {
+        vec![(entry.uri.clone(), entry.is_dir_like())]
+    };
+    DraggedEntries {
+        source_pane: pane_id,
+        source_dir: tab.uri.clone(),
+        entries,
+        label: entry.name.clone(),
+    }
+}
 
 /// Renders one browser pane: path/breadcrumb bar, sortable column headers,
 /// external drop target, and virtualized List or Grid view.
@@ -310,6 +400,9 @@ pub fn render_pane(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if std::mem::take(&mut this.suppress_next_pane_mouse_down) {
+                    return;
+                }
                 window.focus(&this.focus_handle, cx);
                 let cleared = this.dismiss_transient_inputs();
                 let pane_changed = this.active_pane != pane_id;
@@ -369,6 +462,12 @@ pub fn render_pane(
                 });
                 this.status_message = Some(format!("Queued copy of {count} dropped item(s)"));
                 cx.notify();
+            }
+        }))
+        .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
+            let dest = this.pane_state(pane_id).tab().uri.clone();
+            if dest != drag.source_dir {
+                this.handle_internal_drop(drag, dest, window.modifiers().control, cx);
             }
         }))
         .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
@@ -586,6 +685,10 @@ fn render_list(
                 let mod_str = format_modified(entry.modified);
                 let mode_str = format_unix_mode(entry.unix_mode);
                 let entry_uri = entry.uri.clone();
+                let drop_dir_uri = entry.uri.clone();
+                let drag_payload = build_drag_payload(this, pane_id, row_ix, entry);
+                let drag_badge_label = drag_payload.label.clone();
+                let drag_badge_count = drag_payload.entries.len();
 
                 rows.push(
                     div()
@@ -606,9 +709,41 @@ fn render_list(
                             el.bg(t.bg_selected_inactive)
                         })
                         .when(!is_selected, |el| el.hover(|s| s.bg(t.bg_hover)))
+                        .on_drag(drag_payload, move |_d, _offset, _w, cx| {
+                            cx.new(|_| DragBadgeView {
+                                label: drag_badge_label.clone(),
+                                count: drag_badge_count,
+                                theme: t,
+                            })
+                        })
+                        .external_drag_payload::<DraggedEntries>(|drag, _w, _cx| {
+                            let paths: Vec<(std::path::PathBuf, bool)> = drag
+                                .entries
+                                .iter()
+                                .filter_map(|(u, is_d)| u.to_local_path().map(|p| (p, *is_d)))
+                                .collect();
+                            (!paths.is_empty())
+                                .then(|| ExternalDragPayload::Files(FileDragPaths::new(paths)))
+                        })
+                        .when(is_dir, |el| {
+                            let hl = t.border_focused;
+                            let bg_hl = t.bg_selected;
+                            el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
+                                style.bg(bg_hl).border_color(hl)
+                            })
+                            .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
+                                this.handle_internal_drop(
+                                    drag,
+                                    drop_dir_uri.clone(),
+                                    window.modifiers().control,
+                                    cx,
+                                );
+                            }))
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                this.suppress_next_pane_mouse_down = true;
                                 window.focus(&this.focus_handle, cx);
                                 this.dismiss_transient_inputs();
                                 this.active_pane = pane_id;
@@ -618,7 +753,7 @@ fn render_list(
                                         model.select_range_to(row_ix);
                                     } else if ev.modifiers.control {
                                         model.toggle_row(row_ix);
-                                    } else {
+                                    } else if !model.is_selected(row_ix) {
                                         model.select_single(row_ix);
                                     }
                                 }
@@ -632,7 +767,6 @@ fn render_list(
                                     this.refresh_preview(cx);
                                     cx.notify();
                                 }
-                                cx.stop_propagation();
                             }),
                         )
                         .on_mouse_down(
@@ -804,6 +938,10 @@ fn render_grid(
                         t,
                     );
                     let entry_uri = entry.uri.clone();
+                    let drop_dir_uri = entry.uri.clone();
+                    let drag_payload = build_drag_payload(this, pane_id, row_ix, &entry);
+                    let drag_badge_label = drag_payload.label.clone();
+                    let drag_badge_count = drag_payload.entries.len();
                     tiles.push(
                         div()
                             .id(SharedString::from(format!("tile-{row_ix}")))
@@ -834,9 +972,43 @@ fn render_grid(
                                 el.border_color(t.bg_canvas)
                                     .hover(|s| s.bg(t.bg_hover).border_color(t.border))
                             })
+                            .on_drag(drag_payload, move |_d, _offset, _w, cx| {
+                                cx.new(|_| DragBadgeView {
+                                    label: drag_badge_label.clone(),
+                                    count: drag_badge_count,
+                                    theme: t,
+                                })
+                            })
+                            .external_drag_payload::<DraggedEntries>(|drag, _w, _cx| {
+                                let paths: Vec<(std::path::PathBuf, bool)> = drag
+                                    .entries
+                                    .iter()
+                                    .filter_map(|(u, is_d)| u.to_local_path().map(|p| (p, *is_d)))
+                                    .collect();
+                                (!paths.is_empty())
+                                    .then(|| ExternalDragPayload::Files(FileDragPaths::new(paths)))
+                            })
+                            .when(is_dir, |el| {
+                                let hl = t.border_focused;
+                                let bg_hl = t.bg_selected;
+                                el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
+                                    style.bg(bg_hl).border_color(hl)
+                                })
+                                .on_drop(cx.listener(
+                                    move |this, drag: &DraggedEntries, window, cx| {
+                                        this.handle_internal_drop(
+                                            drag,
+                                            drop_dir_uri.clone(),
+                                            window.modifiers().control,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.suppress_next_pane_mouse_down = true;
                                     window.focus(&this.focus_handle, cx);
                                     this.dismiss_transient_inputs();
                                     this.active_pane = pane_id;
@@ -847,7 +1019,7 @@ fn render_grid(
                                             model.select_range_to(row_ix);
                                         } else if ev.modifiers.control {
                                             model.toggle_row(row_ix);
-                                        } else {
+                                        } else if !model.is_selected(row_ix) {
                                             model.select_single(row_ix);
                                         }
                                     }
@@ -861,7 +1033,6 @@ fn render_grid(
                                         this.refresh_preview(cx);
                                         cx.notify();
                                     }
-                                    cx.stop_propagation();
                                 }),
                             )
                             .on_mouse_down(
@@ -1639,5 +1810,30 @@ mod tests {
             140.0,
         );
         assert_eq!(last_hits, vec![8, 9]);
+    }
+
+    #[test]
+    fn validate_internal_drop_rejects_self_descendant_and_same_parent() {
+        use std::path::Path;
+        let folder = ScribaUri::from_local_path(Path::new("/tmp/a/dir"));
+        let child_dir = ScribaUri::from_local_path(Path::new("/tmp/a/dir/sub"));
+        let sibling_dir = ScribaUri::from_local_path(Path::new("/tmp/a/other"));
+        let parent_dir = ScribaUri::from_local_path(Path::new("/tmp/a"));
+        let file = ScribaUri::from_local_path(Path::new("/tmp/a/file.txt"));
+
+        // Self-drop rejected
+        assert!(validate_internal_drop(&[(folder.clone(), true)], &folder).is_empty());
+        // Descendant drop rejected
+        assert!(validate_internal_drop(&[(folder.clone(), true)], &child_dir).is_empty());
+        // Same-parent drop rejected
+        assert!(validate_internal_drop(&[(file.clone(), false)], &parent_dir).is_empty());
+        // Valid move into sibling folder accepted
+        let ok = validate_internal_drop(&[(folder, true), (file.clone(), false)], &sibling_dir);
+        assert_eq!(ok.len(), 2);
+        // Dropping file into folder inside same parent accepted
+        assert_eq!(
+            validate_internal_drop(&[(file, false)], &child_dir).len(),
+            1
+        );
     }
 }
