@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, AsyncApp, Context, CursorStyle, Decorations, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ResizeEdge,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window,
-    WindowControlArea, div, prelude::FluentBuilder, px,
+    AnyElement, AsyncApp, BoxShadow, Context, Corners, CursorStyle, Decorations, FocusHandle,
+    Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    Render, ResizeEdge, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Task,
+    WeakEntity, Window, WindowControlArea, div, prelude::FluentBuilder, px, transparent_black,
 };
 use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
@@ -52,6 +52,8 @@ use crate::views::sidebar::render_sidebar;
 use crate::views::status_bar::render_status_bar;
 
 const PAGE_STEP: usize = 24;
+const WINDOW_RADIUS_PX: f32 = 12.0;
+const WINDOW_SHADOW_PX: f32 = 12.0;
 
 /// State for the "Open With..." application picker modal.
 pub struct OpenWithState {
@@ -2873,15 +2875,15 @@ fn win_ctrl_btn(
 
 /// Thin invisible edge and corner handles enabling resize under Wayland/X11 CSD.
 fn render_resize_handles(window: &Window) -> Vec<AnyElement> {
-    if window.is_maximized() {
+    if window.is_maximized() || window.is_fullscreen() {
         return Vec::new();
     }
     let Decorations::Client { tiling } = window.window_decorations() else {
         return Vec::new();
     };
 
-    let edge_px = 4.0;
-    let corner_px = 8.0;
+    let edge_px = WINDOW_SHADOW_PX;
+    let corner_px = WINDOW_SHADOW_PX + 4.0;
     let mut handles = Vec::with_capacity(8);
 
     let make_handle = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
@@ -3010,7 +3012,45 @@ fn render_resize_handles(window: &Window) -> Vec<AnyElement> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let vw = f32::from(window.viewport_size().width);
+        let decorations = window.window_decorations();
+        let is_full = window.is_maximized() || window.is_fullscreen();
+        let client_tiling = match decorations {
+            Decorations::Client { tiling } if !is_full => Some(tiling),
+            _ => None,
+        };
+        let corner_radii = match client_tiling {
+            Some(tiling) => {
+                let r = px(WINDOW_RADIUS_PX);
+                let z = px(0.0);
+                Corners {
+                    top_left: if !(tiling.top || tiling.left) { r } else { z },
+                    top_right: if !(tiling.top || tiling.right) { r } else { z },
+                    bottom_right: if !(tiling.bottom || tiling.right) { r } else { z },
+                    bottom_left: if !(tiling.bottom || tiling.left) { r } else { z },
+                }
+            }
+            None => Corners::all(px(0.0)),
+        };
+        if let Some(tiling) = client_tiling {
+            if !tiling.is_tiled() {
+                window.set_client_inset(px(WINDOW_SHADOW_PX));
+            } else {
+                window.set_client_inset(px(0.0));
+            }
+        } else {
+            window.set_client_inset(px(0.0));
+        }
+        window.set_client_corner_radii(corner_radii);
+
+        let h_inset = match client_tiling {
+            Some(tiling) => {
+                let l = if !tiling.left { WINDOW_SHADOW_PX } else { 0.0 };
+                let r = if !tiling.right { WINDOW_SHADOW_PX } else { 0.0 };
+                l + r
+            }
+            None => 0.0,
+        };
+        let vw = (f32::from(window.viewport_size().width) - h_inset).max(200.0);
         let sidebar_w = if self.sidebar_visible {
             crate::theme::SIDEBAR_WIDTH_PX
         } else {
@@ -3076,7 +3116,7 @@ impl Render for WorkspaceView {
         let palette_overlay = render_command_palette(self, cx);
         let app_menu_overlay = self.render_app_menu(cx);
 
-        div()
+        let workspace = div()
             .id("scriba-workspace")
             .relative()
             .size_full()
@@ -3086,6 +3126,33 @@ impl Render for WorkspaceView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .when_some(client_tiling, |el, tiling| {
+                let shadow_alpha = if t.is_dark { 0.45 } else { 0.22 };
+                el.border_color(t.border)
+                    .when(!tiling.top, |el| el.border_t_1())
+                    .when(!tiling.bottom, |el| el.border_b_1())
+                    .when(!tiling.left, |el| el.border_l_1())
+                    .when(!tiling.right, |el| el.border_r_1())
+                    .rounded_tl(corner_radii.top_left)
+                    .rounded_tr(corner_radii.top_right)
+                    .rounded_br(corner_radii.bottom_right)
+                    .rounded_bl(corner_radii.bottom_left)
+                    .when(!tiling.is_tiled(), |el| {
+                        el.shadow(vec![
+                            BoxShadow::new(
+                                px(0.0),
+                                px(2.0),
+                                Hsla {
+                                    h: 0.0,
+                                    s: 0.0,
+                                    l: 0.0,
+                                    a: shadow_alpha,
+                                },
+                            )
+                            .blur_radius(px(10.0)),
+                        ])
+                    })
+            })
             .key_context("ScribaWorkspace")
             .on_key_down(cx.listener(Self::on_input_key_down))
             .on_action(cx.listener(Self::on_quit))
@@ -3150,13 +3217,26 @@ impl Render for WorkspaceView {
             )
             .when_some(ops_drawer, |el, drawer| el.child(drawer))
             .child(render_status_bar(self))
-            .children(render_resize_handles(window))
             .when_some(conflict_modal, |el, m| el.child(m))
             .when_some(open_with_modal, |el, m| el.child(m))
             .when_some(auth_modal, |el, m| el.child(m))
             .when_some(name_dialog, |el, m| el.child(m))
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
-            .when_some(app_menu_overlay, |el, m| el.child(m))
+            .when_some(app_menu_overlay, |el, m| el.child(m));
+
+        div()
+            .relative()
+            .size_full()
+            .bg(transparent_black())
+            .when_some(client_tiling, |el, tiling| {
+                let pad = px(WINDOW_SHADOW_PX);
+                el.when(!tiling.top, |el| el.pt(pad))
+                    .when(!tiling.bottom, |el| el.pb(pad))
+                    .when(!tiling.left, |el| el.pl(pad))
+                    .when(!tiling.right, |el| el.pr(pad))
+            })
+            .child(workspace)
+            .children(render_resize_handles(window))
     }
 }
