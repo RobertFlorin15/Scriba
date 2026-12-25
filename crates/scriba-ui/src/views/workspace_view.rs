@@ -3261,10 +3261,6 @@ impl WorkspaceView {
         if !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
         }
-        if self.gdrive_login_modal.is_some() {
-            self.close_gdrive_login_modal(cx);
-            return;
-        }
         if self.github_login_modal.is_some() {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
