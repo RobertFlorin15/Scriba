@@ -9,7 +9,7 @@
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-orange?logo=rust)
 ![GPUI](https://img.shields.io/badge/UI-GPUI%200.3%20(GPU)-blueviolet)
 ![Platform](https://img.shields.io/badge/Platform-Ubuntu%20%2F%20GNOME%20(Wayland%20%26%20X11)-E95420?logo=ubuntu)
-![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue)
+![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue)
 
 <p align="center">
   <img src="assets/screenshots/grid-dark.png" alt="Scriba Grid View (Carbon Dark theme)" width="100%" />
@@ -124,6 +124,25 @@ To include the X11 cold window-map latency benchmark, pass `--scriba-x11 <path-t
   - **XDG Compliance:** Full Freedesktop Trash 1.0 (`trash:///`, restore, empty), MIME detection & `gio::AppInfo` ("Open With…" + Set Default), shared thumbnail cache (`~/.cache/thumbnails/{normal,large}`), `~/.config/user-dirs.dirs`, and live `~/.config/gtk-3.0/bookmarks` sync.
   - **Desktop Interop:** `x-special/gnome-copied-files` + `text/uri-list` clipboard interop, external Drag-and-Drop, `notify` (`inotify`) + `gio::FileMonitor` live watching, and `org.freedesktop.FileManager1` D-Bus service.
 
+## Git, GitHub & Google Drive
+
+Scriba treats version control and cloud storage as first-class filesystem views rather than external plugins:
+
+### Built-in Git Inspector (`Ctrl+G`)
+- Automatic Git repository detection with a live **branch & dirty-count pill** in the header bar.
+- Inline status coloring and badges on files and folders (modified, added, untracked, conflicted, and ignored via `.gitignore`), propagated up to parent folders and mirrored inside Graph View.
+- Collapsible right-hand inspector panel with **branch switching & creation**, per-file or bulk **stage/unstage**, colorized unified **diff viewer**, **commit** box, one-click **Pull / Push**, and virtualized **commit history**.
+
+### Native GitHub Integration (`github://`)
+- Sign in via an existing `gh` CLI session or personal access token, with your circular profile avatar and account menu in the header bar.
+- Browse your repositories, branches, and remote subdirectories directly inside Scriba tabs and split panes.
+- Quick-preview remote files (`F4`), copy files straight out of GitHub with `Ctrl+C` (downloaded transparently to your clipboard for pasting locally), and clone either a **Full Repository** or a **Partial Subfolder (sparse-checkout)** from the clone dialog.
+
+### Native Google Drive Integration (`gdrive://`)
+- Direct Google Drive REST API v3 client supporting **OAuth2 PKCE loopback sign-in** (with `client_secret.json` auto-parse), **GNOME Online Accounts** detection, and secure token persistence in **GNOME Keyring** with automatic refresh.
+- Browse **My Drive**, **Shared with me**, and **Starred** directly in Scriba with live **storage quota** display.
+- Quick-preview (`F4`) and download (`Ctrl+C`) including automatic export of Google Docs/Sheets/Slides, upload local files via `Ctrl+V` or external Drag & Drop (multipart upload), and move items to Drive Trash.
+
 ## Architecture
 
 ```text
@@ -192,6 +211,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p scriba-vfs -- --ignored --nocapture bench_50k_dir
 ```
+
+## License
+
+Scriba is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) for the full license text.
 
 ## Trademarks & Disclaimer
 
