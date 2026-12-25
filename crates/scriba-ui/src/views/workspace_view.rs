@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, AsyncApp, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, WindowControlArea, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AsyncApp, Context, CursorStyle, Decorations, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ResizeEdge,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Task, WeakEntity, Window,
+    WindowControlArea, div, prelude::FluentBuilder, px,
 };
 use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
@@ -1882,11 +1882,6 @@ impl WorkspaceView {
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
                         .window_control_area(WindowControlArea::Drag)
-                        .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-                            if ev.click_count >= 2 {
-                                window.zoom_window();
-                            }
-                        })
                         .child("Scriba"),
                 )
                 .child(header_icon_btn(
@@ -1910,11 +1905,6 @@ impl WorkspaceView {
                 .min_w(px(8.0))
                 .h_full()
                 .window_control_area(WindowControlArea::Drag)
-                .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-                    if ev.click_count >= 2 {
-                        window.zoom_window();
-                    }
-                })
         };
 
         let main_header = div()
@@ -2002,6 +1992,9 @@ impl WorkspaceView {
                     .gap_1p5()
                     .overflow_hidden()
                     .cursor_text()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.menu_open = false;
                         if !matches!(this.input_mode, InputMode::PathEdit { .. }) {
@@ -2064,6 +2057,9 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
+                            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(
                                 div()
                                     .id("btn-view-grid")
@@ -2162,11 +2158,23 @@ impl WorkspaceView {
             );
 
         div()
+            .id("scriba-header-bar")
             .h(px(HEADER_BAR_HEIGHT_PX))
             .flex_shrink_0()
             .w_full()
             .flex()
             .items_center()
+            .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+                if ev.click_count >= 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .on_mouse_down(MouseButton::Right, |ev, window, cx| {
+                window.show_window_menu(ev.position);
+                cx.stop_propagation();
+            })
             .when_some(left_sidebar_header, |el, left| el.child(left))
             .child(main_header)
             .into_any_element()
@@ -2547,6 +2555,9 @@ fn header_icon_btn(
         .when(enabled, |el| {
             el.cursor_pointer()
                 .when(!active, |s| s.hover(|h| h.bg(t.bg_hover)))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
                 .on_click(on_click)
         })
         .when(!enabled, |el| el.opacity(0.45))
@@ -2626,8 +2637,147 @@ fn win_ctrl_btn(
                 s.bg(t.bg_hover).text_color(t.text_primary)
             }
         })
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
         .on_click(on_click)
         .child(render_mono_svg(icon_svg, 12.0, t.text_secondary))
+}
+
+/// Thin invisible edge and corner handles enabling resize under Wayland/X11 CSD.
+fn render_resize_handles(window: &Window) -> Vec<AnyElement> {
+    if window.is_maximized() {
+        return Vec::new();
+    }
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return Vec::new();
+    };
+
+    let edge_px = 4.0;
+    let corner_px = 8.0;
+    let mut handles = Vec::with_capacity(8);
+
+    let make_handle = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
+        div()
+            .id(id)
+            .absolute()
+            .cursor(cursor)
+            .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                window.start_window_resize(edge);
+                cx.stop_propagation();
+            })
+    };
+
+    if !tiling.top {
+        handles.push(
+            make_handle("resize-top", ResizeEdge::Top, CursorStyle::ResizeUpDown)
+                .top_0()
+                .left(px(corner_px))
+                .right(px(corner_px))
+                .h(px(edge_px))
+                .into_any_element(),
+        );
+    }
+    if !tiling.bottom {
+        handles.push(
+            make_handle(
+                "resize-bottom",
+                ResizeEdge::Bottom,
+                CursorStyle::ResizeUpDown,
+            )
+            .bottom_0()
+            .left(px(corner_px))
+            .right(px(corner_px))
+            .h(px(edge_px))
+            .into_any_element(),
+        );
+    }
+    if !tiling.left {
+        handles.push(
+            make_handle(
+                "resize-left",
+                ResizeEdge::Left,
+                CursorStyle::ResizeLeftRight,
+            )
+            .left_0()
+            .top(px(corner_px))
+            .bottom(px(corner_px))
+            .w(px(edge_px))
+            .into_any_element(),
+        );
+    }
+    if !tiling.right {
+        handles.push(
+            make_handle(
+                "resize-right",
+                ResizeEdge::Right,
+                CursorStyle::ResizeLeftRight,
+            )
+            .right_0()
+            .top(px(corner_px))
+            .bottom(px(corner_px))
+            .w(px(edge_px))
+            .into_any_element(),
+        );
+    }
+    if !tiling.top && !tiling.left {
+        handles.push(
+            make_handle(
+                "resize-top-left",
+                ResizeEdge::TopLeft,
+                CursorStyle::ResizeUpLeftDownRight,
+            )
+            .top_0()
+            .left_0()
+            .w(px(corner_px))
+            .h(px(corner_px))
+            .into_any_element(),
+        );
+    }
+    if !tiling.top && !tiling.right {
+        handles.push(
+            make_handle(
+                "resize-top-right",
+                ResizeEdge::TopRight,
+                CursorStyle::ResizeUpRightDownLeft,
+            )
+            .top_0()
+            .right_0()
+            .w(px(corner_px))
+            .h(px(corner_px))
+            .into_any_element(),
+        );
+    }
+    if !tiling.bottom && !tiling.left {
+        handles.push(
+            make_handle(
+                "resize-bottom-left",
+                ResizeEdge::BottomLeft,
+                CursorStyle::ResizeUpRightDownLeft,
+            )
+            .bottom_0()
+            .left_0()
+            .w(px(corner_px))
+            .h(px(corner_px))
+            .into_any_element(),
+        );
+    }
+    if !tiling.bottom && !tiling.right {
+        handles.push(
+            make_handle(
+                "resize-bottom-right",
+                ResizeEdge::BottomRight,
+                CursorStyle::ResizeUpLeftDownRight,
+            )
+            .bottom_0()
+            .right_0()
+            .w(px(corner_px))
+            .h(px(corner_px))
+            .into_any_element(),
+        );
+    }
+
+    handles
 }
 
 impl Render for WorkspaceView {
@@ -2772,6 +2922,7 @@ impl Render for WorkspaceView {
             )
             .when_some(ops_drawer, |el, drawer| el.child(drawer))
             .child(render_status_bar(self))
+            .children(render_resize_handles(window))
             .when_some(conflict_modal, |el, m| el.child(m))
             .when_some(open_with_modal, |el, m| el.child(m))
             .when_some(auth_modal, |el, m| el.child(m))
