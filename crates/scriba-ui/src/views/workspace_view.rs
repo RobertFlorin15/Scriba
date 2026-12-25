@@ -749,6 +749,26 @@ impl WorkspaceView {
         }
     }
 
+    /// Dismisses transient text inputs/menus (PathEdit, Git commit/branch inputs, app menu)
+    /// without clearing active type-ahead filtering.
+    pub fn dismiss_transient_inputs(&mut self) -> bool {
+        let mut changed = self.clear_path_edit();
+        if self.git_panel.editing_commit {
+            self.git_panel.editing_commit = false;
+            changed = true;
+        }
+        if self.git_panel.branch_picker_open {
+            self.git_panel.branch_picker_open = false;
+            self.git_panel.branch_query.clear();
+            changed = true;
+        }
+        if self.menu_open {
+            self.menu_open = false;
+            changed = true;
+        }
+        changed
+    }
+
     /// Begins a potential rubber-band drag selection from an empty pane click.
     pub fn begin_marquee(
         &mut self,
@@ -1003,6 +1023,9 @@ impl WorkspaceView {
         let uri = self.active_pane_state().tab().uri.clone();
         let Some(local_dir) = uri.to_local_path() else {
             self.git_snapshot = None;
+            self.git_panel.editing_commit = false;
+            self.git_panel.branch_picker_open = false;
+            self.git_panel.branch_query.clear();
             return;
         };
         let git = self.services.git.clone();
@@ -1021,6 +1044,7 @@ impl WorkspaceView {
                 if changed_root {
                     view.git_panel.history.clear();
                     view.git_panel.branches.clear();
+                    view.git_panel.editing_commit = false;
                     view.git_panel.branch_picker_open = false;
                     view.git_panel.branch_query.clear();
                     view.git_panel.selected_change = None;
@@ -1307,7 +1331,8 @@ impl WorkspaceView {
 
     pub fn toggle_git_branch_picker(&mut self, cx: &mut Context<Self>) {
         self.git_panel.branch_picker_open = !self.git_panel.branch_picker_open;
-        if self.git_panel.branch_picker_open {
+        let git_panel_active = self.git_panel_visible && self.git_snapshot.is_some();
+        if git_panel_active && self.git_panel.branch_picker_open {
             self.git_panel.branch_query.clear();
             self.git_panel.editing_commit = false;
             self.input_mode = InputMode::None;
@@ -1489,6 +1514,7 @@ impl WorkspaceView {
     ) {
         self.marquee = None;
         if push_history || self.pane_state(pane_id).tab().uri != uri {
+            self.dismiss_transient_inputs();
             self.input_mode = InputMode::None;
         }
         self.thumbnail_epoch = self.thumbnail_epoch.wrapping_add(1);
@@ -1628,19 +1654,33 @@ impl WorkspaceView {
                 if pane.sort_gen != sort_gen {
                     return;
                 }
-                let model = &mut pane.tab_mut().model;
-                let target_uri = preserve_uri.or_else(|| model.selected_uri());
-                model.visible_indices = indices;
-                if let Some(uri) = target_uri {
-                    model.select_uri(&uri);
+                let tab = pane.tab_mut();
+                let target_uri = preserve_uri.or_else(|| tab.model.selected_uri());
+                tab.model.visible_indices = indices;
+                let filtering = !tab.model.filter.query.is_empty();
+                let target_visible = target_uri.as_ref().is_some_and(|uri| {
+                    tab.model.visible_indices.iter().any(|&ix| {
+                        tab.model
+                            .entries
+                            .get(ix)
+                            .is_some_and(|entry| &entry.uri == uri)
+                    })
+                });
+                if filtering {
+                    if target_visible {
+                        if let Some(uri) = target_uri {
+                            tab.model.select_uri(&uri);
+                        }
+                    } else if !tab.model.visible_indices.is_empty() {
+                        tab.model.select_single(0);
+                    } else {
+                        tab.model.clear_selection();
+                    }
+                    tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                } else if let Some(uri) = target_uri {
+                    tab.model.select_uri(&uri);
                 } else {
-                    model.clamp_selection();
-                }
-                if !model.filter.query.is_empty()
-                    && model.selected_row.is_none()
-                    && !model.visible_indices.is_empty()
-                {
-                    model.select_single(0);
+                    tab.model.clamp_selection();
                 }
                 cx.notify();
             });
@@ -1999,6 +2039,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
         if self.fuzzy_finder.is_some() {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
@@ -2149,7 +2192,8 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        if self.git_panel.branch_picker_open {
+        let git_panel_active = self.git_panel_visible && self.git_snapshot.is_some();
+        if git_panel_active && self.git_panel.branch_picker_open {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
             match key {
@@ -2183,7 +2227,7 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        if self.git_panel.editing_commit {
+        if git_panel_active && self.git_panel.editing_commit {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
             match key {
@@ -2650,13 +2694,14 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.git_panel.branch_picker_open {
+        let git_panel_active = self.git_panel_visible && self.git_snapshot.is_some();
+        if git_panel_active && self.git_panel.branch_picker_open {
             self.git_panel.branch_picker_open = false;
             self.git_panel.branch_query.clear();
             cx.notify();
             return;
         }
-        if self.git_panel.editing_commit {
+        if git_panel_active && self.git_panel.editing_commit {
             self.git_panel.editing_commit = false;
             cx.notify();
             return;
@@ -2679,6 +2724,16 @@ impl WorkspaceView {
             cx.notify();
         } else if self.active_conflict.is_some() {
             self.answer_conflict(ConflictResolution::CancelAll, false, cx);
+        } else if matches!(self.input_mode, InputMode::Filter { .. }) {
+            self.input_mode = InputMode::None;
+            self.pane_state_mut(self.active_pane)
+                .tab_mut()
+                .model
+                .filter
+                .query
+                .clear();
+            self.schedule_sort(self.active_pane, None, cx);
+            cx.notify();
         } else if self.input_mode.is_active() {
             self.input_mode = InputMode::None;
             cx.notify();
@@ -2981,7 +3036,8 @@ impl WorkspaceView {
                         .hover(|s| s.bg(t.bg_hover))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _ev, _w, cx| {
+                            cx.listener(|this, _ev, window, cx| {
+                                window.focus(&this.focus_handle, cx);
                                 this.input_mode = InputMode::None;
                                 let p = this.active_pane;
                                 this.pane_state_mut(p).tab_mut().model.filter.query.clear();
@@ -3028,7 +3084,8 @@ impl WorkspaceView {
                         })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _ev, _window, cx| {
+                            cx.listener(move |this, _ev, window, cx| {
+                                window.focus(&this.focus_handle, cx);
                                 let p = this.active_pane;
                                 this.navigate_pane(p, target_uri.clone(), true, cx);
                                 cx.stop_propagation();
@@ -3187,7 +3244,8 @@ impl WorkspaceView {
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        window.focus(&this.focus_handle, cx);
                         this.menu_open = false;
                         if !matches!(
                             this.input_mode,
@@ -4174,9 +4232,11 @@ impl Render for WorkspaceView {
         };
         let zoom = self.grid_zoom();
         self.last_grid_cols = (pane_w / zoom.tile_min_w).floor().clamp(2.0, 12.0) as usize;
+        let git_input_active = self.git_panel_visible
+            && self.git_snapshot.is_some()
+            && (self.git_panel.branch_picker_open || self.git_panel.editing_commit);
         let inner_context = if self.input_mode.is_active()
-            || self.git_panel.branch_picker_open
-            || self.git_panel.editing_commit
+            || git_input_active
             || self.auth_modal.is_some()
             || self.fuzzy_finder.is_some()
             || self.command_palette.is_some()
@@ -4266,54 +4326,10 @@ impl Render for WorkspaceView {
                         ])
                     })
             })
-            .key_context("ScribaWorkspace")
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
-                this.update_marquee(ev, cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
-                    this.finish_marquee(cx);
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
-                    this.finish_marquee(cx);
-                }),
-            )
-            .on_key_down(cx.listener(Self::on_input_key_down))
-            .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_toggle_split))
-            .on_action(cx.listener(Self::on_toggle_sidebar))
-            .on_action(cx.listener(Self::on_toggle_preview))
-            .on_action(cx.listener(Self::on_toggle_git_panel))
-            .on_action(cx.listener(Self::on_open_fuzzy_finder))
-            .on_action(cx.listener(Self::on_open_command_palette))
-            .on_action(cx.listener(Self::on_focus_path_bar))
-            .on_action(cx.listener(Self::on_new_tab))
-            .on_action(cx.listener(Self::on_close_tab))
-            .on_action(cx.listener(Self::on_next_tab))
-            .on_action(cx.listener(Self::on_prev_tab))
-            .on_action(cx.listener(Self::on_refresh))
-            .on_action(cx.listener(Self::on_toggle_hidden))
-            .on_action(cx.listener(Self::on_go_back))
-            .on_action(cx.listener(Self::on_go_forward))
-            .on_action(cx.listener(Self::on_new_folder))
-            .on_action(cx.listener(Self::on_rename_selected))
-            .on_action(cx.listener(Self::on_cancel_mode))
-            .on_action(cx.listener(Self::on_sort_by_name))
-            .on_action(cx.listener(Self::on_sort_by_size))
-            .on_action(cx.listener(Self::on_sort_by_modified))
-            .on_action(cx.listener(Self::on_pin_bookmark))
-            .on_action(cx.listener(Self::on_set_view_list))
-            .on_action(cx.listener(Self::on_set_view_grid))
-            .on_action(cx.listener(Self::on_grid_zoom_in))
-            .on_action(cx.listener(Self::on_grid_zoom_out))
-            .on_action(cx.listener(Self::on_grid_zoom_reset))
             .child(self.render_header_bar(window, cx))
             .child(
                 div()
+                    .id("scriba-pane-host")
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -4362,6 +4378,51 @@ impl Render for WorkspaceView {
             .relative()
             .size_full()
             .bg(transparent_black())
+            .key_context("ScribaWorkspace")
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                this.update_marquee(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_marquee(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                    this.finish_marquee(cx);
+                }),
+            )
+            .on_key_down(cx.listener(Self::on_input_key_down))
+            .on_action(cx.listener(Self::on_quit))
+            .on_action(cx.listener(Self::on_toggle_split))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_preview))
+            .on_action(cx.listener(Self::on_toggle_git_panel))
+            .on_action(cx.listener(Self::on_open_fuzzy_finder))
+            .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_focus_path_bar))
+            .on_action(cx.listener(Self::on_new_tab))
+            .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_toggle_hidden))
+            .on_action(cx.listener(Self::on_go_back))
+            .on_action(cx.listener(Self::on_go_forward))
+            .on_action(cx.listener(Self::on_new_folder))
+            .on_action(cx.listener(Self::on_rename_selected))
+            .on_action(cx.listener(Self::on_cancel_mode))
+            .on_action(cx.listener(Self::on_sort_by_name))
+            .on_action(cx.listener(Self::on_sort_by_size))
+            .on_action(cx.listener(Self::on_sort_by_modified))
+            .on_action(cx.listener(Self::on_pin_bookmark))
+            .on_action(cx.listener(Self::on_set_view_list))
+            .on_action(cx.listener(Self::on_set_view_grid))
+            .on_action(cx.listener(Self::on_grid_zoom_in))
+            .on_action(cx.listener(Self::on_grid_zoom_out))
+            .on_action(cx.listener(Self::on_grid_zoom_reset))
             .when_some(client_tiling, |el, tiling| {
                 let pad = px(WINDOW_SHADOW_PX);
                 el.when(!tiling.top, |el| el.pt(pad))

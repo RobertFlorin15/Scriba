@@ -235,7 +235,8 @@ fn sidebar_row(
             el.text_color(t.text_secondary)
                 .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
         })
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
+        .on_click(cx.listener(move |this, _ev, window, cx| {
+            window.focus(&this.focus_handle, cx);
             let pane = this.active_pane;
             this.navigate_pane(pane, uri.clone(), true, cx);
         }))

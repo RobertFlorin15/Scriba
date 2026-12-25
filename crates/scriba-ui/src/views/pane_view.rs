@@ -197,8 +197,9 @@ pub fn render_pane(
         })
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                let cleared = this.clear_path_edit();
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                let cleared = this.dismiss_transient_inputs();
                 let pane_changed = this.active_pane != pane_id;
                 if pane_changed {
                     this.active_pane = pane_id;
@@ -432,8 +433,9 @@ fn render_list(
                         .when(!is_selected, |el| el.hover(|s| s.bg(t.bg_hover)))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                this.clear_path_edit();
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.dismiss_transient_inputs();
                                 this.active_pane = pane_id;
                                 {
                                     let model = &mut this.pane_state_mut(pane_id).tab_mut().model;
@@ -651,8 +653,9 @@ fn render_grid(
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                    this.clear_path_edit();
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    window.focus(&this.focus_handle, cx);
+                                    this.dismiss_transient_inputs();
                                     this.active_pane = pane_id;
                                     {
                                         let model =
