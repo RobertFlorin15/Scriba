@@ -145,7 +145,33 @@ impl DirModel {
         if let Some(row) = found {
             self.select_single(row);
         } else {
-            self.clamp_selection();
+            self.clear_selection();
+        }
+    }
+
+    /// Remaps multi-selection by URI after a re-sort or same-directory reload,
+    /// clearing selection completely if none of the URIs remain visible.
+    pub fn select_uris(&mut self, uris: &[ScribaUri], primary: Option<&ScribaUri>) {
+        let wanted: HashSet<&ScribaUri> = uris.iter().collect();
+        let mut matched = HashSet::new();
+        let mut primary_row = None;
+
+        for (row, &entry_ix) in self.visible_indices.iter().enumerate() {
+            if let Some(entry) = self.entries.get(entry_ix)
+                && wanted.contains(&entry.uri)
+            {
+                matched.insert(row);
+                if primary == Some(&entry.uri) {
+                    primary_row = Some(row);
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            self.clear_selection();
+        } else {
+            let primary_row = primary_row.or_else(|| matched.iter().min().copied());
+            self.set_selection(matched, primary_row);
         }
     }
 
@@ -176,5 +202,97 @@ impl DirModel {
                 SortField::Name | SortField::Kind => SortDirection::Ascending,
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use scriba_core::{FileKind, ScribaUri, VfsEntry};
+
+    use super::DirModel;
+
+    fn make_entry(path: &str, name: &str) -> VfsEntry {
+        VfsEntry {
+            uri: ScribaUri::from_local_path(Path::new(path)),
+            name: name.to_string(),
+            display_name: None,
+            kind: FileKind::File,
+            size: 0,
+            modified: None,
+            accessed: None,
+            created: None,
+            mime_type: None,
+            icon_name: None,
+            is_hidden: false,
+            is_readable: true,
+            is_writable: true,
+            unix_mode: None,
+            symlink_target: None,
+            trash_orig_path: None,
+            trash_deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn clear_selection_prevents_stale_indices_across_directory_change() {
+        let mut model = DirModel {
+            entries: Arc::new(vec![
+                make_entry("/home/user/Downloads/a.txt", "a.txt"),
+                make_entry("/home/user/Downloads/b.txt", "b.txt"),
+                make_entry("/home/user/Downloads/c.txt", "c.txt"),
+            ]),
+            visible_indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        model.select_single(0);
+        model.toggle_row(2);
+        assert!(model.has_selection());
+        assert_eq!(model.selected_rows.len(), 2);
+
+        model.clear_selection();
+        model.entries = Arc::new(vec![
+            make_entry("/home/user/Documents/x.pdf", "x.pdf"),
+            make_entry("/home/user/Documents/y.pdf", "y.pdf"),
+            make_entry("/home/user/Documents/z.pdf", "z.pdf"),
+        ]);
+        model.visible_indices = vec![0, 1, 2];
+        model.clamp_selection();
+
+        assert!(!model.has_selection());
+        assert!(model.selected_row.is_none());
+        assert!(model.selected_rows.is_empty());
+    }
+
+    #[test]
+    fn select_uris_remaps_multi_selection_and_clears_missing() {
+        let u1 = ScribaUri::from_local_path(Path::new("/home/user/Downloads/a.txt"));
+        let u2 = ScribaUri::from_local_path(Path::new("/home/user/Downloads/b.txt"));
+        let u3 = ScribaUri::from_local_path(Path::new("/home/user/Downloads/c.txt"));
+        let other = ScribaUri::from_local_path(Path::new("/home/user/Documents/x.pdf"));
+
+        let mut model = DirModel {
+            entries: Arc::new(vec![
+                make_entry("/home/user/Downloads/a.txt", "a.txt"),
+                make_entry("/home/user/Downloads/b.txt", "b.txt"),
+                make_entry("/home/user/Downloads/c.txt", "c.txt"),
+            ]),
+            visible_indices: vec![2, 1, 0],
+            ..Default::default()
+        };
+
+        model.select_uris(&[u1.clone(), u3.clone()], Some(&u3));
+        assert!(model.is_selected(0));
+        assert!(!model.is_selected(1));
+        assert!(model.is_selected(2));
+        assert_eq!(model.selected_row, Some(0));
+
+        model.select_uris(&[other], None);
+        assert!(!model.has_selection());
+        assert!(model.selected_row.is_none());
+        assert!(model.selected_rows.is_empty());
+        assert!(!model.selected_uris().contains(&u2));
     }
 }

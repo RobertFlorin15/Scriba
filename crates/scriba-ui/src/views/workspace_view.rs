@@ -1882,18 +1882,19 @@ impl WorkspaceView {
         push_history: bool,
         cx: &mut Context<Self>,
     ) {
+        let dir_changed = self.pane_state(pane_id).tab().uri != uri;
         self.marquee = None;
-        if push_history || self.pane_state(pane_id).tab().uri != uri {
+        if push_history || dir_changed {
             self.dismiss_transient_inputs();
             self.input_mode = InputMode::None;
         }
         self.thumbnail_epoch = self.thumbnail_epoch.wrapping_add(1);
-        let prev_selected = {
+        let (prev_selected, prev_selected_uris) = {
             let tab = self.pane_state(pane_id).tab();
-            if tab.uri == uri {
-                tab.model.selected_uri()
+            if !dir_changed {
+                (tab.model.selected_uri(), tab.model.selected_uris())
             } else {
-                None
+                (None, Vec::new())
             }
         };
 
@@ -1901,14 +1902,20 @@ impl WorkspaceView {
             let pane = self.pane_state_mut(pane_id);
             let next_gen = pane.next_load_gen();
             let tab = pane.tab_mut();
-            if push_history && tab.uri != uri {
-                let prev = std::mem::replace(&mut tab.uri, uri.clone());
-                tab.back_stack.push(prev);
-                tab.forward_stack.clear();
+            if dir_changed {
+                if push_history {
+                    let prev = std::mem::replace(&mut tab.uri, uri.clone());
+                    tab.back_stack.push(prev);
+                    tab.forward_stack.clear();
+                } else {
+                    tab.uri = uri.clone();
+                }
                 tab.model.filter.query.clear();
+                tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
             } else {
                 tab.uri = uri.clone();
             }
+            tab.model.clear_selection();
             tab.model.entries = Arc::new(Vec::new());
             tab.model.visible_indices.clear();
             tab.model.loading = true;
@@ -1931,7 +1938,12 @@ impl WorkspaceView {
                                 return;
                             }
                             pane.tab_mut().model.entries = snapshot;
-                            view.schedule_sort(pane_id, prev_selected.clone(), cx);
+                            view.schedule_sort_preserving(
+                                pane_id,
+                                prev_selected_uris.clone(),
+                                prev_selected.clone(),
+                                cx,
+                            );
                             cx.notify();
                         });
                         if ok.is_err() {
@@ -1959,7 +1971,12 @@ impl WorkspaceView {
                     return;
                 }
                 pane.tab_mut().model.loading = false;
-                view.schedule_sort(pane_id, prev_selected.clone(), cx);
+                view.schedule_sort_preserving(
+                    pane_id,
+                    prev_selected_uris.clone(),
+                    prev_selected.clone(),
+                    cx,
+                );
                 cx.notify();
             });
         });
@@ -1990,6 +2007,9 @@ impl WorkspaceView {
         pane.load_task = Some(load_task);
         pane.watch_task = Some(watch_task);
         if pane_id == self.active_pane {
+            if dir_changed {
+                self.refresh_preview(cx);
+            }
             self.refresh_git_state(cx);
             self.refresh_github_repo_meta(cx);
         }
@@ -2001,6 +2021,16 @@ impl WorkspaceView {
         &mut self,
         pane_id: PaneId,
         preserve_uri: Option<ScribaUri>,
+        cx: &mut Context<Self>,
+    ) {
+        self.schedule_sort_preserving(pane_id, Vec::new(), preserve_uri, cx);
+    }
+
+    fn schedule_sort_preserving(
+        &mut self,
+        pane_id: PaneId,
+        preserve_uris: Vec<ScribaUri>,
+        preserve_primary: Option<ScribaUri>,
         cx: &mut Context<Self>,
     ) {
         let (sort_gen, entries, sort, filter) = {
@@ -2026,11 +2056,12 @@ impl WorkspaceView {
                     return;
                 }
                 let tab = pane.tab_mut();
-                let target_uri = preserve_uri.clone().or_else(|| tab.model.selected_uri());
+                let existing_primary = tab.model.selected_uri();
+                let existing_uris = tab.model.selected_uris();
                 tab.model.visible_indices = indices;
                 let filtering = !tab.model.filter.query.is_empty();
                 if filtering {
-                    let preserved_visible = preserve_uri.as_ref().is_some_and(|uri| {
+                    let preserved_visible = preserve_primary.as_ref().is_some_and(|uri| {
                         tab.model.visible_indices.iter().any(|&ix| {
                             tab.model
                                 .entries
@@ -2039,7 +2070,7 @@ impl WorkspaceView {
                         })
                     });
                     if preserved_visible {
-                        if let Some(uri) = preserve_uri {
+                        if let Some(uri) = preserve_primary {
                             tab.model.select_uri(&uri);
                         }
                     } else if !tab.model.visible_indices.is_empty() {
@@ -2048,10 +2079,16 @@ impl WorkspaceView {
                         tab.model.clear_selection();
                     }
                     tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-                } else if let Some(uri) = target_uri {
+                } else if !preserve_uris.is_empty() {
+                    tab.model
+                        .select_uris(&preserve_uris, preserve_primary.as_ref());
+                } else if let Some(uri) = preserve_primary {
                     tab.model.select_uri(&uri);
+                } else if !existing_uris.is_empty() {
+                    tab.model
+                        .select_uris(&existing_uris, existing_primary.as_ref());
                 } else {
-                    tab.model.clamp_selection();
+                    tab.model.clear_selection();
                 }
                 cx.notify();
             });
