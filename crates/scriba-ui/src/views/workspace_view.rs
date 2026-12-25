@@ -12,11 +12,12 @@ use gpui::{
     prelude::FluentBuilder, px, transparent_black,
 };
 use scriba_core::{
-    AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, CloudAccountStatus,
-    ConflictRequest, ConflictResolution, DesktopApp, DriveStorageQuota, FileClipboardPayload,
-    FileManagerCommand, FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress,
-    OpState, PortalAppearance, PortalThemePreference, ScribaUri, SortField, ThumbnailSize,
-    UserDirs, VfsEntry, VolumeInfo, compute_search_indices, is_archive_filename,
+    ArchiveFormat, AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction,
+    CloudAccountStatus, ConflictRequest, ConflictResolution, DesktopApp, DriveStorageQuota,
+    FileClipboardPayload, FileKind, FileManagerCommand, FileOperation, GitHubRepoSummary,
+    GitRepoSnapshot, OpId, OpProgress, OpState, PortalAppearance, PortalThemePreference, ScribaUri,
+    SortField, ThumbnailSize, UserDirs, VfsEntry, VolumeInfo, compute_search_indices,
+    is_archive_filename,
 };
 
 use crate::AppServices;
@@ -29,14 +30,15 @@ use crate::icons::{
     render_mono_svg, render_scriba_logo,
 };
 use crate::keymap::{
-    CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
-    FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, GridZoomIn, GridZoomOut,
-    GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveLeft, MoveRight, MoveUp, NewFolder, NewTab,
-    NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenSelected, OpenWithModal, PageDown, PageUp,
-    PasteHere, PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown,
-    SelectLeft, SelectRight, SelectUp, SetViewGraph, SetViewGrid, SetViewList, SortByModified,
-    SortByName, SortBySize, StartFilter, ToggleGitPanel, ToggleHidden, TogglePreview, ToggleSelect,
-    ToggleSidebar, ToggleSplitPane, TrashSelected,
+    CancelMode, CloseTab, CompressTarGz, CompressZip, CopySelected, CutSelected, DeletePermanent,
+    ExtractSelected, FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, GridZoomIn,
+    GridZoomOut, GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveLeft, MoveRight, MoveUp,
+    NewFile, NewFolder, NewTab, NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenInTerminal,
+    OpenProperties, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere, PinBookmark, PrevTab,
+    Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
+    SetViewGraph, SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter,
+    ToggleGitPanel, ToggleHidden, TogglePreview, ToggleSelect, ToggleSidebar, ToggleSplitPane,
+    TrashSelected,
 };
 use crate::state::{
     DEFAULT_GRID_ZOOM_LEVEL, GRID_ZOOM_LEVELS, GridZoomMetrics, InputMode, PaneId, PaneState,
@@ -50,9 +52,10 @@ use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_fi
 use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel, simple_tooltip};
 use crate::views::graph_view::{GraphDragMode, build_fallback_snapshot, build_graph_layout};
 use crate::views::ops_ui::{
-    render_auth_modal, render_clone_modal, render_conflict_modal, render_gdrive_login_modal,
-    render_github_login_modal,
-    render_name_dialog, render_open_with_modal, render_ops_drawer, render_toast,
+    ContextMenuState, ContextMenuTarget, PropertiesModalState, render_auth_modal,
+    render_clone_modal, render_conflict_modal, render_context_menu, render_gdrive_login_modal,
+    render_github_login_modal, render_name_dialog, render_open_with_modal, render_ops_drawer,
+    render_properties_modal, render_toast, toggle_permission_bit,
 };
 use crate::views::pane_view::{compute_marquee_hits, render_pane};
 use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
@@ -205,6 +208,9 @@ pub struct WorkspaceView {
     pub gdrive_goa_email: Option<String>,
     pub gdrive_quota: Option<DriveStorageQuota>,
     pub gdrive_login_modal: Option<GDriveLoginModalState>,
+    pub context_menu: Option<ContextMenuState>,
+    pub properties_modal: Option<PropertiesModalState>,
+    pub properties_gen: u64,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -472,6 +478,9 @@ impl WorkspaceView {
             gdrive_goa_email: None,
             gdrive_quota: None,
             gdrive_login_modal: None,
+            context_menu: None,
+            properties_modal: None,
+            properties_gen: 0,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -815,6 +824,11 @@ impl WorkspaceView {
             PaletteCommandId::NewTab => self.on_new_tab(&NewTab, w, cx),
             PaletteCommandId::CloseTab => self.on_close_tab(&CloseTab, w, cx),
             PaletteCommandId::NewFolder => self.on_new_folder(&NewFolder, w, cx),
+            PaletteCommandId::NewFile => self.on_new_file(&NewFile, w, cx),
+            PaletteCommandId::OpenInTerminal => self.on_open_in_terminal(&OpenInTerminal, w, cx),
+            PaletteCommandId::CompressZip => self.on_compress_zip(&CompressZip, w, cx),
+            PaletteCommandId::CompressTarGz => self.on_compress_tar_gz(&CompressTarGz, w, cx),
+            PaletteCommandId::OpenProperties => self.on_open_properties(&OpenProperties, w, cx),
             PaletteCommandId::Rename => self.on_rename_selected(&RenameSelected, w, cx),
             PaletteCommandId::Copy => self.on_copy_selected(&CopySelected, w, cx),
             PaletteCommandId::Cut => self.on_cut_selected(&CutSelected, w, cx),
@@ -934,6 +948,10 @@ impl WorkspaceView {
         }
         if self.github_account_menu_open {
             self.github_account_menu_open = false;
+            changed = true;
+        }
+        if self.context_menu.is_some() {
+            self.context_menu = None;
             changed = true;
         }
         changed
@@ -2703,6 +2721,10 @@ impl WorkspaceView {
 
     pub fn toggle_bookmark_current(&mut self, cx: &mut Context<Self>) {
         let uri = self.active_pane_state().tab().uri.clone();
+        self.toggle_bookmark_uri(uri, cx);
+    }
+
+    pub fn toggle_bookmark_uri(&mut self, uri: ScribaUri, cx: &mut Context<Self>) {
         if let Some(pos) = self.bookmarks.iter().position(|b| b.uri == uri) {
             self.bookmarks.remove(pos);
             self.status_message = Some("Removed bookmark".into());
@@ -2713,6 +2735,439 @@ impl WorkspaceView {
         }
         let _ = self.services.interop.save_bookmarks(&self.bookmarks);
         cx.notify();
+    }
+
+    pub fn extract_archive_entry_public(&mut self, entry: &VfsEntry, cx: &mut Context<Self>) {
+        self.extract_archive_entry(entry, cx);
+    }
+
+    pub fn open_with_selected_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.on_open_with_modal(&OpenWithModal, w, cx);
+    }
+
+    pub fn copy_selected_entries(&mut self, cx: &mut Context<Self>) {
+        self.write_clipboard(ClipboardAction::Copy, cx);
+    }
+
+    pub fn cut_selected_entries(&mut self, cx: &mut Context<Self>) {
+        self.write_clipboard(ClipboardAction::Cut, cx);
+    }
+
+    pub fn paste_into_active(&mut self, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let dest = self.pane_state(pane_id).tab().uri.clone();
+        if dest.scheme() == "gdrive" {
+            let interop = self.services.interop.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let Ok(Some(payload)) = interop.read_file_clipboard().await else {
+                    return;
+                };
+                let sources: Vec<PathBuf> = payload
+                    .uris
+                    .iter()
+                    .filter_map(ScribaUri::to_local_path)
+                    .collect();
+                if sources.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |view, cx| {
+                    view.upload_local_paths_to_gdrive(pane_id, sources, dest.clone(), cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        if !dest.is_local_file() {
+            return;
+        }
+        let interop = self.services.interop.clone();
+        let ops = self.services.ops.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(Some(payload)) = interop.read_file_clipboard().await else {
+                return;
+            };
+            if payload.uris.is_empty() {
+                return;
+            }
+            let op = match payload.action {
+                ClipboardAction::Copy => FileOperation::Copy {
+                    sources: payload.uris,
+                    destination_dir: dest,
+                },
+                ClipboardAction::Cut => FileOperation::Move {
+                    sources: payload.uris,
+                    destination_dir: dest,
+                },
+            };
+            ops.enqueue(op);
+            let _ = this.update(cx, |view, cx| {
+                if payload.action == ClipboardAction::Cut {
+                    view.cut_uris.clear();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trash_selected_entries(&mut self, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        if self.pane_state(pane_id).tab().uri.scheme() == "gdrive" {
+            let uris = self.pane_state(pane_id).tab().model.selected_uris();
+            if uris.is_empty() {
+                return;
+            }
+            let count = uris.len();
+            self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
+            cx.notify();
+            let gd = self.services.gdrive.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = gd.trash_items(&uris).await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(()) => {
+                        view.show_toast(
+                            format!("Moved {count} item(s) to Drive Trash"),
+                            false,
+                            None,
+                            Duration::from_secs(3),
+                            cx,
+                        );
+                        view.refresh_pane(pane_id, cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Drive trash failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        let uris = self.pane_state(pane_id).tab().model.selected_uris();
+        if uris.is_empty() {
+            return;
+        }
+        let count = uris.len();
+        let single_name = (count == 1).then(|| uris[0].file_name()).flatten();
+        self.status_message = None;
+        self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
+        self.services.ops.enqueue(FileOperation::Trash { targets: uris });
+        let msg = match single_name {
+            Some(name) => format!("Moved “{name}” to Trash"),
+            None => format!("Moved {count} items to Trash"),
+        };
+        self.show_toast(msg, false, None, Duration::from_secs(4), cx);
+    }
+
+    pub fn delete_permanent_entries(&mut self, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let uris = self.pane_state(pane_id).tab().model.selected_uris();
+        if uris.is_empty() {
+            return;
+        }
+        let count = uris.len();
+        let single_name = (count == 1).then(|| uris[0].file_name()).flatten();
+        self.status_message = None;
+        self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
+        self.services
+            .ops
+            .enqueue(FileOperation::DeletePermanent { targets: uris });
+        let msg = match single_name {
+            Some(name) => format!("Deleted “{name}” permanently"),
+            None => format!("Deleted {count} items permanently"),
+        };
+        self.show_toast(msg, true, None, Duration::from_secs(4), cx);
+    }
+
+    pub fn toggle_hidden_active(&mut self, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let hidden = {
+            let model = &mut self.pane_state_mut(pane_id).tab_mut().model;
+            model.filter.show_hidden = !model.filter.show_hidden;
+            model.filter.show_hidden
+        };
+        self.status_message = Some(if hidden {
+            "Showing hidden files".into()
+        } else {
+            "Hiding dotfiles".into()
+        });
+        let q = self.pane_state(pane_id).tab().model.filter.query.clone();
+        if !q.trim().is_empty() {
+            self.update_filter_query(pane_id, q, cx);
+        } else {
+            self.schedule_sort(pane_id, None, cx);
+        }
+        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
+            self.refresh_graph_for_pane(pane_id, cx);
+        }
+    }
+
+    pub fn open_item_context_menu(
+        &mut self,
+        pane_id: PaneId,
+        row_ix: usize,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_inputs();
+        self.active_pane = pane_id;
+        let (entry, multi_count) = {
+            let model = &mut self.pane_state_mut(pane_id).tab_mut().model;
+            if !model.is_selected(row_ix) {
+                model.select_single(row_ix);
+            }
+            let Some(e) = model.entry_at(row_ix).cloned() else {
+                return;
+            };
+            (e, model.selected_rows.len())
+        };
+        self.context_menu = Some(ContextMenuState {
+            position,
+            target: ContextMenuTarget::Item {
+                pane_id,
+                entry: Box::new(entry),
+                multi_count,
+            },
+        });
+        cx.notify();
+    }
+
+    pub fn open_item_entry_context_menu(
+        &mut self,
+        pane_id: PaneId,
+        entry: VfsEntry,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_inputs();
+        self.active_pane = pane_id;
+        self.context_menu = Some(ContextMenuState {
+            position,
+            target: ContextMenuTarget::Item {
+                pane_id,
+                entry: Box::new(entry),
+                multi_count: 1,
+            },
+        });
+        cx.notify();
+    }
+
+    pub fn open_background_context_menu(
+        &mut self,
+        pane_id: PaneId,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_inputs();
+        self.active_pane = pane_id;
+        let dir_uri = self.pane_state(pane_id).tab().uri.clone();
+        self.context_menu = Some(ContextMenuState {
+            position,
+            target: ContextMenuTarget::Background { pane_id, dir_uri },
+        });
+        cx.notify();
+    }
+
+    pub fn copy_path_to_clipboard(&mut self, uri: &ScribaUri, cx: &mut Context<Self>) {
+        let text = uri
+            .to_local_path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| uri.to_string());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+        self.show_toast(
+            format!("Copied path: {text}"),
+            false,
+            None,
+            Duration::from_secs(3),
+            cx,
+        );
+    }
+
+    pub fn open_in_terminal(&mut self, dir_uri: ScribaUri, cx: &mut Context<Self>) {
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = interop.open_in_terminal(&dir_uri).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Err(err) = res {
+                    view.show_toast(
+                        format!("Open in terminal failed: {err}"),
+                        true,
+                        None,
+                        Duration::from_secs(4),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn compress_selected(&mut self, format: ArchiveFormat, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let uris = self.pane_state(pane_id).tab().model.selected_uris();
+        if uris.is_empty() {
+            return;
+        }
+        if uris.iter().any(|u| !u.is_local_file()) {
+            self.show_toast(
+                "Only local files can be compressed",
+                true,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            return;
+        }
+        let dest_dir = self.pane_state(pane_id).tab().uri.clone();
+        let stem = if uris.len() == 1 {
+            uris[0].file_name().unwrap_or_else(|| "archive".into())
+        } else {
+            dest_dir.file_name().unwrap_or_else(|| "archive".into())
+        };
+        let archive_name = format!("{stem}{}", format.extension());
+        let archive_path = dest_dir.join(&archive_name);
+        self.services.ops.enqueue(FileOperation::Compress {
+            sources: uris,
+            archive_path,
+            format,
+        });
+        self.show_toast(
+            format!("Compressing to {archive_name}…"),
+            false,
+            None,
+            Duration::from_secs(3),
+            cx,
+        );
+    }
+
+    pub fn open_properties_for_entry(&mut self, entry: VfsEntry, cx: &mut Context<Self>) {
+        self.properties_gen = self.properties_gen.wrapping_add(1);
+        let gen_id = self.properties_gen;
+        let uri = entry.uri.clone();
+        let is_dir = entry.is_dir_like();
+        let unix_mode = entry.unix_mode;
+        self.properties_modal = Some(PropertiesModalState {
+            entry,
+            mime: None,
+            stats: None,
+            stats_loading: is_dir && uri.is_local_file(),
+            unix_mode,
+            error: None,
+        });
+        cx.notify();
+
+        let interop = self.services.interop.clone();
+        let vfs = self.services.vfs.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mime = interop.detect_mime(&uri).await.ok();
+            let stats = if is_dir && uri.is_local_file() {
+                vfs.dir_stats(&uri).await.ok()
+            } else {
+                None
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.properties_gen == gen_id
+                    && let Some(modal) = &mut view.properties_modal
+                {
+                    modal.mime = mime;
+                    modal.stats = stats;
+                    modal.stats_loading = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_properties_for_uri(&mut self, uri: ScribaUri, cx: &mut Context<Self>) {
+        let vfs = self.services.vfs.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let entry = vfs.stat(&uri).await.unwrap_or_else(|_| VfsEntry {
+                uri: uri.clone(),
+                name: uri.file_name().unwrap_or_else(|| uri.display_path()),
+                display_name: None,
+                kind: FileKind::Directory,
+                size: 0,
+                modified: None,
+                accessed: None,
+                created: None,
+                mime_type: None,
+                icon_name: None,
+                is_hidden: false,
+                is_readable: true,
+                is_writable: false,
+                unix_mode: None,
+                symlink_target: None,
+                trash_orig_path: None,
+                trash_deleted_at: None,
+            });
+            let _ = this.update(cx, |view, cx| {
+                view.open_properties_for_entry(entry, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn update_properties_permission_bit(&mut self, bit: u32, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.properties_modal else {
+            return;
+        };
+        let Some(cur_mode) = modal.unix_mode else {
+            return;
+        };
+        let next_mode = toggle_permission_bit(cur_mode, bit);
+        let uri = modal.entry.uri.clone();
+        self.apply_properties_mode(uri, next_mode, cx);
+    }
+
+    pub fn toggle_properties_executable(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = &self.properties_modal else {
+            return;
+        };
+        let Some(cur_mode) = modal.unix_mode else {
+            return;
+        };
+        let next_mode = if (cur_mode & 0o111) != 0 {
+            cur_mode & !0o111
+        } else {
+            cur_mode | 0o111
+        };
+        let uri = modal.entry.uri.clone();
+        self.apply_properties_mode(uri, next_mode, cx);
+    }
+
+    fn apply_properties_mode(&mut self, uri: ScribaUri, next_mode: u32, cx: &mut Context<Self>) {
+        let vfs = self.services.vfs.clone();
+        let pane_id = self.active_pane;
+        let gen_id = self.properties_gen;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = vfs.set_permissions(&uri, next_mode & 0o7777).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.properties_gen != gen_id {
+                    return;
+                }
+                if let Some(modal) = &mut view.properties_modal {
+                    match res {
+                        Ok(()) => {
+                            modal.unix_mode = Some(next_mode);
+                            modal.entry.unix_mode = Some(next_mode);
+                            modal.error = None;
+                            view.refresh_pane(pane_id, cx);
+                        }
+                        Err(err) => {
+                            modal.error = Some(format!("chmod failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn extract_archive_entry(&mut self, entry: &VfsEntry, cx: &mut Context<Self>) {
@@ -3205,6 +3660,20 @@ impl WorkspaceView {
                     return;
                 }
             }
+            InputMode::NewFile { buffer } => {
+                let name = buffer.trim();
+                let duplicate = self
+                    .active_pane_state()
+                    .tab()
+                    .model
+                    .entries
+                    .iter()
+                    .any(|e| e.name == name);
+                if name.is_empty() || name.contains('/') || duplicate {
+                    cx.notify();
+                    return;
+                }
+            }
             InputMode::Rename { target, buffer } => {
                 let name = buffer.trim();
                 let unchanged = target.file_name().as_deref() == Some(name);
@@ -3249,11 +3718,40 @@ impl WorkspaceView {
                     let _ = this.update(cx, |view, cx| {
                         match res {
                             Ok(()) => {
+                                view.pane_state_mut(pane_id).pending_highlight_uri =
+                                    Some(target.clone());
                                 view.status_message = Some(format!("Created folder '{name}'"));
                                 view.refresh_pane(pane_id, cx);
                             }
                             Err(err) => {
                                 view.status_message = Some(format!("Create folder failed: {err}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            InputMode::NewFile { buffer } => {
+                let name = buffer.trim().to_string();
+                if name.is_empty() {
+                    cx.notify();
+                    return;
+                }
+                let target = self.pane_state(pane_id).tab().uri.join(&name);
+                let vfs = self.services.vfs.clone();
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let res = vfs.create_file(&target).await;
+                    let _ = this.update(cx, |view, cx| {
+                        match res {
+                            Ok(()) => {
+                                view.pane_state_mut(pane_id).pending_highlight_uri =
+                                    Some(target.clone());
+                                view.status_message = Some(format!("Created file '{name}'"));
+                                view.refresh_pane(pane_id, cx);
+                            }
+                            Err(err) => {
+                                view.status_message = Some(format!("Create file failed: {err}"));
                             }
                         }
                         cx.notify();
@@ -4152,6 +4650,14 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.properties_modal.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.gdrive_login_modal.is_some() {
             self.close_gdrive_login_modal(cx);
             return;
@@ -4257,6 +4763,36 @@ impl WorkspaceView {
             buffer: String::new(),
         };
         cx.notify();
+    }
+
+    fn on_new_file(&mut self, _: &NewFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.input_mode = InputMode::NewFile {
+            buffer: String::new(),
+        };
+        cx.notify();
+    }
+
+    fn on_open_in_terminal(&mut self, _: &OpenInTerminal, _: &mut Window, cx: &mut Context<Self>) {
+        let dir_uri = self.active_pane_state().tab().uri.clone();
+        self.open_in_terminal(dir_uri, cx);
+    }
+
+    fn on_compress_zip(&mut self, _: &CompressZip, _: &mut Window, cx: &mut Context<Self>) {
+        self.compress_selected(ArchiveFormat::Zip, cx);
+    }
+
+    fn on_compress_tar_gz(&mut self, _: &CompressTarGz, _: &mut Window, cx: &mut Context<Self>) {
+        self.compress_selected(ArchiveFormat::TarGz, cx);
+    }
+
+    fn on_open_properties(&mut self, _: &OpenProperties, _: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.active_pane_state().tab();
+        if let Some(entry) = tab.model.selected_entry().cloned() {
+            self.open_properties_for_entry(entry, cx);
+        } else {
+            let uri = tab.uri.clone();
+            self.open_properties_for_uri(uri, cx);
+        }
     }
 
     fn on_rename_selected(&mut self, _: &RenameSelected, _: &mut Window, cx: &mut Context<Self>) {
@@ -6439,6 +6975,8 @@ impl Render for WorkspaceView {
         let github_clone_modal = render_clone_modal(self, cx);
         let gdrive_login_modal = render_gdrive_login_modal(self, cx);
         let name_dialog = render_name_dialog(self, cx);
+        let properties_modal = render_properties_modal(self, cx);
+        let context_menu_overlay = render_context_menu(self, window, cx);
         let fuzzy_overlay = render_fuzzy_finder(self, cx);
         let palette_overlay = render_command_palette(self, cx);
         let app_menu_overlay = self.render_app_menu(cx);
@@ -6508,6 +7046,7 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::on_page_down))
                     .on_action(cx.listener(Self::on_open_selected))
                     .on_action(cx.listener(Self::on_open_with_modal))
+                    .on_action(cx.listener(Self::on_open_properties))
                     .on_action(cx.listener(Self::on_go_parent))
                     .on_action(cx.listener(Self::on_start_filter))
                     .on_action(cx.listener(Self::on_focus_next_pane))
@@ -6528,10 +7067,12 @@ impl Render for WorkspaceView {
             .when_some(github_clone_modal, |el, m| el.child(m))
             .when_some(gdrive_login_modal, |el, m| el.child(m))
             .when_some(name_dialog, |el, m| el.child(m))
+            .when_some(properties_modal, |el, m| el.child(m))
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
             .when_some(app_menu_overlay, |el, m| el.child(m))
-            .when_some(github_account_menu, |el, m| el.child(m));
+            .when_some(github_account_menu, |el, m| el.child(m))
+            .when_some(context_menu_overlay, |el, m| el.child(m));
 
         div()
             .relative()
@@ -6574,6 +7115,10 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_go_back))
             .on_action(cx.listener(Self::on_go_forward))
             .on_action(cx.listener(Self::on_new_folder))
+            .on_action(cx.listener(Self::on_new_file))
+            .on_action(cx.listener(Self::on_open_in_terminal))
+            .on_action(cx.listener(Self::on_compress_zip))
+            .on_action(cx.listener(Self::on_compress_tar_gz))
             .on_action(cx.listener(Self::on_rename_selected))
             .on_action(cx.listener(Self::on_cancel_mode))
             .on_action(cx.listener(Self::on_sort_by_name))

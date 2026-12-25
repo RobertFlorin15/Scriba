@@ -107,6 +107,7 @@ pub enum InputMode {
     PathEdit { buffer: String },
     Filter { buffer: String },
     NewFolder { buffer: String },
+    NewFile { buffer: String },
     Rename { target: ScribaUri, buffer: String },
 }
 
@@ -121,6 +122,7 @@ impl InputMode {
             Self::PathEdit { buffer }
             | Self::Filter { buffer }
             | Self::NewFolder { buffer }
+            | Self::NewFile { buffer }
             | Self::Rename { buffer, .. } => Some(buffer),
         }
     }

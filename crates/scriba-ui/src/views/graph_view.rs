@@ -903,6 +903,27 @@ pub fn render_graph(
                 cx.stop_propagation();
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                let hit_entry = {
+                    let g = &this.pane_state(pane_id).tab().graph;
+                    g.last_bounds.get().and_then(|b| {
+                        let lx = f32::from(ev.position.x) - f32::from(b.origin.x);
+                        let ly = f32::from(ev.position.y) - f32::from(b.origin.y);
+                        let idx = g.hit_test(lx, ly, f32::from(b.size.width), f32::from(b.size.height))?;
+                        g.nodes.get(idx).map(|n| n.entry.clone())
+                    })
+                };
+                if let Some(entry) = hit_entry {
+                    this.open_item_entry_context_menu(pane_id, entry, ev.position, cx);
+                } else {
+                    this.open_background_context_menu(pane_id, ev.position, cx);
+                }
+                cx.stop_propagation();
+            }),
+        )
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
             this.on_graph_mouse_move(pane_id, ev, cx);
         }))

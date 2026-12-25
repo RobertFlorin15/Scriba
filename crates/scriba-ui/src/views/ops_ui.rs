@@ -1,14 +1,20 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Point, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    px,
 };
-use scriba_core::{ConflictResolution, OpState};
+use scriba_core::{
+    ArchiveFormat, ConflictResolution, DirStats, FileOperation, OpState, ScribaUri, VfsEntry,
+    is_archive_filename,
+};
 
-use crate::format::format_size;
+use crate::format::{format_modified, format_size, format_unix_mode};
 use crate::icons::{
-    ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GDRIVE_SVG, ICON_GITHUB_SVG, render_mono_svg,
+    ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GDRIVE_SVG, ICON_GITHUB_SVG,
+    render_entry_icon, render_mono_svg,
 };
-use crate::state::InputMode;
+use crate::state::{InputMode, PaneId};
+use crate::theme::Theme;
 use crate::views::workspace_view::{CloneScope, GDriveLoginField, WorkspaceView};
 
 /// Renders the bottom ops progress drawer when background file operations exist.
@@ -527,7 +533,7 @@ pub fn render_auth_modal(
     )
 }
 
-/// Renders a clean GNOME-style popup dialog for New Folder and Rename.
+/// Renders a clean GNOME-style popup dialog for New Folder, New File, and Rename.
 pub fn render_name_dialog(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
@@ -536,6 +542,13 @@ pub fn render_name_dialog(
         InputMode::NewFolder { buffer } => (
             "New Folder",
             "Folder Name",
+            "Create",
+            buffer.as_str(),
+            None,
+        ),
+        InputMode::NewFile { buffer } => (
+            "New File",
+            "File Name",
             "Create",
             buffer.as_str(),
             None,
@@ -1836,4 +1849,880 @@ pub fn render_gdrive_login_modal(
             )
             .into_any_element(),
     )
+}
+
+/// Target of a right-click context menu.
+#[derive(Clone, Debug)]
+pub enum ContextMenuTarget {
+    Item {
+        pane_id: PaneId,
+        entry: Box<VfsEntry>,
+        multi_count: usize,
+    },
+    Background {
+        pane_id: PaneId,
+        dir_uri: ScribaUri,
+    },
+}
+
+/// State of the active right-click context menu.
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub position: Point<Pixels>,
+    pub target: ContextMenuTarget,
+}
+
+/// State of the Properties modal dialog.
+#[derive(Clone, Debug)]
+pub struct PropertiesModalState {
+    pub entry: VfsEntry,
+    pub mime: Option<String>,
+    pub stats: Option<DirStats>,
+    pub stats_loading: bool,
+    pub unix_mode: Option<u32>,
+    pub error: Option<String>,
+}
+
+/// Clamps a floating context menu origin inside the viewport bounds.
+pub fn clamp_menu_origin(
+    pos: (f32, f32),
+    menu_size: (f32, f32),
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    let pad = 8.0;
+    let max_x = (viewport.0 - menu_size.0 - pad).max(pad);
+    let max_y = (viewport.1 - menu_size.1 - pad).max(pad);
+    (pos.0.clamp(pad, max_x), pos.1.clamp(pad, max_y))
+}
+
+/// Toggles a single POSIX permission bit while preserving file-type bits.
+pub fn toggle_permission_bit(mode: u32, bit: u32) -> u32 {
+    mode ^ (bit & 0o777)
+}
+
+fn ctx_menu_row(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    shortcut: &'static str,
+    danger: bool,
+    t: Theme,
+    mono: SharedString,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let label_str: SharedString = label.into();
+    div()
+        .id(id.into())
+        .h(px(28.0))
+        .px_2p5()
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(if danger { t.danger } else { t.text_primary })
+        .hover(move |s| {
+            s.bg(if danger {
+                gpui::rgba(0xe06c7522).into()
+            } else {
+                t.bg_hover
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(on_click)
+        .child(div().truncate().child(label_str))
+        .when(!shortcut.is_empty(), |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono)
+                    .text_size(px(10.5))
+                    .text_color(t.text_muted)
+                    .child(shortcut),
+            )
+        })
+        .into_any_element()
+}
+
+fn ctx_sep(t: Theme) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(1.0))
+        .my_1()
+        .bg(t.border)
+        .into_any_element()
+}
+
+/// Renders the right-click context menu clamped cleanly inside the window viewport.
+pub fn render_context_menu(
+    view: &WorkspaceView,
+    window: &Window,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let menu = view.context_menu.as_ref()?;
+    let t = view.theme;
+    let mono = view.services.mono_font.clone();
+    let vp = window.viewport_size();
+    let mut rows: Vec<AnyElement> = Vec::new();
+
+    match &menu.target {
+        ContextMenuTarget::Item {
+            pane_id,
+            entry,
+            multi_count,
+        } => {
+            let pane_id = *pane_id;
+            let entry = (**entry).clone();
+            let is_dir = entry.is_dir_like();
+            let is_local = entry.uri.is_local_file();
+            let is_trash = entry.uri.scheme() == "trash";
+            let is_archive = is_local && !is_dir && is_archive_filename(&entry.name);
+            let is_single = *multi_count <= 1;
+            let is_bookmarked = view.bookmarks.iter().any(|b| b.uri == entry.uri);
+
+            if is_single {
+                let open_entry = entry.clone();
+                rows.push(ctx_menu_row(
+                    "ctx-open",
+                    if is_dir { "Open Folder" } else { "Open" },
+                    "Enter",
+                    false,
+                    t,
+                    mono.clone(),
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.open_entry(pane_id, open_entry.clone(), cx);
+                    }),
+                ));
+                if is_local && !is_dir {
+                    rows.push(ctx_menu_row(
+                        "ctx-open-with",
+                        "Open With…",
+                        "Shift+Enter",
+                        false,
+                        t,
+                        mono.clone(),
+                        cx.listener(|this, _ev, w, cx| {
+                            this.context_menu = None;
+                            this.open_with_selected_modal(w, cx);
+                        }),
+                    ));
+                }
+                if is_local && is_dir {
+                    let term_uri = entry.uri.clone();
+                    rows.push(ctx_menu_row(
+                        "ctx-terminal",
+                        "Open in Terminal",
+                        "",
+                        false,
+                        t,
+                        mono.clone(),
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.context_menu = None;
+                            this.open_in_terminal(term_uri.clone(), cx);
+                        }),
+                    ));
+                }
+                rows.push(ctx_sep(t));
+            }
+
+            if is_trash {
+                let target_uri = entry.uri.clone();
+                rows.push(ctx_menu_row(
+                    "ctx-restore",
+                    "Restore from Trash",
+                    "",
+                    false,
+                    t,
+                    mono.clone(),
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.services.ops.enqueue(FileOperation::RestoreFromTrash {
+                            targets: vec![target_uri.clone()],
+                        });
+                        cx.notify();
+                    }),
+                ));
+                rows.push(ctx_sep(t));
+            }
+
+            rows.push(ctx_menu_row(
+                "ctx-cut",
+                "Cut",
+                "Ctrl+X",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.cut_selected_entries(cx);
+                }),
+            ));
+            rows.push(ctx_menu_row(
+                "ctx-copy",
+                "Copy",
+                "Ctrl+C",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.copy_selected_entries(cx);
+                }),
+            ));
+            let copy_path_uri = entry.uri.clone();
+            rows.push(ctx_menu_row(
+                "ctx-copy-path",
+                "Copy Path",
+                "",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.copy_path_to_clipboard(&copy_path_uri, cx);
+                }),
+            ));
+
+            if is_single && !is_trash {
+                let ren_uri = entry.uri.clone();
+                let ren_name = entry.name.clone();
+                rows.push(ctx_menu_row(
+                    "ctx-rename",
+                    "Rename…",
+                    "F2",
+                    false,
+                    t,
+                    mono.clone(),
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.input_mode = InputMode::Rename {
+                            target: ren_uri.clone(),
+                            buffer: ren_name.clone(),
+                        };
+                        cx.notify();
+                    }),
+                ));
+            }
+
+            if is_local {
+                rows.push(ctx_sep(t));
+                if is_single && is_archive {
+                    let arch_entry = entry.clone();
+                    rows.push(ctx_menu_row(
+                        "ctx-extract",
+                        "Extract Here",
+                        "Ctrl+E",
+                        false,
+                        t,
+                        mono.clone(),
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.context_menu = None;
+                            this.extract_archive_entry_public(&arch_entry, cx);
+                        }),
+                    ));
+                }
+                rows.push(ctx_menu_row(
+                    "ctx-compress-zip",
+                    "Compress to .zip",
+                    "",
+                    false,
+                    t,
+                    mono.clone(),
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.compress_selected(ArchiveFormat::Zip, cx);
+                    }),
+                ));
+                rows.push(ctx_menu_row(
+                    "ctx-compress-tgz",
+                    "Compress to .tar.gz",
+                    "",
+                    false,
+                    t,
+                    mono.clone(),
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.compress_selected(ArchiveFormat::TarGz, cx);
+                    }),
+                ));
+            }
+
+            if is_single && is_dir && is_local {
+                let bm_uri = entry.uri.clone();
+                rows.push(ctx_menu_row(
+                    "ctx-bookmark",
+                    if is_bookmarked {
+                        "Remove Bookmark"
+                    } else {
+                        "Add to Bookmarks"
+                    },
+                    "",
+                    false,
+                    t,
+                    mono.clone(),
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.toggle_bookmark_uri(bm_uri.clone(), cx);
+                    }),
+                ));
+            }
+
+            rows.push(ctx_sep(t));
+            if !is_trash {
+                rows.push(ctx_menu_row(
+                    "ctx-trash",
+                    "Move to Trash",
+                    "Del",
+                    true,
+                    t,
+                    mono.clone(),
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.trash_selected_entries(cx);
+                    }),
+                ));
+            }
+            rows.push(ctx_menu_row(
+                "ctx-delete-perm",
+                "Delete Permanently",
+                "Shift+Del",
+                true,
+                t,
+                mono.clone(),
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.delete_permanent_entries(cx);
+                }),
+            ));
+
+            if is_single {
+                let props_entry = entry.clone();
+                rows.push(ctx_sep(t));
+                rows.push(ctx_menu_row(
+                    "ctx-props",
+                    "Properties…",
+                    "Alt+Enter",
+                    false,
+                    t,
+                    mono,
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.open_properties_for_entry(props_entry.clone(), cx);
+                    }),
+                ));
+            }
+        }
+        ContextMenuTarget::Background { pane_id, dir_uri } => {
+            let pane_id = *pane_id;
+            let dir_uri = dir_uri.clone();
+            let is_local = dir_uri.is_local_file();
+            let show_hidden = view.pane_state(pane_id).tab().model.filter.show_hidden;
+
+            rows.push(ctx_menu_row(
+                "ctx-bg-new-folder",
+                "New Folder…",
+                "Ctrl+Shift+N",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.input_mode = InputMode::NewFolder {
+                        buffer: String::new(),
+                    };
+                    cx.notify();
+                }),
+            ));
+            rows.push(ctx_menu_row(
+                "ctx-bg-new-file",
+                "New File…",
+                "",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.input_mode = InputMode::NewFile {
+                        buffer: String::new(),
+                    };
+                    cx.notify();
+                }),
+            ));
+            rows.push(ctx_menu_row(
+                "ctx-bg-paste",
+                "Paste",
+                "Ctrl+V",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.paste_into_active(cx);
+                }),
+            ));
+            if is_local {
+                let term_uri = dir_uri.clone();
+                rows.push(ctx_menu_row(
+                    "ctx-bg-terminal",
+                    "Open in Terminal",
+                    "",
+                    false,
+                    t,
+                    mono.clone(),
+                    cx.listener(move |this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        this.open_in_terminal(term_uri.clone(), cx);
+                    }),
+                ));
+            }
+            rows.push(ctx_sep(t));
+            rows.push(ctx_menu_row(
+                "ctx-bg-select-all",
+                "Select All",
+                "Ctrl+A",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.pane_state_mut(pane_id).tab_mut().model.select_all();
+                    cx.notify();
+                }),
+            ));
+            rows.push(ctx_menu_row(
+                "ctx-bg-hidden",
+                if show_hidden {
+                    "Hide Hidden Files"
+                } else {
+                    "Show Hidden Files"
+                },
+                "Ctrl+H",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.toggle_hidden_active(cx);
+                }),
+            ));
+            rows.push(ctx_menu_row(
+                "ctx-bg-refresh",
+                "Refresh",
+                "F5",
+                false,
+                t,
+                mono.clone(),
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.refresh_pane(pane_id, cx);
+                }),
+            ));
+            rows.push(ctx_sep(t));
+            let props_uri = dir_uri.clone();
+            rows.push(ctx_menu_row(
+                "ctx-bg-props",
+                "Properties…",
+                "",
+                false,
+                t,
+                mono,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.open_properties_for_uri(props_uri.clone(), cx);
+                }),
+            ));
+        }
+    }
+
+    let est_h = (rows.len() as f32 * 26.0 + 18.0).min(460.0);
+    let menu_w = 232.0;
+    let (mx, my) = clamp_menu_origin(
+        (f32::from(menu.position.x), f32::from(menu.position.y)),
+        (menu_w, est_h),
+        (f32::from(vp.width), f32::from(vp.height)),
+    );
+
+    Some(
+        div()
+            .id("ctx-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("ctx-menu-card")
+                    .absolute()
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(menu_w))
+                    .p_1p5()
+                    .rounded(px(10.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .children(rows),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders the file/folder Properties modal with live `dir_stats` and interactive `chmod` toggles.
+pub fn render_properties_modal(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let modal = view.properties_modal.as_ref()?;
+    let t = view.theme;
+    let mono = view.services.mono_font.clone();
+    let entry = &modal.entry;
+    let is_dir = entry.is_dir_like();
+    let is_local = entry.uri.is_local_file();
+    let icon_path = if is_dir {
+        None
+    } else {
+        view.services
+            .interop
+            .resolve_file_icon_path(&entry.name, modal.mime.as_deref().or(entry.mime_type.as_deref()))
+    };
+    let thumb_path = view.thumbnail_cache.get(&entry.uri).cloned();
+    let icon_el = render_entry_icon(entry, thumb_path, icon_path, true, (48.0, 48.0), 40.0, t);
+
+    let size_text = if is_dir {
+        if modal.stats_loading {
+            "Calculating…".into()
+        } else if let Some(s) = modal.stats {
+            let cap = if s.truncated { "+" } else { "" };
+            format!(
+                "{} ({}{} files, {} folders)",
+                format_size(s.total_bytes, false),
+                s.file_count,
+                cap,
+                s.dir_count
+            )
+        } else {
+            "—".into()
+        }
+    } else {
+        format!("{} ({} bytes)", format_size(entry.size, false), entry.size)
+    };
+
+    let full_path = entry.uri.display_path();
+    let mime_text = modal
+        .mime
+        .clone()
+        .or_else(|| entry.mime_type.clone())
+        .unwrap_or_else(|| if is_dir { "inode/directory".into() } else { "Unknown".into() });
+    let mod_text = format_modified(entry.modified);
+    let created_text = format_modified(entry.created);
+
+    let perm_section = modal.unix_mode.filter(|_| is_local).map(|mode| {
+        let oct = format!("{:03o}", mode & 0o777);
+        let sym = format_unix_mode(Some(mode));
+        let is_exec = (mode & 0o111) != 0;
+        let groups: [(&'static str, [(u32, &'static str); 3]); 3] = [
+            ("Owner", [(0o400, "R"), (0o200, "W"), (0o100, "X")]),
+            ("Group", [(0o040, "R"), (0o020, "W"), (0o010, "X")]),
+            ("Others", [(0o004, "R"), (0o002, "W"), (0o001, "X")]),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child("Permissions"),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child(format!("{sym}  ({oct})")),
+                    ),
+            )
+            .children(groups.into_iter().map(|(label, bits)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(t.text_secondary).child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children(bits.into_iter().map(|(bit, ch)| {
+                                let on = (mode & bit) != 0;
+                                div()
+                                    .id(SharedString::from(format!("perm-{bit:o}")))
+                                    .w(px(26.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if on { t.accent } else { t.border })
+                                    .bg(if on { t.bg_selected } else { t.bg_input })
+                                    .text_color(if on { t.text_primary } else { t.text_muted })
+                                    .font_family(mono.clone())
+                                    .text_size(px(10.5))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.update_properties_permission_bit(bit, cx);
+                                    }))
+                                    .child(ch)
+                            })),
+                    )
+            }))
+            .when(!is_dir, |el| {
+                el.child(
+                    div()
+                        .id("perm-exec-toggle")
+                        .mt_1()
+                        .h(px(28.0))
+                        .px_2p5()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_exec { t.accent } else { t.border })
+                        .bg(if is_exec { t.bg_selected } else { t.bg_input })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.toggle_properties_executable(cx);
+                        }))
+                        .child("Allow executing file as program")
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if is_exec { t.accent } else { t.text_muted })
+                                .child(if is_exec { "ON" } else { "OFF" }),
+                        ),
+                )
+            })
+    });
+
+    let copy_uri = entry.uri.clone();
+    Some(
+        div()
+            .id("props-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000066))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.properties_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("props-card")
+                    .w(px(440.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(icon_el)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child(entry.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .child(mime_text),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(t.border)
+                            .child(prop_row("Size", size_text, t, mono.clone()))
+                            .child(prop_row("Modified", mod_text, t, mono.clone()))
+                            .child(prop_row("Created", created_text, t, mono.clone()))
+                            .when_some(entry.symlink_target.as_ref(), |el, target| {
+                                el.child(prop_row("Link Target", target.clone(), t, mono.clone()))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(div().text_color(t.text_secondary).child("Location"))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_right()
+                                            .font_family(mono.clone())
+                                            .text_color(t.text_primary)
+                                            .child(full_path),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("props-copy-path")
+                                            .px_2()
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .bg(t.bg_input)
+                                            .text_color(t.text_secondary)
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.copy_path_to_clipboard(&copy_uri, cx);
+                                            }))
+                                            .child("Copy"),
+                                    ),
+                            ),
+                    )
+                    .when_some(perm_section, |el, s| el.child(s))
+                    .when_some(modal.error.as_ref(), |el, err| {
+                        el.child(div().text_xs().text_color(t.danger).child(err.clone()))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .pt_1()
+                            .child(conflict_btn(
+                                "props-close",
+                                "Close",
+                                t,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    this.properties_modal = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+fn prop_row(label: &'static str, value: String, t: Theme, mono: SharedString) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .text_xs()
+        .child(div().text_color(t.text_secondary).child(label))
+        .child(
+            div()
+                .truncate()
+                .font_family(mono)
+                .text_color(t.text_primary)
+                .child(value),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_context_menu_within_viewport() {
+        assert_eq!(
+            clamp_menu_origin((1200.0, 760.0), (232.0, 320.0), (1280.0, 800.0)),
+            (1040.0, 472.0)
+        );
+        assert_eq!(
+            clamp_menu_origin((-10.0, -5.0), (232.0, 320.0), (1280.0, 800.0)),
+            (8.0, 8.0)
+        );
+    }
+
+    #[test]
+    fn toggles_unix_permission_bits_safely() {
+        let mode = 0o100644;
+        assert_eq!(toggle_permission_bit(mode, 0o100), 0o100744);
+        assert_eq!(toggle_permission_bit(0o100744, 0o100), 0o100644);
+        // Preserves file-type bits outside 0o777
+        assert_eq!(toggle_permission_bit(mode, 0o177777) & !0o777, 0o100000);
+    }
 }

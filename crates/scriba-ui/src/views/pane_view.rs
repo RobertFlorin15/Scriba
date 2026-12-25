@@ -337,6 +337,13 @@ pub fn render_pane(
                 }
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                this.open_background_context_menu(pane_id, ev.position, cx);
+            }),
+        )
         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
             let dest = this.pane_state(pane_id).tab().uri.clone();
             if dest.scheme() == "gdrive" {
@@ -628,6 +635,14 @@ fn render_list(
                                 cx.stop_propagation();
                             }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                window.focus(&this.focus_handle, cx);
+                                this.open_item_context_menu(pane_id, row_ix, ev.position, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -846,6 +861,14 @@ fn render_grid(
                                         this.refresh_preview(cx);
                                         cx.notify();
                                     }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    window.focus(&this.focus_handle, cx);
+                                    this.open_item_context_menu(pane_id, row_ix, ev.position, cx);
                                     cx.stop_propagation();
                                 }),
                             )
