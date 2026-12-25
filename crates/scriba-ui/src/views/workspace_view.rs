@@ -1721,6 +1721,23 @@ impl WorkspaceView {
                 .query
                 .clear();
             self.schedule_sort(self.active_pane, None, cx);
+        } else {
+            let had_cut = !self.cut_uris.is_empty();
+            if had_cut {
+                self.cut_uris.clear();
+            }
+            let pane_id = self.active_pane;
+            let had_selection = self.pane_state(pane_id).tab().model.has_selection();
+            if had_selection {
+                self.pane_state_mut(pane_id)
+                    .tab_mut()
+                    .model
+                    .clear_selection();
+                self.refresh_preview(cx);
+            }
+            if had_selection || had_cut {
+                cx.notify();
+            }
         }
     }
 
