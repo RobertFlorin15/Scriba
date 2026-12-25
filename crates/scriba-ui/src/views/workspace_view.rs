@@ -28,11 +28,12 @@ use crate::icons::{
 use crate::keymap::{
     CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
     FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, GridZoomIn, GridZoomOut,
-    GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveUp, NewFolder, NewTab, NextTab,
-    OpenCommandPalette, OpenFuzzyFinder, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere,
-    PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectUp,
-    SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter, ToggleGitPanel,
-    ToggleHidden, TogglePreview, ToggleSelect, ToggleSidebar, ToggleSplitPane, TrashSelected,
+    GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveLeft, MoveRight, MoveUp, NewFolder, NewTab,
+    NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenSelected, OpenWithModal, PageDown, PageUp,
+    PasteHere, PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown,
+    SelectLeft, SelectRight, SelectUp, SetViewGrid, SetViewList, SortByModified, SortByName,
+    SortBySize, StartFilter, ToggleGitPanel, ToggleHidden, TogglePreview, ToggleSelect,
+    ToggleSidebar, ToggleSplitPane, TrashSelected,
 };
 use crate::state::{
     DEFAULT_GRID_ZOOM_LEVEL, GRID_ZOOM_LEVELS, GridZoomMetrics, InputMode, PaneId, PaneState,
@@ -1604,6 +1605,48 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn move_vertical(&mut self, dir: isize, extend: bool, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let view_mode = self.pane_state_mut(pane_id).tab().view_mode;
+        if view_mode != ViewMode::Grid {
+            self.move_selection(dir, extend, cx);
+            return;
+        }
+        let cols = self.grid_columns();
+        let tab = self.pane_state_mut(pane_id).tab_mut();
+        let len = tab.model.visible_indices.len();
+        if len == 0 {
+            return;
+        }
+        let next = match tab.model.selected_row {
+            None if dir > 0 => 0,
+            None => len - 1,
+            Some(cur) if dir > 0 => {
+                if cur / cols < (len - 1) / cols {
+                    (cur + cols).min(len - 1)
+                } else {
+                    return;
+                }
+            }
+            Some(cur) => {
+                if cur >= cols {
+                    cur - cols
+                } else {
+                    return;
+                }
+            }
+        };
+        if extend {
+            tab.model.select_range_to(next);
+        } else {
+            tab.model.select_single(next);
+        }
+        tab.scroll_handle
+            .scroll_to_item(next / cols, ScrollStrategy::Nearest);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
     fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
         let cols = self.grid_columns();
         let tab = self.pane_state_mut(self.active_pane).tab_mut();
@@ -2013,11 +2056,25 @@ impl WorkspaceView {
                 cx.stop_propagation();
             }
             "down" if matches!(self.input_mode, InputMode::Filter { .. }) => {
-                self.move_selection(1, false, cx);
+                self.move_vertical(1, false, cx);
                 cx.stop_propagation();
             }
             "up" if matches!(self.input_mode, InputMode::Filter { .. }) => {
-                self.move_selection(-1, false, cx);
+                self.move_vertical(-1, false, cx);
+                cx.stop_propagation();
+            }
+            "right" if matches!(self.input_mode, InputMode::Filter { .. }) => {
+                if self.active_pane_state().tab().view_mode == ViewMode::Grid {
+                    self.move_selection(1, false, cx);
+                } else {
+                    self.open_selected(cx);
+                }
+                cx.stop_propagation();
+            }
+            "left" if matches!(self.input_mode, InputMode::Filter { .. }) => {
+                if self.active_pane_state().tab().view_mode == ViewMode::Grid {
+                    self.move_selection(-1, false, cx);
+                }
                 cx.stop_propagation();
             }
             "enter" => {
@@ -2094,19 +2151,47 @@ impl WorkspaceView {
     // ---- Action handlers ----
 
     fn on_move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(1, false, cx);
+        self.move_vertical(1, false, cx);
     }
 
     fn on_move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-1, false, cx);
+        self.move_vertical(-1, false, cx);
+    }
+
+    fn on_move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_pane_state().tab().view_mode == ViewMode::Grid {
+            self.move_selection(-1, false, cx);
+        } else {
+            self.go_parent(cx);
+        }
+    }
+
+    fn on_move_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_pane_state().tab().view_mode == ViewMode::Grid {
+            self.move_selection(1, false, cx);
+        } else {
+            self.open_selected(cx);
+        }
     }
 
     fn on_select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(1, true, cx);
+        self.move_vertical(1, true, cx);
     }
 
     fn on_select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-1, true, cx);
+        self.move_vertical(-1, true, cx);
+    }
+
+    fn on_select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_pane_state().tab().view_mode == ViewMode::Grid {
+            self.move_selection(-1, true, cx);
+        }
+    }
+
+    fn on_select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_pane_state().tab().view_mode == ViewMode::Grid {
+            self.move_selection(1, true, cx);
+        }
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -4017,8 +4102,12 @@ impl Render for WorkspaceView {
                     .track_focus(&self.focus_handle)
                     .on_action(cx.listener(Self::on_move_down))
                     .on_action(cx.listener(Self::on_move_up))
+                    .on_action(cx.listener(Self::on_move_left))
+                    .on_action(cx.listener(Self::on_move_right))
                     .on_action(cx.listener(Self::on_select_down))
                     .on_action(cx.listener(Self::on_select_up))
+                    .on_action(cx.listener(Self::on_select_left))
+                    .on_action(cx.listener(Self::on_select_right))
                     .on_action(cx.listener(Self::on_select_all))
                     .on_action(cx.listener(Self::on_toggle_select))
                     .on_action(cx.listener(Self::on_jump_top))
