@@ -28,9 +28,9 @@ pub const FALLBACK_FILE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
 
 /// Large crisp duotone Zed-style folder rendered in Grid View (dark theme).
 const ZED_GRID_FOLDER_DARK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
-  <path d="M14 34C14 27.3726 19.3726 22 26 22H47.03C50.21 22 53.26 23.26 55.51 25.51L62.49 32.49C64.74 34.74 67.79 36 70.97 36H102C108.627 36 114 41.3726 114 48V94C114 100.627 108.627 106 102 106H26C19.3726 106 14 100.627 14 94V34Z" fill="#283142" stroke="#61afef" stroke-width="5" stroke-linejoin="round"/>
-  <path d="M16 50H112" stroke="#3f5473" stroke-width="3.5" stroke-linecap="round"/>
-  <path d="M26 30H45.5C47.62 30 49.65 30.84 51.15 32.34L54 35.2" stroke="#85c4f7" stroke-width="2.5" stroke-linecap="round" opacity="0.55"/>
+  <path d="M14 34C14 27.3726 19.3726 22 26 22H47.03C50.21 22 53.26 23.26 55.51 25.51L62.49 32.49C64.74 34.74 67.79 36 70.97 36H102C108.627 36 114 41.3726 114 48V94C114 100.627 108.627 106 102 106H26C19.3726 106 14 100.627 14 94V34Z" fill="#1a222b" stroke="#61afef" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M16 50H112" stroke="#31455c" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M26 30H45.5C47.62 30 49.65 30.84 51.15 32.34L54 35.2" stroke="#85c4f7" stroke-width="2.5" stroke-linecap="round" opacity="0.5"/>
 </svg>"##;
 
 /// Large crisp duotone Zed-style folder rendered in Grid View (light theme).
@@ -127,6 +127,24 @@ pub const ICON_EJECT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" vi
   <path d="M3.5 11.75H12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
 </svg>"#;
 
+/// Delta-style minimalist top-right window control SVGs.
+pub const ICON_WIN_MIN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none">
+  <path d="M2.25 6.25H9.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_WIN_MAX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none">
+  <rect x="2.25" y="2.25" width="7.5" height="7.5" rx="0.5" stroke="currentColor" stroke-width="1.15"/>
+</svg>"#;
+
+pub const ICON_WIN_RESTORE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none">
+  <rect x="1.75" y="3.75" width="6.5" height="6.5" rx="0.5" stroke="currentColor" stroke-width="1.1"/>
+  <path d="M4 3.75V2.25C4 2.0 4.2 1.75 4.5 1.75H9.75C10.0 1.75 10.25 2.0 10.25 2.25V7.5C10.25 7.8 10.0 8 9.75 8H8.25" stroke="currentColor" stroke-width="1.1"/>
+</svg>"#;
+
+pub const ICON_WIN_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none">
+  <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
+</svg>"#;
+
 /// Renders a crisp monochrome SVG icon tinted with `color`.
 pub fn render_mono_svg(data: &'static [u8], size_px: f32, color: gpui::Hsla) -> AnyElement {
     svg()
@@ -183,13 +201,16 @@ pub fn render_entry_icon(
     thumb_path: Option<PathBuf>,
     icon_path: Option<PathBuf>,
     is_grid: bool,
+    grid_box: (f32, f32),
+    grid_icon_px: f32,
     t: Theme,
 ) -> AnyElement {
+    let (box_w, box_h) = grid_box;
     if entry.is_dir_like() {
         if is_grid {
             return img(zed_grid_folder_image(t.is_dark))
-                .w(px(68.0))
-                .h(px(64.0))
+                .w(px(grid_icon_px * 1.06))
+                .h(px(grid_icon_px))
                 .object_fit(ObjectFit::Contain)
                 .into_any_element();
         }
@@ -204,8 +225,8 @@ pub fn render_entry_icon(
     if let Some(path) = thumb_path {
         if is_grid {
             return div()
-                .w(px(80.0))
-                .h(px(64.0))
+                .w(px(box_w))
+                .h(px(box_h))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -213,8 +234,8 @@ pub fn render_entry_icon(
                 .rounded(px(3.0))
                 .child(
                     img(path)
-                        .max_w(px(80.0))
-                        .max_h(px(64.0))
+                        .max_w(px(box_w))
+                        .max_h(px(box_h))
                         .object_fit(ObjectFit::Contain),
                 )
                 .into_any_element();
@@ -229,7 +250,7 @@ pub fn render_entry_icon(
     }
 
     if let Some(path) = icon_path {
-        let size = if is_grid { 64.0 } else { 18.0 };
+        let size = if is_grid { grid_icon_px } else { 18.0 };
         return img(path)
             .w(px(size))
             .h(px(size))
@@ -238,7 +259,7 @@ pub fn render_entry_icon(
             .into_any_element();
     }
 
-    let size = if is_grid { 48.0 } else { 15.0 };
+    let size = if is_grid { grid_icon_px * 0.75 } else { 15.0 };
     let color = match entry.kind {
         FileKind::Symlink { broken: true, .. } => t.danger,
         FileKind::Symlink { .. } => t.accent_symlink,

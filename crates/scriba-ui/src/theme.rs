@@ -1,6 +1,6 @@
 use gpui::{Hsla, rgb};
 
-/// Zed-style dense theme palette (Dark & Light) and layout tokens.
+/// Delta-style carbon dark & Zed-style light theme palettes and layout tokens.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub is_dark: bool,
@@ -27,25 +27,26 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// Delta-inspired deep carbon dark theme.
     pub fn zed_dark() -> Self {
         Self {
             is_dark: true,
-            bg_canvas: rgb(0x1e2026).into(),
-            bg_panel: rgb(0x181a1f).into(),
-            bg_toolbar: rgb(0x181a1f).into(),
-            bg_hover: rgb(0x282c34).into(),
-            bg_selected: rgb(0x263954).into(),
-            bg_selected_inactive: rgb(0x252830).into(),
-            bg_input: rgb(0x14161b).into(),
-            bg_badge: rgb(0x232730).into(),
-            border: rgb(0x2d313b).into(),
-            border_subtle: rgb(0x242830).into(),
+            bg_canvas: rgb(0x101315).into(),
+            bg_panel: rgb(0x14181a).into(),
+            bg_toolbar: rgb(0x141719).into(),
+            bg_hover: rgb(0x1c1f22).into(),
+            bg_selected: rgb(0x212427).into(),
+            bg_selected_inactive: rgb(0x1a1d20).into(),
+            bg_input: rgb(0x0d1012).into(),
+            bg_badge: rgb(0x1b1f22).into(),
+            border: rgb(0x1f2224).into(),
+            border_subtle: rgb(0x171a1d).into(),
             border_focused: rgb(0x528bff).into(),
-            text_primary: rgb(0xdce0e5).into(),
-            text_secondary: rgb(0x878a98).into(),
-            text_muted: rgb(0x5c6370).into(),
+            text_primary: rgb(0xe6e8eb).into(),
+            text_secondary: rgb(0x8e949c).into(),
+            text_muted: rgb(0x5d636b).into(),
             accent: rgb(0x61afef).into(),
-            accent_dir: rgb(0x61afef).into(),
+            accent_dir: rgb(0x73b7f2).into(),
             accent_symlink: rgb(0x56b6c2).into(),
             accent_exec: rgb(0x98c379).into(),
             danger: rgb(0xe06c75).into(),
@@ -82,7 +83,7 @@ impl Theme {
 
 pub const ROW_HEIGHT_PX: f32 = 26.0;
 pub const HEADER_HEIGHT_PX: f32 = 26.0;
-pub const TAB_BAR_HEIGHT_PX: f32 = 32.0;
+pub const TAB_BAR_HEIGHT_PX: f32 = 36.0;
 pub const PATH_BAR_HEIGHT_PX: f32 = 30.0;
 pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 224.0;

@@ -29,10 +29,74 @@ impl PaneId {
 /// Directory presentation mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
-    #[default]
     List,
+    #[default]
     Grid,
 }
+
+/// Dimensions derived from the current Grid View zoom level (`0..=5`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridZoomMetrics {
+    pub percent: u16,
+    pub tile_min_w: f32,
+    pub row_h: f32,
+    pub box_w: f32,
+    pub box_h: f32,
+    pub icon_px: f32,
+}
+
+pub const GRID_ZOOM_LEVELS: &[GridZoomMetrics] = &[
+    GridZoomMetrics {
+        percent: 70,
+        tile_min_w: 104.0,
+        row_h: 116.0,
+        box_w: 56.0,
+        box_h: 46.0,
+        icon_px: 44.0,
+    },
+    GridZoomMetrics {
+        percent: 85,
+        tile_min_w: 124.0,
+        row_h: 132.0,
+        box_w: 68.0,
+        box_h: 54.0,
+        icon_px: 54.0,
+    },
+    GridZoomMetrics {
+        percent: 100,
+        tile_min_w: 146.0,
+        row_h: 148.0,
+        box_w: 80.0,
+        box_h: 64.0,
+        icon_px: 64.0,
+    },
+    GridZoomMetrics {
+        percent: 125,
+        tile_min_w: 174.0,
+        row_h: 174.0,
+        box_w: 100.0,
+        box_h: 82.0,
+        icon_px: 80.0,
+    },
+    GridZoomMetrics {
+        percent: 150,
+        tile_min_w: 204.0,
+        row_h: 202.0,
+        box_w: 122.0,
+        box_h: 100.0,
+        icon_px: 96.0,
+    },
+    GridZoomMetrics {
+        percent: 185,
+        tile_min_w: 242.0,
+        row_h: 234.0,
+        box_w: 148.0,
+        box_h: 120.0,
+        icon_px: 116.0,
+    },
+];
+
+pub const DEFAULT_GRID_ZOOM_LEVEL: usize = 2;
 
 /// Active inline editing / modal input mode (suppresses Vim single-key bindings).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,7 +141,7 @@ impl TabState {
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             model: DirModel::default(),
-            view_mode: ViewMode::List,
+            view_mode: ViewMode::Grid,
             scroll_handle: UniformListScrollHandle::new(),
         }
     }

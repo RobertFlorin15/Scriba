@@ -1,17 +1,15 @@
 use gpui::{
     AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
-    prelude::FluentBuilder, px, uniform_list,
+    MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, uniform_list,
 };
 use scriba_core::{FileKind, FileOperation, ScribaUri, SortDirection, SortField};
 
 use crate::format::{format_modified, format_size, format_unix_mode};
 use crate::icons::render_entry_icon;
-use crate::state::{InputMode, PaneId, ViewMode};
+use crate::state::{GridZoomMetrics, InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
 use crate::views::workspace_view::WorkspaceView;
-
-const GRID_ROW_HEIGHT_PX: f32 = 148.0;
 
 /// Renders one browser pane: path/breadcrumb bar, sortable column headers,
 /// external drop target, and virtualized List or Grid view.
@@ -118,7 +116,14 @@ pub fn render_pane(
             })
             .into_any_element()
     } else if view_mode == ViewMode::Grid {
-        render_grid(pane_id, visible_len, view.grid_columns(), scroll_handle, cx)
+        render_grid(
+            pane_id,
+            visible_len,
+            view.grid_columns(),
+            view.grid_zoom(),
+            scroll_handle,
+            cx,
+        )
     } else {
         render_list(pane_id, visible_len, scroll_handle, cx)
     };
@@ -175,6 +180,20 @@ pub fn render_pane(
                 });
                 this.status_message = Some(format!("Queued copy of {count} dropped item(s)"));
                 cx.notify();
+            }
+        }))
+        .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
+            if ev.modifiers.control && this.pane_state(pane_id).tab().view_mode == ViewMode::Grid {
+                let delta_y = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                if delta_y > 0.0 {
+                    this.adjust_grid_zoom(1, cx);
+                } else if delta_y < 0.0 {
+                    this.adjust_grid_zoom(-1, cx);
+                }
+                cx.stop_propagation();
             }
         }))
         .child(path_bar)
@@ -237,7 +256,7 @@ fn render_list(
                 } else {
                     this.thumbnail_cache.get(&entry.uri).cloned()
                 };
-                let icon_el = render_entry_icon(entry, thumb_path, icon_path, false, t);
+                let icon_el = render_entry_icon(entry, thumb_path, icon_path, false, (18.0, 18.0), 18.0, t);
 
                 let display_name = match &entry.symlink_target {
                     Some(target) => format!("{} -> {target}", entry.name),
@@ -361,6 +380,7 @@ fn render_grid(
     pane_id: PaneId,
     visible_len: usize,
     columns: usize,
+    zoom: GridZoomMetrics,
     scroll_handle: gpui::UniformListScrollHandle,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
@@ -405,7 +425,15 @@ fn render_grid(
                             .resolve_file_icon_path(&entry.name, entry.mime_type.as_deref())
                     };
 
-                    let preview_el = render_entry_icon(&entry, thumb_path, icon_path, true, t);
+                    let preview_el = render_entry_icon(
+                        &entry,
+                        thumb_path,
+                        icon_path,
+                        true,
+                        (zoom.box_w, zoom.box_h),
+                        zoom.icon_px,
+                        t,
+                    );
                     let entry_uri = entry.uri.clone();
                     tiles.push(
                         div()
@@ -413,7 +441,7 @@ fn render_grid(
                             .w_full()
                             .min_w_0()
                             .overflow_hidden()
-                            .h(px(GRID_ROW_HEIGHT_PX - 10.0))
+                            .h(px(zoom.row_h - 10.0))
                             .px_2()
                             .pt_2()
                             .pb_1p5()
@@ -465,8 +493,8 @@ fn render_grid(
                             )
                             .child(
                                 div()
-                                    .w(px(80.0))
-                                    .h(px(64.0))
+                                    .w(px(zoom.box_w + 2.0))
+                                    .h(px(zoom.box_h + 2.0))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
@@ -495,7 +523,7 @@ fn render_grid(
                 rows.push(
                     div()
                         .id(SharedString::from(format!("grow-{grid_row}")))
-                        .h(px(GRID_ROW_HEIGHT_PX))
+                        .h(px(zoom.row_h))
                         .w_full()
                         .px_3()
                         .py_1()

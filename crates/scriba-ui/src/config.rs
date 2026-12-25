@@ -18,8 +18,8 @@ pub enum ThemeMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfigViewMode {
-    #[default]
     List,
+    #[default]
     Grid,
 }
 
@@ -50,7 +50,7 @@ impl Default for ScribaConfig {
             theme_mode: ThemeMode::Auto,
             show_hidden: false,
             directories_first: true,
-            default_view: ConfigViewMode::List,
+            default_view: ConfigViewMode::Grid,
             sidebar_visible: true,
             preview_visible: false,
         }
@@ -85,18 +85,21 @@ mod tests {
 
     #[test]
     fn parses_partial_toml_with_defaults() {
+        let defaults = ScribaConfig::default();
+        assert_eq!(defaults.default_view, ConfigViewMode::Grid);
+
         let cfg: ScribaConfig = toml::from_str(
             r#"
 theme_mode = "light"
 show_hidden = true
-default_view = "grid"
+default_view = "list"
 "#,
         )
         .unwrap();
         assert_eq!(cfg.theme_mode, ThemeMode::Light);
         assert!(cfg.show_hidden);
         assert!(cfg.directories_first);
-        assert_eq!(cfg.default_view, ConfigViewMode::Grid);
+        assert_eq!(cfg.default_view, ConfigViewMode::List);
         assert!(cfg.sidebar_visible);
     }
 }

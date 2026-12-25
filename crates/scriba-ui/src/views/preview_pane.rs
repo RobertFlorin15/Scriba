@@ -76,7 +76,15 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                     .gap_2()
                     .text_xs()
                     .text_color(t.text_muted)
-                    .child(render_entry_icon(entry, thumb_path, icon_path, true, t))
+                    .child(render_entry_icon(
+                        entry,
+                        thumb_path,
+                        icon_path,
+                        true,
+                        (80.0, 64.0),
+                        64.0,
+                        t,
+                    ))
                     .child("Press Enter to open with default app")
                     .into_any_element()
             }
@@ -90,7 +98,7 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                 .gap_2()
                 .text_xs()
                 .text_color(t.text_muted)
-                .child(render_entry_icon(entry, None, None, true, t))
+                .child(render_entry_icon(entry, None, None, true, (80.0, 64.0), 64.0, t))
                 .child("Directory — press Enter / l to open")
                 .into_any_element(),
         },

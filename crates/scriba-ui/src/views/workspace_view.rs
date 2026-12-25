@@ -6,7 +6,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use gpui::{
     AnyElement, AsyncApp, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    Styled, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
+    Styled, Task, WeakEntity, Window, WindowControlArea, div, prelude::FluentBuilder, px,
 };
 use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
@@ -17,16 +17,22 @@ use scriba_core::{
 
 use crate::AppServices;
 use crate::config::{ScribaConfig, ThemeMode};
+use crate::icons::{
+    ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG, render_mono_svg,
+};
 use crate::keymap::{
     CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
-    FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, JumpBottom, JumpTop, MoveDown,
-    MoveUp, NewFolder, NewTab, NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenSelected,
-    OpenWithModal, PageDown, PageUp, PasteHere, PinBookmark, PrevTab, Quit, Refresh,
-    RenameSelected, SelectAll, SelectDown, SelectUp, SetViewGrid, SetViewList, SortByModified,
-    SortByName, SortBySize, StartFilter, ToggleHidden, TogglePreview, ToggleSelect, ToggleSidebar,
-    ToggleSplitPane, TrashSelected,
+    FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, GridZoomIn, GridZoomOut,
+    GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveUp, NewFolder, NewTab, NextTab,
+    OpenCommandPalette, OpenFuzzyFinder, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere,
+    PinBookmark, PrevTab, Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectUp,
+    SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter, ToggleHidden,
+    TogglePreview, ToggleSelect, ToggleSidebar, ToggleSplitPane, TrashSelected,
 };
-use crate::state::{InputMode, PaneId, PaneState, TabState, ViewMode};
+use crate::state::{
+    DEFAULT_GRID_ZOOM_LEVEL, GRID_ZOOM_LEVELS, GridZoomMetrics, InputMode, PaneId, PaneState,
+    TabState, ViewMode,
+};
 use crate::theme::{TAB_BAR_HEIGHT_PX, Theme};
 use crate::views::command_palette::{
     CommandPaletteState, PaletteCommandId, render_command_palette,
@@ -97,6 +103,7 @@ pub struct WorkspaceView {
     pub fuzzy_finder: Option<FuzzyFinderState>,
     pub command_palette: Option<CommandPaletteState>,
     pub last_grid_cols: usize,
+    pub grid_zoom_level: usize,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -307,6 +314,7 @@ impl WorkspaceView {
             fuzzy_finder: None,
             command_palette: None,
             last_grid_cols: 6,
+            grid_zoom_level: DEFAULT_GRID_ZOOM_LEVEL,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -570,6 +578,9 @@ impl WorkspaceView {
             }
             PaletteCommandId::ViewList => self.on_set_view_list(&SetViewList, w, cx),
             PaletteCommandId::ViewGrid => self.on_set_view_grid(&SetViewGrid, w, cx),
+            PaletteCommandId::GridZoomIn => self.adjust_grid_zoom(1, cx),
+            PaletteCommandId::GridZoomOut => self.adjust_grid_zoom(-1, cx),
+            PaletteCommandId::GridZoomReset => self.reset_grid_zoom(cx),
             PaletteCommandId::NewTab => self.on_new_tab(&NewTab, w, cx),
             PaletteCommandId::CloseTab => self.on_close_tab(&CloseTab, w, cx),
             PaletteCommandId::NewFolder => self.on_new_folder(&NewFolder, w, cx),
@@ -601,6 +612,30 @@ impl WorkspaceView {
 
     pub fn grid_columns(&self) -> usize {
         self.last_grid_cols.max(2)
+    }
+
+    pub fn grid_zoom(&self) -> GridZoomMetrics {
+        GRID_ZOOM_LEVELS
+            .get(self.grid_zoom_level)
+            .copied()
+            .unwrap_or(GRID_ZOOM_LEVELS[DEFAULT_GRID_ZOOM_LEVEL])
+    }
+
+    pub fn adjust_grid_zoom(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let max_ix = (GRID_ZOOM_LEVELS.len() - 1) as isize;
+        let next = (self.grid_zoom_level as isize + delta).clamp(0, max_ix) as usize;
+        if next != self.grid_zoom_level {
+            self.grid_zoom_level = next;
+            let pct = self.grid_zoom().percent;
+            self.status_message = Some(format!("Grid zoom: {pct}%"));
+            cx.notify();
+        }
+    }
+
+    pub fn reset_grid_zoom(&mut self, cx: &mut Context<Self>) {
+        self.grid_zoom_level = DEFAULT_GRID_ZOOM_LEVEL;
+        self.status_message = Some("Grid zoom: 100%".into());
+        cx.notify();
     }
 
     /// Requests a shared Freedesktop thumbnail asynchronously for a grid tile.
@@ -1685,11 +1720,23 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn on_grid_zoom_in(&mut self, _: &GridZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_grid_zoom(1, cx);
+    }
+
+    fn on_grid_zoom_out(&mut self, _: &GridZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.adjust_grid_zoom(-1, cx);
+    }
+
+    fn on_grid_zoom_reset(&mut self, _: &GridZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.reset_grid_zoom(cx);
+    }
+
     fn on_quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let pane_id = self.active_pane;
         let active_tab_ix = self.pane_state(pane_id).active_tab;
@@ -1703,13 +1750,21 @@ impl WorkspaceView {
         let show_hidden = self.pane_state(pane_id).tab().model.filter.show_hidden;
         let view_mode = self.pane_state(pane_id).tab().view_mode;
 
+        let is_maximized = window.is_maximized();
         let mut tab_strip = div()
             .flex()
             .items_center()
             .gap_1()
             .flex_1()
             .min_w_0()
-            .overflow_hidden();
+            .h_full()
+            .overflow_hidden()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(gpui::MouseButton::Left, |ev, window, _cx| {
+                if ev.click_count >= 2 {
+                    window.zoom_window();
+                }
+            });
         for (ix, title) in tabs {
             let is_cur = ix == active_tab_ix;
             tab_strip = tab_strip.child(
@@ -1801,18 +1856,18 @@ impl WorkspaceView {
             .child(div().w(px(1.0)).h(px(16.0)).bg(t.border))
             .child(tab_strip)
             .child(toolbar_btn(
-                "btn-view-list",
-                "List",
-                view_mode == ViewMode::List,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_set_view_list(&SetViewList, _w, cx)),
-            ))
-            .child(toolbar_btn(
                 "btn-view-grid",
                 "Grid",
                 view_mode == ViewMode::Grid,
                 t,
                 cx.listener(|this, _ev, _w, cx| this.on_set_view_grid(&SetViewGrid, _w, cx)),
+            ))
+            .child(toolbar_btn(
+                "btn-view-list",
+                "List",
+                view_mode == ViewMode::List,
+                t,
+                cx.listener(|this, _ev, _w, cx| this.on_set_view_list(&SetViewList, _w, cx)),
             ))
             .child(toolbar_btn(
                 "btn-hidden",
@@ -1842,8 +1897,74 @@ impl WorkspaceView {
                 t,
                 cx.listener(|this, _ev, _w, cx| this.on_refresh(&Refresh, _w, cx)),
             ))
+            .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(t.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .flex_shrink_0()
+                    .child(win_ctrl_btn(
+                        "win-min",
+                        ICON_WIN_MIN_SVG,
+                        WindowControlArea::Min,
+                        false,
+                        t,
+                        |_ev, window, _cx| window.minimize_window(),
+                    ))
+                    .child(win_ctrl_btn(
+                        "win-max",
+                        if is_maximized {
+                            ICON_WIN_RESTORE_SVG
+                        } else {
+                            ICON_WIN_MAX_SVG
+                        },
+                        WindowControlArea::Max,
+                        false,
+                        t,
+                        |_ev, window, _cx| window.zoom_window(),
+                    ))
+                    .child(win_ctrl_btn(
+                        "win-close",
+                        ICON_WIN_CLOSE_SVG,
+                        WindowControlArea::Close,
+                        true,
+                        t,
+                        |_ev, window, _cx| window.remove_window(),
+                    )),
+            )
             .into_any_element()
     }
+}
+
+fn win_ctrl_btn(
+    id: &'static str,
+    icon_svg: &'static [u8],
+    area: WindowControlArea,
+    is_close: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(32.0))
+        .h(px(28.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(t.text_secondary)
+        .window_control_area(area)
+        .hover(move |s| {
+            if is_close {
+                s.bg(gpui::rgba(0xe06c7544)).text_color(t.danger)
+            } else {
+                s.bg(t.bg_hover).text_color(t.text_primary)
+            }
+        })
+        .on_click(on_click)
+        .child(render_mono_svg(icon_svg, 12.0, t.text_secondary))
 }
 
 fn toolbar_btn(
@@ -1891,7 +2012,8 @@ impl Render for WorkspaceView {
         } else {
             avail
         };
-        self.last_grid_cols = (pane_w / 146.0).floor().clamp(2.0, 10.0) as usize;
+        let zoom = self.grid_zoom();
+        self.last_grid_cols = (pane_w / zoom.tile_min_w).floor().clamp(2.0, 12.0) as usize;
         let inner_context = if self.input_mode.is_active()
             || self.auth_modal.is_some()
             || self.fuzzy_finder.is_some()
@@ -1958,7 +2080,10 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_pin_bookmark))
             .on_action(cx.listener(Self::on_set_view_list))
             .on_action(cx.listener(Self::on_set_view_grid))
-            .child(self.render_toolbar(cx))
+            .on_action(cx.listener(Self::on_grid_zoom_in))
+            .on_action(cx.listener(Self::on_grid_zoom_out))
+            .on_action(cx.listener(Self::on_grid_zoom_reset))
+            .child(self.render_toolbar(window, cx))
             .child(
                 div()
                     .flex_1()

@@ -47,6 +47,9 @@ actions!(
         PinBookmark,
         SetViewList,
         SetViewGrid,
+        GridZoomIn,
+        GridZoomOut,
+        GridZoomReset,
         Quit,
     ]
 );
@@ -77,8 +80,14 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("f2", RenameSelected, Some("ScribaWorkspace")),
         KeyBinding::new("alt-left", GoBack, Some("ScribaWorkspace")),
         KeyBinding::new("alt-right", GoForward, Some("ScribaWorkspace")),
-        KeyBinding::new("ctrl-1", SetViewList, Some("ScribaWorkspace")),
-        KeyBinding::new("ctrl-2", SetViewGrid, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-1", SetViewGrid, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-2", SetViewList, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-=", GridZoomIn, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-+", GridZoomIn, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-shift-=", GridZoomIn, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl--", GridZoomOut, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-_", GridZoomOut, Some("ScribaWorkspace")),
+        KeyBinding::new("ctrl-0", GridZoomReset, Some("ScribaWorkspace")),
         KeyBinding::new("ctrl-shift-d", PinBookmark, Some("ScribaWorkspace")),
         KeyBinding::new("escape", CancelMode, Some("ScribaWorkspace")),
         // File pane navigation, selection & operations (standard + Vim)
