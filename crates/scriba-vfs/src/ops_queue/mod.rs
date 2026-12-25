@@ -63,6 +63,7 @@ impl FileOperationQueue for OpQueueEngine {
             items_total: None,
             current_item: None,
             bytes_per_sec: 0,
+            result_uri: None,
         });
 
         let controls = self.controls.clone();
@@ -82,10 +83,10 @@ impl FileOperationQueue for OpQueueEngine {
                     &progress_tx,
                     &conflict_tx,
                 );
-                let final_state = match outcome {
-                    Ok(()) => OpState::Completed,
-                    Err(VfsError::Cancelled) => OpState::Cancelled,
-                    Err(err) => OpState::Failed(err.to_string()),
+                let (final_state, result_uri) = match outcome {
+                    Ok(uri) => (OpState::Completed, uri),
+                    Err(VfsError::Cancelled) => (OpState::Cancelled, None),
+                    Err(err) => (OpState::Failed(err.to_string()), None),
                 };
                 let _ = progress_tx.try_send(OpProgress {
                     op_id,
@@ -97,6 +98,7 @@ impl FileOperationQueue for OpQueueEngine {
                     items_total: None,
                     current_item: None,
                     bytes_per_sec: 0,
+                    result_uri,
                 });
                 if let Ok(mut map) = controls.lock() {
                     map.remove(&op_id);
@@ -186,6 +188,7 @@ fn resolve_conflict(
         items_total: None,
         current_item: Some(dst.display().to_string()),
         bytes_per_sec: 0,
+        result_uri: None,
     });
 
     let req = ConflictRequest {
@@ -218,7 +221,7 @@ fn execute_op(
     interop: &Arc<dyn DesktopInterop>,
     progress_tx: &async_channel::Sender<OpProgress>,
     conflict_tx: &async_channel::Sender<ConflictRequest>,
-) -> Result<(), VfsError> {
+) -> Result<Option<ScribaUri>, VfsError> {
     let start = Instant::now();
     let mut last_emit = start - PROGRESS_THROTTLE;
 
@@ -262,7 +265,7 @@ fn execute_op(
                     false,
                 )?;
             }
-            Ok(())
+            Ok(None)
         }
         FileOperation::Move {
             sources,
@@ -335,17 +338,19 @@ fn execute_op(
                     items_done += 1;
                 }
             }
-            Ok(())
+            Ok(None)
         }
         FileOperation::Trash { targets } => smol::block_on(interop.trash_files(&targets))
+            .map(|()| None)
             .map_err(|e| VfsError::Io(e.to_string())),
         FileOperation::RestoreFromTrash { targets } => {
             smol::block_on(interop.restore_trashed(&targets))
+                .map(|()| None)
                 .map_err(|e| VfsError::Io(e.to_string()))
         }
-        FileOperation::EmptyTrash => {
-            smol::block_on(interop.empty_trash()).map_err(|e| VfsError::Io(e.to_string()))
-        }
+        FileOperation::EmptyTrash => smol::block_on(interop.empty_trash())
+            .map(|()| None)
+            .map_err(|e| VfsError::Io(e.to_string())),
         FileOperation::DeletePermanent { targets } => {
             for uri in targets {
                 control.check_pause_or_cancel()?;
@@ -354,7 +359,7 @@ fn execute_op(
                     .ok_or_else(|| VfsError::UnsupportedScheme(uri.scheme().into()))?;
                 remove_any(&path)?;
             }
-            Ok(())
+            Ok(None)
         }
         FileOperation::ExtractArchive {
             archive,
@@ -385,10 +390,11 @@ fn execute_op(
                         items_total: None,
                         current_item: Some(name.to_string()),
                         bytes_per_sec: (bytes_done as f64 / secs) as u64,
+                        result_uri: None,
                     });
                 }
             })
-            .map(|_| ())
+            .map(|out| Some(ScribaUri::from_local_path(&out)))
         }
     }
 }
@@ -485,6 +491,7 @@ fn copy_entry_recursive(
                 items_total: Some(items_total),
                 current_item: Some(current_name.clone()),
                 bytes_per_sec: (*bytes_done as f64 / secs) as u64,
+                result_uri: None,
             });
         }
     })?;
@@ -705,5 +712,30 @@ mod tests {
         let gz_out = extract_archive(&gz_path, &out_dir, &OpControl::new(), |_, _| {}).unwrap();
         assert_eq!(gz_out, out_dir.join("note.txt"));
         assert_eq!(fs::read_to_string(gz_out).unwrap(), "hello gz");
+
+        // Verify OpQueueEngine emits result_uri for completed ExtractArchive ops.
+        let engine = OpQueueEngine::new(Arc::new(DummyInterop));
+        let rx = engine.subscribe_progress();
+        let op_id = engine.enqueue(FileOperation::ExtractArchive {
+            archive: ScribaUri::from_local_path(&zip_path),
+            destination_dir: ScribaUri::from_local_path(&out_dir),
+        });
+        let mut completed_uri = None;
+        while let Ok(prog) = rx.recv_blocking() {
+            if prog.op_id != op_id {
+                continue;
+            }
+            if prog.state == OpState::Completed {
+                completed_uri = prog.result_uri;
+                break;
+            }
+            if matches!(prog.state, OpState::Failed(_) | OpState::Cancelled) {
+                panic!("unexpected op state: {:?}", prog.state);
+            }
+        }
+        assert_eq!(
+            completed_uri,
+            Some(ScribaUri::from_local_path(&out_dir.join("multi (3)")))
+        );
     }
 }

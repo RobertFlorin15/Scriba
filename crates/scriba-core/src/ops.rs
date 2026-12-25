@@ -55,6 +55,8 @@ pub struct OpProgress {
     pub items_total: Option<usize>,
     pub current_item: Option<String>,
     pub bytes_per_sec: u64,
+    /// Primary output URI created by a completed operation (e.g. extracted folder/file).
+    pub result_uri: Option<ScribaUri>,
 }
 
 /// User resolution for a destination conflict during copy/move/extract.

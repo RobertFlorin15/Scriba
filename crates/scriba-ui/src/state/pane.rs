@@ -167,6 +167,8 @@ pub struct PaneState {
     pub load_task: Option<Task<()>>,
     pub watch_task: Option<Task<()>>,
     pub sort_task: Option<Task<()>>,
+    /// Newly created item URI to select and scroll into view on the next refresh.
+    pub pending_highlight_uri: Option<ScribaUri>,
 }
 
 impl PaneState {
@@ -180,6 +182,7 @@ impl PaneState {
             load_task: None,
             watch_task: None,
             sort_task: None,
+            pending_highlight_uri: None,
         }
     }
 

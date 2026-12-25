@@ -224,6 +224,20 @@ impl WorkspaceView {
                             OpState::Completed => {
                                 view.op_progress.remove(&prog.op_id);
                                 let active = view.active_pane;
+                                if let Some(result_uri) = prog.result_uri {
+                                    let parent = result_uri.parent();
+                                    let target_panes = if view.split_enabled {
+                                        vec![active, active.other()]
+                                    } else {
+                                        vec![active]
+                                    };
+                                    for p in target_panes {
+                                        if parent.as_ref() == Some(&view.pane_state(p).tab().uri) {
+                                            view.pane_state_mut(p).pending_highlight_uri =
+                                                Some(result_uri.clone());
+                                        }
+                                    }
+                                }
                                 view.refresh_pane(active, cx);
                                 if view.split_enabled {
                                     view.refresh_pane(active.other(), cx);
@@ -1938,9 +1952,14 @@ impl WorkspaceView {
         }
         self.thumbnail_epoch = self.thumbnail_epoch.wrapping_add(1);
         let (prev_selected, prev_selected_uris) = {
-            let tab = self.pane_state(pane_id).tab();
+            let pane = self.pane_state(pane_id);
+            let tab = pane.tab();
             if !dir_changed {
-                (tab.model.selected_uri(), tab.model.selected_uris())
+                if let Some(pending) = pane.pending_highlight_uri.clone() {
+                    (Some(pending), Vec::new())
+                } else {
+                    (tab.model.selected_uri(), tab.model.selected_uris())
+                }
             } else {
                 (None, Vec::new())
             }
@@ -1949,6 +1968,9 @@ impl WorkspaceView {
         let load_gen = {
             let pane = self.pane_state_mut(pane_id);
             let next_gen = pane.next_load_gen();
+            if dir_changed {
+                pane.pending_highlight_uri = None;
+            }
             let tab = pane.tab_mut();
             if dir_changed {
                 if push_history {
@@ -2099,44 +2121,70 @@ impl WorkspaceView {
                 .spawn(async move { compute_visible_indices(&entries, &sort, &filter) })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let pane = view.pane_state_mut(pane_id);
-                if pane.sort_gen != sort_gen {
-                    return;
-                }
-                let tab = pane.tab_mut();
-                let existing_primary = tab.model.selected_uri();
-                let existing_uris = tab.model.selected_uris();
-                tab.model.visible_indices = indices;
-                let filtering = !tab.model.filter.query.is_empty();
-                if filtering {
-                    let preserved_visible = preserve_primary.as_ref().is_some_and(|uri| {
-                        tab.model.visible_indices.iter().any(|&ix| {
-                            tab.model
-                                .entries
-                                .get(ix)
-                                .is_some_and(|entry| &entry.uri == uri)
-                        })
-                    });
-                    if preserved_visible {
-                        if let Some(uri) = preserve_primary {
-                            tab.model.select_uri(&uri);
+                let cols = view.grid_columns();
+                let mut highlighted = false;
+                {
+                    let pane = view.pane_state_mut(pane_id);
+                    if pane.sort_gen != sort_gen {
+                        return;
+                    }
+                    let pending_highlight = pane.pending_highlight_uri.clone();
+                    let tab = pane.tab_mut();
+                    let existing_primary = tab.model.selected_uri();
+                    let existing_uris = tab.model.selected_uris();
+                    tab.model.visible_indices = indices;
+                    let filtering = !tab.model.filter.query.is_empty();
+                    if filtering {
+                        let preserved_visible = preserve_primary.as_ref().is_some_and(|uri| {
+                            tab.model.visible_indices.iter().any(|&ix| {
+                                tab.model
+                                    .entries
+                                    .get(ix)
+                                    .is_some_and(|entry| &entry.uri == uri)
+                            })
+                        });
+                        if preserved_visible {
+                            if let Some(uri) = preserve_primary {
+                                tab.model.select_uri(&uri);
+                            }
+                        } else if !tab.model.visible_indices.is_empty() {
+                            tab.model.select_single(0);
+                        } else {
+                            tab.model.clear_selection();
                         }
-                    } else if !tab.model.visible_indices.is_empty() {
-                        tab.model.select_single(0);
+                        tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                    } else if !preserve_uris.is_empty() {
+                        tab.model
+                            .select_uris(&preserve_uris, preserve_primary.as_ref());
+                    } else if let Some(uri) = preserve_primary {
+                        tab.model.select_uri(&uri);
+                    } else if !existing_uris.is_empty() {
+                        tab.model
+                            .select_uris(&existing_uris, existing_primary.as_ref());
                     } else {
                         tab.model.clear_selection();
                     }
-                    tab.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-                } else if !preserve_uris.is_empty() {
-                    tab.model
-                        .select_uris(&preserve_uris, preserve_primary.as_ref());
-                } else if let Some(uri) = preserve_primary {
-                    tab.model.select_uri(&uri);
-                } else if !existing_uris.is_empty() {
-                    tab.model
-                        .select_uris(&existing_uris, existing_primary.as_ref());
-                } else {
-                    tab.model.clear_selection();
+
+                    if let Some(target) = pending_highlight {
+                        if tab.model.selected_uri().as_ref() == Some(&target)
+                            && let Some(row) = tab.model.selected_row
+                        {
+                            let scroll_ix = if tab.view_mode == ViewMode::Grid {
+                                row / cols
+                            } else {
+                                row
+                            };
+                            tab.scroll_handle
+                                .scroll_to_item(scroll_ix, ScrollStrategy::Center);
+                            pane.pending_highlight_uri = None;
+                            highlighted = true;
+                        } else if !tab.model.loading {
+                            pane.pending_highlight_uri = None;
+                        }
+                    }
+                }
+                if highlighted && pane_id == view.active_pane {
+                    view.refresh_preview(cx);
                 }
                 cx.notify();
             });
