@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use scriba_core::{
-    BoxFuture, GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView, GitFileChange,
-    GitFileState, GitProvider, GitRepoSnapshot, VfsError,
+    BoxFuture, GitBranchInfo, GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView,
+    GitFileChange, GitFileState, GitProvider, GitRepoSnapshot, VfsError,
 };
 
 const MAX_DIFF_LINES: usize = 300;
@@ -427,6 +427,130 @@ fn commit_diff_sync(repo_root: &Path, sha: &str) -> Result<GitDiffView, VfsError
     ))
 }
 
+fn list_branches_sync(repo_root: &Path) -> Result<Vec<GitBranchInfo>, VfsError> {
+    let out = ensure_ok(
+        run_git(
+            repo_root,
+            &[
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(HEAD)\x1f%(refname:short)\x1f%(refname)\x1f%(upstream:short)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )?,
+        "git for-each-ref failed",
+    )?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut local = Vec::new();
+    let mut local_names = HashSet::new();
+    let mut remote_raw = Vec::new();
+
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\x1f');
+        let is_current = parts.next() == Some("*");
+        let Some(name) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let full_ref = parts.next().unwrap_or("");
+        let is_remote = full_ref.starts_with("refs/remotes/");
+        let upstream = parts
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if is_remote {
+            if name.ends_with("/HEAD") || !name.contains('/') {
+                continue;
+            }
+            remote_raw.push(GitBranchInfo {
+                name: name.to_string(),
+                is_current: false,
+                is_remote: true,
+                upstream,
+            });
+        } else {
+            local_names.insert(name.to_string());
+            local.push(GitBranchInfo {
+                name: name.to_string(),
+                is_current,
+                is_remote: false,
+                upstream,
+            });
+        }
+    }
+
+    // Pin the current branch at index 0 while preserving -committerdate order for the rest.
+    if let Some(pos) = local.iter().position(|b| b.is_current) {
+        let cur = local.remove(pos);
+        local.insert(0, cur);
+    }
+
+    for rb in remote_raw {
+        let short = rb.name.split_once('/').map(|(_, s)| s).unwrap_or(&rb.name);
+        if !local_names.contains(short) {
+            local.push(rb);
+        }
+    }
+    Ok(local)
+}
+
+fn ref_exists(repo_root: &Path, full_ref: &str) -> bool {
+    run_git(repo_root, &["show-ref", "--verify", "--quiet", full_ref])
+        .is_ok_and(|o| o.status.success())
+}
+
+fn checkout_branch_sync(repo_root: &Path, branch: &str) -> Result<String, VfsError> {
+    let target = branch.trim();
+    if target.is_empty() {
+        return Err(VfsError::Other("branch name cannot be empty".into()));
+    }
+    let local_ref = format!("refs/heads/{target}");
+    if ref_exists(repo_root, &local_ref) {
+        ensure_ok(
+            run_git(repo_root, &["checkout", target])?,
+            "git checkout failed",
+        )?;
+        return Ok(target.to_string());
+    }
+    let remote_ref = format!("refs/remotes/{target}");
+    if ref_exists(repo_root, &remote_ref) {
+        let local_name = target.split_once('/').map(|(_, s)| s).unwrap_or(target);
+        let tracked = run_git(repo_root, &["checkout", "--track", target])?;
+        if tracked.status.success() {
+            return Ok(local_name.to_string());
+        }
+        ensure_ok(
+            run_git(repo_root, &["checkout", target])?,
+            "git checkout failed",
+        )?;
+        return Ok(local_name.to_string());
+    }
+    ensure_ok(
+        run_git(repo_root, &["checkout", target])?,
+        "git checkout failed",
+    )?;
+    Ok(target.to_string())
+}
+
+fn create_branch_sync(repo_root: &Path, name: &str) -> Result<String, VfsError> {
+    let target = name.trim();
+    if target.is_empty() || target.contains(char::is_whitespace) {
+        return Err(VfsError::Other(
+            "branch name cannot be empty or contain spaces".into(),
+        ));
+    }
+    ensure_ok(
+        run_git(repo_root, &["checkout", "-b", target])?,
+        "git checkout -b failed",
+    )?;
+    Ok(target.to_string())
+}
+
 impl GitProvider for LocalGitProvider {
     fn inspect_dir(&self, dir: &Path) -> BoxFuture<'_, Option<GitRepoSnapshot>> {
         let dir = dir.to_path_buf();
@@ -587,6 +711,31 @@ impl GitProvider for LocalGitProvider {
         })
     }
 
+    fn list_branches(&self, repo_root: &Path) -> BoxFuture<'_, Result<Vec<GitBranchInfo>, VfsError>> {
+        let root = repo_root.to_path_buf();
+        Box::pin(async move { smol::unblock(move || list_branches_sync(&root)).await })
+    }
+
+    fn checkout_branch(
+        &self,
+        repo_root: &Path,
+        branch: &str,
+    ) -> BoxFuture<'_, Result<String, VfsError>> {
+        let root = repo_root.to_path_buf();
+        let target = branch.to_string();
+        Box::pin(async move { smol::unblock(move || checkout_branch_sync(&root, &target)).await })
+    }
+
+    fn create_branch(
+        &self,
+        repo_root: &Path,
+        name: &str,
+    ) -> BoxFuture<'_, Result<String, VfsError>> {
+        let root = repo_root.to_path_buf();
+        let target = name.to_string();
+        Box::pin(async move { smol::unblock(move || create_branch_sync(&root, &target)).await })
+    }
+
     fn clone_repo(
         &self,
         clone_url: &str,
@@ -719,5 +868,37 @@ mod tests {
 
         let cdiff = commit_diff_sync(root, &log[0].full_sha).unwrap();
         assert!(cdiff.lines.iter().any(|l| l.text.contains("println!")));
+    }
+
+    #[test]
+    fn lists_creates_and_switches_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git_in(root, &["init"]);
+        std::fs::write(root.join("README.md"), "hello\n").unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-m", "initial"]);
+
+        let provider = LocalGitProvider::new();
+        let branches = smol::block_on(provider.list_branches(root)).unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].name, "main");
+        assert!(branches[0].is_current);
+        assert!(!branches[0].is_remote);
+
+        let created = smol::block_on(provider.create_branch(root, "feat/switcher")).unwrap();
+        assert_eq!(created, "feat/switcher");
+        let snap = inspect_dir_sync(root).unwrap();
+        assert_eq!(snap.branch, "feat/switcher");
+
+        let branches = smol::block_on(provider.list_branches(root)).unwrap();
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0].name, "feat/switcher");
+        assert!(branches[0].is_current);
+        assert!(branches.iter().any(|b| b.name == "main" && !b.is_current));
+
+        let switched = smol::block_on(provider.checkout_branch(root, "main")).unwrap();
+        assert_eq!(switched, "main");
+        assert_eq!(inspect_dir_sync(root).unwrap().branch, "main");
     }
 }

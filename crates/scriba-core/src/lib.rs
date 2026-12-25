@@ -16,8 +16,8 @@ pub mod volume;
 
 pub use error::{InteropError, VfsError};
 pub use git::{
-    GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView, GitFileChange, GitFileState,
-    GitProvider, GitRepoSnapshot,
+    GitBranchInfo, GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView, GitFileChange,
+    GitFileState, GitProvider, GitRepoSnapshot,
 };
 pub use interop::{
     ClipboardAction, DesktopApp, DesktopInterop, FileClipboardPayload, FileManagerCommand,

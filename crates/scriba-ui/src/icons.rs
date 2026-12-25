@@ -183,6 +183,10 @@ pub const ICON_REFRESH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" 
   <path d="M13 8A5 5 0 1 1 11.4 4.35L13 6M13 2.75V6H9.75" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"#;
 
+pub const ICON_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M4.25 6.25L8 10L11.75 6.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
 /// Renders a crisp monochrome SVG icon tinted with `color`.
 pub fn render_mono_svg(data: &'static [u8], size_px: f32, color: gpui::Hsla) -> AnyElement {
     svg()

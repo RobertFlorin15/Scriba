@@ -88,6 +88,15 @@ pub struct GitDiffView {
     pub truncated: bool,
 }
 
+/// Local or remote branch entry listed inside the Git branch switcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub upstream: Option<String>,
+}
+
 /// Complete Git status snapshot for a local repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitRepoSnapshot {
@@ -170,6 +179,17 @@ pub trait GitProvider: Send + Sync {
     fn commit(&self, repo_root: &Path, message: &str) -> BoxFuture<'_, Result<String, VfsError>>;
     fn pull(&self, repo_root: &Path) -> BoxFuture<'_, Result<String, VfsError>>;
     fn push(&self, repo_root: &Path) -> BoxFuture<'_, Result<String, VfsError>>;
+    fn list_branches(&self, repo_root: &Path) -> BoxFuture<'_, Result<Vec<GitBranchInfo>, VfsError>>;
+    fn checkout_branch(
+        &self,
+        repo_root: &Path,
+        branch: &str,
+    ) -> BoxFuture<'_, Result<String, VfsError>>;
+    fn create_branch(
+        &self,
+        repo_root: &Path,
+        name: &str,
+    ) -> BoxFuture<'_, Result<String, VfsError>>;
     fn clone_repo(
         &self,
         clone_url: &str,

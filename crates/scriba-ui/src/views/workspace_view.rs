@@ -44,7 +44,7 @@ use crate::views::command_palette::{
     CommandPaletteState, PaletteCommandId, render_command_palette,
 };
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
-use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel};
+use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel, simple_tooltip};
 use crate::views::ops_ui::{
     render_auth_modal, render_conflict_modal, render_name_dialog, render_open_with_modal,
     render_ops_drawer, render_toast,
@@ -1020,6 +1020,9 @@ impl WorkspaceView {
                 view.git_snapshot = snap;
                 if changed_root {
                     view.git_panel.history.clear();
+                    view.git_panel.branches.clear();
+                    view.git_panel.branch_picker_open = false;
+                    view.git_panel.branch_query.clear();
                     view.git_panel.selected_change = None;
                     view.git_panel.selected_commit = None;
                     view.git_panel.diff = None;
@@ -1300,6 +1303,180 @@ impl WorkspaceView {
             });
         })
         .detach();
+    }
+
+    pub fn toggle_git_branch_picker(&mut self, cx: &mut Context<Self>) {
+        self.git_panel.branch_picker_open = !self.git_panel.branch_picker_open;
+        if self.git_panel.branch_picker_open {
+            self.git_panel.branch_query.clear();
+            self.git_panel.editing_commit = false;
+            self.input_mode = InputMode::None;
+            self.git_load_branches(cx);
+        } else {
+            self.git_panel.branch_query.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn git_load_branches(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        self.git_panel.branches_loading = true;
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.list_branches(&root).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.branches_loading = false;
+                match res {
+                    Ok(branches) => view.git_panel.branches = branches,
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Failed to list branches: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_checkout_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
+        self.git_panel.branch_picker_open = false;
+        self.git_panel.branch_query.clear();
+        self.git_panel.busy_action = Some("checkout");
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.checkout_branch(&root, &branch).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.busy_action = None;
+                match res {
+                    Ok(switched) => {
+                        view.git_panel.diff = None;
+                        view.git_panel.selected_change = None;
+                        view.git_panel.selected_commit = None;
+                        view.git_panel.branches.clear();
+                        let active = view.active_pane;
+                        view.refresh_pane(active, cx);
+                        view.refresh_git_state(cx);
+                        view.git_load_history(cx);
+                        view.show_toast(
+                            format!("Switched to branch \"{switched}\""),
+                            false,
+                            None,
+                            Duration::from_secs(3),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Checkout failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(5),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn git_create_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+            return;
+        };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
+        self.git_panel.branch_picker_open = false;
+        self.git_panel.branch_query.clear();
+        self.git_panel.busy_action = Some("create_branch");
+        cx.notify();
+        let git = self.services.git.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = git.create_branch(&root, &name).await;
+            let _ = this.update(cx, |view, cx| {
+                view.git_panel.busy_action = None;
+                match res {
+                    Ok(created) => {
+                        view.git_panel.diff = None;
+                        view.git_panel.selected_change = None;
+                        view.git_panel.selected_commit = None;
+                        view.git_panel.branches.clear();
+                        let active = view.active_pane;
+                        view.refresh_pane(active, cx);
+                        view.refresh_git_state(cx);
+                        view.git_load_history(cx);
+                        view.show_toast(
+                            format!("Created branch \"{created}\""),
+                            false,
+                            None,
+                            Duration::from_secs(3),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Create branch failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(5),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn git_confirm_branch_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.git_panel.branch_query.trim().to_string();
+        if query.is_empty() {
+            self.git_panel.branch_picker_open = false;
+            cx.notify();
+            return;
+        }
+        if let Some(exact) = self
+            .git_panel
+            .branches
+            .iter()
+            .find(|b| b.name == query)
+            .map(|b| b.name.clone())
+        {
+            self.git_checkout_branch(exact, cx);
+            return;
+        }
+        let needle = query.to_lowercase();
+        if let Some(first) = self
+            .git_panel
+            .branches
+            .iter()
+            .find(|b| b.name.to_lowercase().contains(&needle))
+            .map(|b| b.name.clone())
+        {
+            self.git_checkout_branch(first, cx);
+            return;
+        }
+        if !query.contains(char::is_whitespace) {
+            self.git_create_branch(query, cx);
+        }
     }
 
     /// Navigates a pane's active tab to `uri`, streaming batches off the main thread.
@@ -1972,6 +2149,40 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        if self.git_panel.branch_picker_open {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => {
+                    self.git_panel.branch_picker_open = false;
+                    self.git_panel.branch_query.clear();
+                    cx.notify();
+                }
+                "enter" => {
+                    self.git_confirm_branch_query(cx);
+                }
+                "backspace" => {
+                    self.git_panel.branch_query.pop();
+                    cx.notify();
+                }
+                "u" if mods.control => {
+                    self.git_panel.branch_query.clear();
+                    cx.notify();
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                    {
+                        self.git_panel.branch_query.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.git_panel.editing_commit {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
@@ -2350,6 +2561,8 @@ impl WorkspaceView {
             self.git_load_history(cx);
         } else if !self.git_panel_visible {
             self.git_panel.editing_commit = false;
+            self.git_panel.branch_picker_open = false;
+            self.git_panel.branch_query.clear();
         }
         cx.notify();
     }
@@ -2437,6 +2650,12 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.git_panel.branch_picker_open {
+            self.git_panel.branch_picker_open = false;
+            self.git_panel.branch_query.clear();
+            cx.notify();
+            return;
+        }
         if self.git_panel.editing_commit {
             self.git_panel.editing_commit = false;
             cx.notify();
@@ -3051,6 +3270,7 @@ impl WorkspaceView {
                                     t.text_secondary
                                 })
                                 .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                .tooltip(simple_tooltip("Toggle Git Inspector (Ctrl+G)", t))
                                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                                     cx.stop_propagation();
                                 })
@@ -3955,6 +4175,7 @@ impl Render for WorkspaceView {
         let zoom = self.grid_zoom();
         self.last_grid_cols = (pane_w / zoom.tile_min_w).floor().clamp(2.0, 12.0) as usize;
         let inner_context = if self.input_mode.is_active()
+            || self.git_panel.branch_picker_open
             || self.git_panel.editing_commit
             || self.auth_modal.is_some()
             || self.fuzzy_finder.is_some()
