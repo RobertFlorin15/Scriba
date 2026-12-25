@@ -54,6 +54,76 @@ pub struct FilterSpec {
     pub query: String,
 }
 
+fn is_word_sep(ch: char) -> bool {
+    matches!(ch, ' ' | '-' | '_' | '.' | '/' | '(' | '[')
+}
+
+fn find_word_boundary(haystack: &str, needle: &str) -> Option<usize> {
+    haystack.match_indices(needle).find_map(|(idx, _)| {
+        if idx == 0 {
+            Some(0)
+        } else if haystack[..idx].chars().next_back().is_some_and(is_word_sep) {
+            Some(idx)
+        } else {
+            None
+        }
+    })
+}
+
+/// Scores a file or folder name against a lowercased query and its whitespace-separated tokens.
+///
+/// Lower tiers sort first:
+/// - `0`: exact name or exact stem match
+/// - `1`: prefix match
+/// - `2`: word-boundary match (all tokens start at a word boundary)
+/// - `3`: mid-word substring match
+fn search_match_rank(name: &str, query_lower: &str, tokens: &[&str]) -> Option<(u8, usize)> {
+    let name_lower = name.to_lowercase();
+    if tokens.len() == 1 {
+        let q = tokens[0];
+        let stem = name_lower
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&name_lower);
+        if name_lower == q || stem == q {
+            return Some((0, 0));
+        }
+        if name_lower.starts_with(q) {
+            return Some((1, 0));
+        }
+        if let Some(idx) = find_word_boundary(&name_lower, q) {
+            return Some((2, idx));
+        }
+        return name_lower.find(q).map(|idx| (3, idx));
+    }
+
+    if !tokens.iter().all(|t| name_lower.contains(t)) {
+        return None;
+    }
+    if name_lower == query_lower {
+        return Some((0, 0));
+    }
+    if name_lower.starts_with(query_lower) {
+        return Some((1, 0));
+    }
+    if let Some(idx) = find_word_boundary(&name_lower, query_lower) {
+        return Some((2, idx));
+    }
+    if tokens
+        .iter()
+        .all(|t| find_word_boundary(&name_lower, t).is_some())
+    {
+        if name_lower.starts_with(tokens[0]) {
+            return Some((2, 0));
+        }
+        let first_pos = find_word_boundary(&name_lower, tokens[0]).unwrap_or(0);
+        return Some((2, first_pos));
+    }
+    let first_pos = name_lower.find(tokens[0]).unwrap_or(0);
+    Some((3, first_pos))
+}
+
 /// Computes the filtered and sorted permutation of indices into `entries`.
 ///
 /// Designed to run on a background executor without mutating or cloning
@@ -63,25 +133,12 @@ pub fn compute_visible_indices(
     sort: &SortSpec,
     filter: &FilterSpec,
 ) -> Vec<usize> {
-    let query_lower = filter.query.trim().to_ascii_lowercase();
-    let has_query = !query_lower.is_empty();
+    let query_lower = filter.query.trim().to_lowercase();
+    let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+    let has_query = !tokens.is_empty();
+    let show_hidden = filter.show_hidden || query_lower.starts_with('.');
 
-    let mut indices: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            if !filter.show_hidden && entry.is_hidden {
-                return false;
-            }
-            if has_query && !entry.name.to_ascii_lowercase().contains(&query_lower) {
-                return false;
-            }
-            true
-        })
-        .map(|(ix, _)| ix)
-        .collect();
-
-    indices.sort_unstable_by(|&a_ix, &b_ix| {
+    let compare_entries = |a_ix: usize, b_ix: usize| -> Ordering {
         let a = &entries[a_ix];
         let b = &entries[b_ix];
 
@@ -110,9 +167,38 @@ pub fn compute_visible_indices(
         };
 
         ordered.then_with(|| compare_ascii_ci(&a.name, &b.name))
+    };
+
+    if !has_query {
+        let mut indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| show_hidden || !entry.is_hidden)
+            .map(|(ix, _)| ix)
+            .collect();
+        indices.sort_unstable_by(|&a_ix, &b_ix| compare_entries(a_ix, b_ix));
+        return indices;
+    }
+
+    let mut ranked: Vec<(usize, (u8, usize))> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, entry)| {
+            if !show_hidden && entry.is_hidden {
+                return None;
+            }
+            let rank = search_match_rank(&entry.name, &query_lower, &tokens)?;
+            Some((ix, rank))
+        })
+        .collect();
+
+    ranked.sort_unstable_by(|&(a_ix, a_rank), &(b_ix, b_rank)| {
+        a_rank
+            .cmp(&b_rank)
+            .then_with(|| compare_entries(a_ix, b_ix))
     });
 
-    indices
+    ranked.into_iter().map(|(ix, _)| ix).collect()
 }
 
 fn compare_ascii_ci(a: &str, b: &str) -> Ordering {
@@ -243,5 +329,65 @@ mod tests {
         );
         assert_eq!(idx_filtered.len(), 1);
         assert_eq!(entries[idx_filtered[0]].name, ".secret");
+    }
+
+    #[test]
+    fn ranks_search_results_like_nautilus() {
+        let entries = vec![
+            make_entry("repro.txt", FileKind::File, 10, false, 1),
+            make_entry("Default Project", FileKind::Directory, 0, false, 2),
+            make_entry("MatLab - projects", FileKind::Directory, 0, false, 3),
+            make_entry("proiectpula.zip", FileKind::File, 20, false, 4),
+            make_entry("prompt_spalatorie.md", FileKind::File, 30, false, 5),
+            make_entry("Programare", FileKind::Directory, 0, false, 6),
+            make_entry("proiectpula", FileKind::Directory, 0, false, 7),
+            make_entry("pro", FileKind::Directory, 0, false, 8),
+            make_entry(".gitignore", FileKind::File, 5, true, 9),
+        ];
+
+        let idx = compute_visible_indices(
+            &entries,
+            &SortSpec::default(),
+            &FilterSpec {
+                show_hidden: false,
+                query: "pro".into(),
+            },
+        );
+        let names: Vec<&str> = idx.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "pro",
+                "Programare",
+                "proiectpula",
+                "proiectpula.zip",
+                "prompt_spalatorie.md",
+                "Default Project",
+                "MatLab - projects",
+                "repro.txt",
+            ]
+        );
+
+        let multi = compute_visible_indices(
+            &entries,
+            &SortSpec::default(),
+            &FilterSpec {
+                show_hidden: false,
+                query: "mat pro".into(),
+            },
+        );
+        let multi_names: Vec<&str> = multi.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(multi_names, vec!["MatLab - projects"]);
+
+        let hidden = compute_visible_indices(
+            &entries,
+            &SortSpec::default(),
+            &FilterSpec {
+                show_hidden: false,
+                query: ".git".into(),
+            },
+        );
+        let hidden_names: Vec<&str> = hidden.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(hidden_names, vec![".gitignore"]);
     }
 }

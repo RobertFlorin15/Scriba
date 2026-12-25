@@ -118,6 +118,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("pagedown", PageDown, Some("FilePane")),
         KeyBinding::new("ctrl-d", PageDown, Some("FilePane")),
         KeyBinding::new("/", StartFilter, Some("FilePane")),
+        KeyBinding::new("ctrl-f", StartFilter, Some("FilePane")),
         KeyBinding::new("tab", FocusNextPane, Some("FilePane")),
         KeyBinding::new("ctrl-c", CopySelected, Some("FilePane")),
         KeyBinding::new("ctrl-x", CutSelected, Some("FilePane")),

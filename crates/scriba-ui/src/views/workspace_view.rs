@@ -1655,20 +1655,20 @@ impl WorkspaceView {
                     return;
                 }
                 let tab = pane.tab_mut();
-                let target_uri = preserve_uri.or_else(|| tab.model.selected_uri());
+                let target_uri = preserve_uri.clone().or_else(|| tab.model.selected_uri());
                 tab.model.visible_indices = indices;
                 let filtering = !tab.model.filter.query.is_empty();
-                let target_visible = target_uri.as_ref().is_some_and(|uri| {
-                    tab.model.visible_indices.iter().any(|&ix| {
-                        tab.model
-                            .entries
-                            .get(ix)
-                            .is_some_and(|entry| &entry.uri == uri)
-                    })
-                });
                 if filtering {
-                    if target_visible {
-                        if let Some(uri) = target_uri {
+                    let preserved_visible = preserve_uri.as_ref().is_some_and(|uri| {
+                        tab.model.visible_indices.iter().any(|&ix| {
+                            tab.model
+                                .entries
+                                .get(ix)
+                                .is_some_and(|entry| &entry.uri == uri)
+                        })
+                    });
+                    if preserved_visible {
+                        if let Some(uri) = preserve_uri {
                             tab.model.select_uri(&uri);
                         }
                     } else if !tab.model.visible_indices.is_empty() {
