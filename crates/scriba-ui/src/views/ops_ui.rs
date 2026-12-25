@@ -13,6 +13,7 @@ pub fn render_ops_drawer(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) 
         return None;
     }
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let mut rows = Vec::new();
 
     for (op_id, prog) in &view.op_progress {
@@ -60,7 +61,7 @@ pub fn render_ops_drawer(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) 
                         .child(div().text_color(t.text_primary).child(prog.label.clone()))
                         .child(
                             div()
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_color(match prog.state {
                                     OpState::Failed(_) => t.danger,
                                     OpState::Completed => t.accent_exec,
@@ -152,6 +153,7 @@ pub fn render_conflict_modal(
 ) -> Option<AnyElement> {
     let req = view.active_conflict.as_ref()?;
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let src_name = req.source.file_name().unwrap_or_default();
     let dst_path = req.destination.display_path();
     let src_sz = format_size(req.source_size, false);
@@ -192,7 +194,7 @@ pub fn render_conflict_modal(
                     )
                     .child(
                         div()
-                            .font_family("monospace")
+                            .font_family(mono)
                             .text_color(t.text_muted)
                             .child(format!("Source: {src_name} ({src_sz})   Existing: {dst_sz}")),
                     )
@@ -398,6 +400,7 @@ pub fn render_auth_modal(
 ) -> Option<AnyElement> {
     let auth = view.auth_modal.as_ref()?;
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let masked = "•".repeat(auth.password_buf.chars().count());
     let need_user = auth.needs_username;
 
@@ -451,7 +454,7 @@ pub fn render_auth_modal(
                                         })
                                         .flex()
                                         .items_center()
-                                        .font_family("monospace")
+                                        .font_family(mono.clone())
                                         .text_color(t.text_primary)
                                         .child(auth.username_buf.clone()),
                                 ),
@@ -477,7 +480,7 @@ pub fn render_auth_modal(
                                     })
                                     .flex()
                                     .items_center()
-                                    .font_family("monospace")
+                                    .font_family(mono)
                                     .text_color(t.text_primary)
                                     .child(format!("{masked}▏")),
                             ),

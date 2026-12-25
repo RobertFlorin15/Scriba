@@ -100,6 +100,7 @@ pub fn render_command_palette(
 ) -> Option<AnyElement> {
     let state = view.command_palette.as_ref()?;
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let items = state.filtered();
 
     let mut rows = div().flex().flex_col().gap_0p5().max_h(px(340.0)).overflow_hidden();
@@ -129,7 +130,7 @@ pub fn render_command_palette(
                 .child(cmd.label)
                 .child(
                     div()
-                        .font_family("monospace")
+                        .font_family(mono.clone())
                         .text_color(t.text_muted)
                         .child(cmd.shortcut),
                 ),
@@ -167,7 +168,7 @@ pub fn render_command_palette(
                             .flex()
                             .items_center()
                             .text_xs()
-                            .font_family("monospace")
+                            .font_family(mono)
                             .text_color(t.text_primary)
                             .child(format!("> {}▏", state.query)),
                     )

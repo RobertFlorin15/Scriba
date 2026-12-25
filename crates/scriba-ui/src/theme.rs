@@ -83,7 +83,8 @@ impl Theme {
 
 pub const ROW_HEIGHT_PX: f32 = 26.0;
 pub const HEADER_HEIGHT_PX: f32 = 26.0;
-pub const TAB_BAR_HEIGHT_PX: f32 = 36.0;
+pub const HEADER_BAR_HEIGHT_PX: f32 = 44.0;
+pub const TAB_BAR_HEIGHT_PX: f32 = 30.0;
 pub const PATH_BAR_HEIGHT_PX: f32 = 30.0;
 pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
 pub const SIDEBAR_WIDTH_PX: f32 = 224.0;

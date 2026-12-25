@@ -40,7 +40,7 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,scriba=info,fontdb=error")),
         )
         .init();
 
@@ -67,6 +67,9 @@ fn main() {
         })
         .unwrap_or_else(|| interop.user_dirs().home);
 
+    let ui_font = resolve_system_font("sans-serif", "Noto Sans");
+    let mono_font = resolve_system_font("monospace", "DejaVu Sans Mono");
+
     let services = AppServices {
         vfs,
         interop,
@@ -75,6 +78,8 @@ fn main() {
         auth_requests,
         file_manager_commands,
         theme_events,
+        ui_font,
+        mono_font,
     };
 
     application()
@@ -106,4 +111,17 @@ fn main() {
             )
             .detach_and_log_err(cx);
         });
+}
+
+fn resolve_system_font(pattern: &str, fallback: &'static str) -> gpui::SharedString {
+    std::process::Command::new("fc-match")
+        .args(["--format=%{family}", pattern])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(gpui::SharedString::from)
+        .unwrap_or_else(|| gpui::SharedString::from(fallback))
 }

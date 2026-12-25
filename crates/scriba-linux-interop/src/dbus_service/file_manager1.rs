@@ -57,7 +57,7 @@ pub fn start_file_manager1_service() -> async_channel::Receiver<FileManagerComma
                 match builder.build().await {
                     Ok(conn) => {
                         if let Err(err) = conn.request_name("org.freedesktop.FileManager1").await {
-                            tracing::info!(
+                            tracing::debug!(
                                 error = %err,
                                 "org.freedesktop.FileManager1 already owned; serving io.github.scriba.Scriba"
                             );

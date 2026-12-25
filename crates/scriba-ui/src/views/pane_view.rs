@@ -6,7 +6,7 @@ use gpui::{
 use scriba_core::{FileKind, FileOperation, ScribaUri, SortDirection, SortField};
 
 use crate::format::{format_modified, format_size, format_unix_mode};
-use crate::icons::render_entry_icon;
+use crate::icons::{ICON_STAR_FILLED_SVG, ICON_STAR_SVG, render_entry_icon, render_mono_svg};
 use crate::state::{GridZoomMetrics, InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
 use crate::views::workspace_view::WorkspaceView;
@@ -19,6 +19,7 @@ pub fn render_pane(
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let is_active = view.active_pane == pane_id;
     let pane = view.pane_state(pane_id);
     let tab = pane.tab();
@@ -29,7 +30,9 @@ pub fn render_pane(
     let show_split_accent = view.split_enabled;
     let is_trash = tab.uri.scheme() == "trash";
 
-    let path_bar = render_path_bar(view, pane_id, is_active, cx);
+    let path_bar = view
+        .split_enabled
+        .then(|| render_path_bar(view, pane_id, cx));
 
     let header = div()
         .h(px(HEADER_HEIGHT_PX))
@@ -84,7 +87,7 @@ pub fn render_pane(
                 .w(px(90.0))
                 .flex_shrink_0()
                 .text_right()
-                .font_family("monospace")
+                .font_family(mono)
                 .child("Mode"),
         );
 
@@ -156,8 +159,12 @@ pub fn render_pane(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, _window, cx| {
-                if this.active_pane != pane_id {
+                let cleared = this.clear_path_edit();
+                let pane_changed = this.active_pane != pane_id;
+                if pane_changed {
                     this.active_pane = pane_id;
+                }
+                if cleared || pane_changed {
                     cx.notify();
                 }
             }),
@@ -196,7 +203,7 @@ pub fn render_pane(
                 cx.stop_propagation();
             }
         }))
-        .child(path_bar)
+        .when_some(path_bar, |el, bar| el.child(bar))
         .when_some(trash_bar, |el, bar| el.child(bar))
         .when_some(inline_prompt, |el, prompt| el.child(prompt))
         .when(view_mode == ViewMode::List, |el| el.child(header))
@@ -223,6 +230,7 @@ fn render_list(
         visible_len,
         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
             let t = this.theme;
+            let mono = this.services.mono_font.clone();
             let pane_is_active = this.active_pane == pane_id;
             let model = &this.pane_state(pane_id).tab().model;
             let mut rows = Vec::with_capacity(range.len());
@@ -289,6 +297,7 @@ fn render_list(
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                this.clear_path_edit();
                                 this.active_pane = pane_id;
                                 {
                                     let model = &mut this.pane_state_mut(pane_id).tab_mut().model;
@@ -343,7 +352,7 @@ fn render_list(
                                 .w(px(82.0))
                                 .flex_shrink_0()
                                 .text_right()
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_color(t.text_secondary)
                                 .child(size_str),
                         )
@@ -352,7 +361,7 @@ fn render_list(
                                 .w(px(132.0))
                                 .flex_shrink_0()
                                 .text_right()
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_color(t.text_secondary)
                                 .child(mod_str),
                         )
@@ -361,7 +370,7 @@ fn render_list(
                                 .w(px(90.0))
                                 .flex_shrink_0()
                                 .text_right()
-                                .font_family("monospace")
+                                .font_family(mono.clone())
                                 .text_color(t.text_muted)
                                 .child(mode_str),
                         ),
@@ -467,6 +476,7 @@ fn render_grid(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    this.clear_path_edit();
                                     this.active_pane = pane_id;
                                     {
                                         let model =
@@ -608,44 +618,11 @@ fn render_trash_bar(
 fn render_path_bar(
     view: &WorkspaceView,
     pane_id: PaneId,
-    is_active: bool,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let t = view.theme;
     let uri = &view.pane_state(pane_id).tab().uri;
-
-    if is_active
-        && let InputMode::PathEdit { buffer } = &view.input_mode
-    {
-        return div()
-            .h(px(PATH_BAR_HEIGHT_PX))
-            .flex_shrink_0()
-            .w_full()
-            .px_2()
-            .bg(t.bg_toolbar)
-            .border_b_1()
-            .border_color(t.border_focused)
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .h(px(22.0))
-                    .px_2()
-                    .rounded(px(3.0))
-                    .bg(t.bg_input)
-                    .border_1()
-                    .border_color(t.border_focused)
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_family("monospace")
-                    .text_color(t.text_primary)
-                    .child(format!("{buffer}▏")),
-            )
-            .into_any_element();
-    }
-
+    let is_active = view.active_pane == pane_id;
     let crumbs = uri.breadcrumbs();
     let last_ix = crumbs.len().saturating_sub(1);
     let is_bookmarked = view.bookmarks.iter().any(|b| b.uri == *uri);
@@ -670,7 +647,12 @@ fn render_path_bar(
             cx.notify();
         }));
 
-    let mut crumbs_row = div().flex().items_center().gap_0p5().min_w_0().overflow_hidden();
+    let mut crumbs_row = div()
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .min_w_0()
+        .overflow_hidden();
     for (ix, (label, target_uri)) in crumbs.into_iter().enumerate() {
         let is_last = ix == last_ix;
         if ix > 1 {
@@ -684,11 +666,14 @@ fn render_path_bar(
                 )))
                 .px_1p5()
                 .py_0p5()
-                .rounded(px(3.0))
+                .rounded(px(4.0))
                 .cursor_pointer()
                 .text_xs()
-                .font_family("monospace")
-                .when(is_last, |el| el.text_color(t.text_primary))
+                .when(is_last && is_active, |el| {
+                    el.font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                })
+                .when(is_last && !is_active, |el| el.text_color(t.text_secondary))
                 .when(!is_last, |el| {
                     el.text_color(t.text_secondary)
                         .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
@@ -708,13 +693,14 @@ fn render_path_bar(
     row = row.child(crumbs_row).child(
         div()
             .id(SharedString::from(format!("{}-pin", pane_id.element_key())))
-            .px_1p5()
-            .py_0p5()
-            .rounded(px(3.0))
-            .text_xs()
+            .w(px(22.0))
+            .h(px(22.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_pointer()
-            .text_color(if is_bookmarked { t.warning } else { t.text_muted })
-            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+            .hover(|s| s.bg(t.bg_hover))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _ev, _w, cx| {
@@ -723,7 +709,19 @@ fn render_path_bar(
                     cx.stop_propagation();
                 }),
             )
-            .child(if is_bookmarked { "Pinned" } else { "Pin" }),
+            .child(render_mono_svg(
+                if is_bookmarked {
+                    ICON_STAR_FILLED_SVG
+                } else {
+                    ICON_STAR_SVG
+                },
+                13.0,
+                if is_bookmarked {
+                    t.warning
+                } else {
+                    t.text_muted
+                },
+            )),
     );
 
     row.into_any_element()
@@ -731,6 +729,7 @@ fn render_path_bar(
 
 fn render_inline_prompt(view: &WorkspaceView) -> Option<AnyElement> {
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let (label, buffer) = match &view.input_mode {
         InputMode::Filter { buffer } => ("FILTER", buffer),
         InputMode::NewFolder { buffer } => ("NEW DIR", buffer),
@@ -757,14 +756,14 @@ fn render_inline_prompt(view: &WorkspaceView) -> Option<AnyElement> {
                     .py_0p5()
                     .rounded(px(2.0))
                     .bg(t.bg_selected)
-                    .font_family("monospace")
+                    .font_family(mono.clone())
                     .text_color(t.accent)
                     .child(label),
             )
             .child(
                 div()
                     .flex_1()
-                    .font_family("monospace")
+                    .font_family(mono)
                     .text_color(t.text_primary)
                     .child(format!("{buffer}▏")),
             )

@@ -30,6 +30,7 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
         return None;
     }
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let entry = view.active_pane_state().tab().model.selected_entry()?;
 
     let body: AnyElement = match view.preview_state.as_ref().filter(|p| p.uri == entry.uri) {
@@ -55,7 +56,7 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                 .p_2()
                 .bg(t.bg_input)
                 .rounded(px(4.0))
-                .font_family("monospace")
+                .font_family(mono.clone())
                 .text_xs()
                 .text_color(t.text_secondary)
                 .child(text.clone())
@@ -145,7 +146,7 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                     .flex_col()
                     .gap_1()
                     .text_xs()
-                    .font_family("monospace")
+                    .font_family(mono)
                     .child(meta_row("MIME", mime_label, t))
                     .child(meta_row(
                         "Size",

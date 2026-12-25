@@ -145,6 +145,59 @@ pub const ICON_WIN_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg
   <path d="M2.5 2.5L9.5 9.5M9.5 2.5L2.5 9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>
 </svg>"#;
 
+/// Crisp monochrome header bar & tab strip icons matching Nautilus's clean grammar.
+pub const ICON_SEARCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.35"/>
+  <path d="M10.4 10.4L13.5 13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_MENU_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M2.75 4.25H13.25M2.75 8H13.25M2.75 11.75H13.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M10 3.25L5.25 8L10 12.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M6 3.25L10.75 8L6 12.75" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_GRID_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.3"/>
+  <rect x="9" y="2.25" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.3"/>
+  <rect x="2.25" y="9" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.3"/>
+  <rect x="9" y="9" width="4.75" height="4.75" rx="1" stroke="currentColor" stroke-width="1.3"/>
+</svg>"#;
+
+pub const ICON_LIST_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <circle cx="3" cy="4" r="1" fill="currentColor"/>
+  <circle cx="3" cy="8" r="1" fill="currentColor"/>
+  <circle cx="3" cy="12" r="1" fill="currentColor"/>
+  <path d="M5.75 4H13.5M5.75 8H13.5M5.75 12H13.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_SIDEBAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <rect x="2" y="2.5" width="12" height="11" rx="1.6" stroke="currentColor" stroke-width="1.3"/>
+  <path d="M6 2.5V13.5" stroke="currentColor" stroke-width="1.3"/>
+</svg>"#;
+
+pub const ICON_STAR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M8 2.1L9.76 5.66L13.7 6.23L10.85 9.01L11.52 12.93L8 11.08L4.48 12.93L5.15 9.01L2.3 6.23L6.24 5.66L8 2.1Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_STAR_FILLED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M8 2.1L9.76 5.66L13.7 6.23L10.85 9.01L11.52 12.93L8 11.08L4.48 12.93L5.15 9.01L2.3 6.23L6.24 5.66L8 2.1Z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>
+</svg>"#;
+
+pub const ICON_PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+</svg>"#;
+
+pub const ICON_CLOSE_SM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>"#;
+
 /// Renders a crisp monochrome SVG icon tinted with `color`.
 pub fn render_mono_svg(data: &'static [u8], size_px: f32, color: gpui::Hsla) -> AnyElement {
     svg()

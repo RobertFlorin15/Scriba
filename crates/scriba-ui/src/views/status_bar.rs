@@ -7,6 +7,7 @@ use crate::views::workspace_view::WorkspaceView;
 /// Renders the compact bottom status bar with counts, selection info, and hints.
 pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
     let tab = view.active_pane_state().tab();
     let total = tab.model.entries.len();
     let visible = tab.model.visible_indices.len();
@@ -52,7 +53,7 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
                 .min_w_0()
                 .child(
                     div()
-                        .font_family("monospace")
+                        .font_family(mono.clone())
                         .text_color(t.text_secondary)
                         .flex_shrink_0()
                         .child(count_text),
@@ -60,7 +61,7 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
                 .child(
                     div()
                         .truncate()
-                        .font_family("monospace")
+                        .font_family(mono.clone())
                         .text_color(if view.status_message.is_some() {
                             t.accent
                         } else {
@@ -73,7 +74,7 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
             div()
                 .flex_shrink_0()
                 .text_color(t.text_muted)
-                .font_family("monospace")
+                .font_family(mono)
                 .child("Ctrl+P Find  Ctrl+Shift+P Cmds  Ctrl +/- Zoom  F4 Preview  Ctrl+\\ Split  / Filter"),
         )
         .into_any_element()

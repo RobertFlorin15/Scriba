@@ -76,6 +76,7 @@ pub fn render_fuzzy_finder(
 ) -> Option<AnyElement> {
     let state = view.fuzzy_finder.as_ref()?;
     let t = view.theme;
+    let mono = view.services.mono_font.clone();
 
     let mut rows = div().flex().flex_col().gap_0p5().max_h(px(320.0)).overflow_hidden();
     if state.matches.is_empty() {
@@ -174,7 +175,7 @@ pub fn render_fuzzy_finder(
                             .items_center()
                             .justify_between()
                             .text_xs()
-                            .font_family("monospace")
+                            .font_family(mono)
                             .child(
                                 div()
                                     .text_color(t.text_primary)

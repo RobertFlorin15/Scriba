@@ -5,8 +5,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
     AnyElement, AsyncApp, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
-    Styled, Task, WeakEntity, Window, WindowControlArea, div, prelude::FluentBuilder, px,
+    KeyDownEvent, MouseButton, ParentElement, Render, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, Task, WeakEntity, Window, WindowControlArea, div,
+    prelude::FluentBuilder, px,
 };
 use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
@@ -18,7 +19,10 @@ use scriba_core::{
 use crate::AppServices;
 use crate::config::{ScribaConfig, ThemeMode};
 use crate::icons::{
-    ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG, render_mono_svg,
+    ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG, ICON_GRID_SVG,
+    ICON_LIST_SVG, ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG,
+    ICON_STAR_FILLED_SVG, ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG,
+    ICON_WIN_RESTORE_SVG, render_mono_svg,
 };
 use crate::keymap::{
     CancelMode, CloseTab, CopySelected, CutSelected, DeletePermanent, ExtractSelected,
@@ -33,7 +37,7 @@ use crate::state::{
     DEFAULT_GRID_ZOOM_LEVEL, GRID_ZOOM_LEVELS, GridZoomMetrics, InputMode, PaneId, PaneState,
     TabState, ViewMode,
 };
-use crate::theme::{TAB_BAR_HEIGHT_PX, Theme};
+use crate::theme::{HEADER_BAR_HEIGHT_PX, SIDEBAR_WIDTH_PX, TAB_BAR_HEIGHT_PX, Theme};
 use crate::views::command_palette::{
     CommandPaletteState, PaletteCommandId, render_command_palette,
 };
@@ -104,6 +108,7 @@ pub struct WorkspaceView {
     pub command_palette: Option<CommandPaletteState>,
     pub last_grid_cols: usize,
     pub grid_zoom_level: usize,
+    pub menu_open: bool,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -315,6 +320,7 @@ impl WorkspaceView {
             command_palette: None,
             last_grid_cols: 6,
             grid_zoom_level: DEFAULT_GRID_ZOOM_LEVEL,
+            menu_open: false,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -670,6 +676,16 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Clears `InputMode::PathEdit` if active, returning `true` if state changed.
+    pub fn clear_path_edit(&mut self) -> bool {
+        if matches!(self.input_mode, InputMode::PathEdit { .. }) {
+            self.input_mode = InputMode::None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Navigates a pane's active tab to `uri`, streaming batches off the main thread.
     pub fn navigate_pane(
         &mut self,
@@ -678,6 +694,9 @@ impl WorkspaceView {
         push_history: bool,
         cx: &mut Context<Self>,
     ) {
+        if push_history || self.pane_state(pane_id).tab().uri != uri {
+            self.input_mode = InputMode::None;
+        }
         self.thumbnail_epoch = self.thumbnail_epoch.wrapping_add(1);
         let prev_selected = {
             let tab = self.pane_state(pane_id).tab();
@@ -1254,6 +1273,12 @@ impl WorkspaceView {
 
         match key {
             "escape" => {
+                if self.menu_open {
+                    self.menu_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if matches!(self.input_mode, InputMode::Filter { .. }) {
                     self.pane_state_mut(self.active_pane)
                         .tab_mut()
@@ -1408,6 +1433,7 @@ impl WorkspaceView {
     }
 
     fn on_go_back(&mut self, _: &GoBack, _: &mut Window, cx: &mut Context<Self>) {
+        let cleared = self.clear_path_edit();
         let pane_id = self.active_pane;
         let next = {
             let tab = self.pane_state_mut(pane_id).tab_mut();
@@ -1420,10 +1446,13 @@ impl WorkspaceView {
         };
         if let Some(uri) = next {
             self.navigate_pane(pane_id, uri, false, cx);
+        } else if cleared {
+            cx.notify();
         }
     }
 
     fn on_go_forward(&mut self, _: &GoForward, _: &mut Window, cx: &mut Context<Self>) {
+        let cleared = self.clear_path_edit();
         let pane_id = self.active_pane;
         let next = {
             let tab = self.pane_state_mut(pane_id).tab_mut();
@@ -1436,6 +1465,8 @@ impl WorkspaceView {
         };
         if let Some(uri) = next {
             self.navigate_pane(pane_id, uri, false, cx);
+        } else if cleared {
+            cx.notify();
         }
     }
 
@@ -1455,6 +1486,7 @@ impl WorkspaceView {
     }
 
     fn on_toggle_split(&mut self, _: &ToggleSplitPane, _: &mut Window, cx: &mut Context<Self>) {
+        self.clear_path_edit();
         self.split_enabled = !self.split_enabled;
         if self.split_enabled && self.right_pane.tab().model.entries.is_empty() {
             let uri = self.left_pane.tab().uri.clone();
@@ -1467,6 +1499,7 @@ impl WorkspaceView {
 
     fn on_focus_next_pane(&mut self, _: &FocusNextPane, _: &mut Window, cx: &mut Context<Self>) {
         if self.split_enabled {
+            self.clear_path_edit();
             self.active_pane = self.active_pane.other();
             cx.notify();
         }
@@ -1491,6 +1524,7 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.menu_open = false;
         self.command_palette = None;
         self.fuzzy_finder = Some(FuzzyFinderState::default());
         self.update_fuzzy_results(cx);
@@ -1503,6 +1537,7 @@ impl WorkspaceView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.menu_open = false;
         self.fuzzy_finder = None;
         self.command_palette = Some(CommandPaletteState::default());
         cx.notify();
@@ -1539,6 +1574,7 @@ impl WorkspaceView {
         let pane = self.pane_state_mut(self.active_pane);
         if pane.tabs.len() > 1 {
             pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
+            self.clear_path_edit();
             cx.notify();
         }
     }
@@ -1547,11 +1583,13 @@ impl WorkspaceView {
         let pane = self.pane_state_mut(self.active_pane);
         if pane.tabs.len() > 1 {
             pane.active_tab = (pane.active_tab + pane.tabs.len() - 1) % pane.tabs.len();
+            self.clear_path_edit();
             cx.notify();
         }
     }
 
     fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        self.clear_path_edit();
         self.refresh_pane(self.active_pane, cx);
     }
 
@@ -1562,7 +1600,10 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.fuzzy_finder.is_some() {
+        if self.menu_open {
+            self.menu_open = false;
+            cx.notify();
+        } else if self.fuzzy_finder.is_some() {
             self.fuzzy_finder = None;
             cx.notify();
         } else if self.command_palette.is_some() {
@@ -1736,205 +1777,827 @@ impl WorkspaceView {
         cx.quit();
     }
 
-    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let mono = self.services.mono_font.clone();
         let pane_id = self.active_pane;
-        let active_tab_ix = self.pane_state(pane_id).active_tab;
-        let tabs: Vec<(usize, String)> = self
-            .pane_state(pane_id)
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, tab)| (i, tab.title()))
-            .collect();
-        let show_hidden = self.pane_state(pane_id).tab().model.filter.show_hidden;
-        let view_mode = self.pane_state(pane_id).tab().view_mode;
-
+        let tab = self.pane_state(pane_id).tab();
+        let can_back = !tab.back_stack.is_empty();
+        let can_fwd = !tab.forward_stack.is_empty();
+        let view_mode = tab.view_mode;
+        let active_uri = tab.uri.clone();
+        let is_bookmarked = self.bookmarks.iter().any(|b| b.uri == active_uri);
         let is_maximized = window.is_maximized();
-        let mut tab_strip = div()
-            .flex()
-            .items_center()
-            .gap_1()
+        let editing_path = matches!(self.input_mode, InputMode::PathEdit { .. });
+
+        let path_pill_content: AnyElement = if let InputMode::PathEdit { buffer } = &self.input_mode
+        {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_family(mono)
+                .text_color(t.text_primary)
+                .child(format!("{buffer}▏"))
+                .into_any_element()
+        } else {
+            let crumbs = active_uri.breadcrumbs();
+            let last_ix = crumbs.len().saturating_sub(1);
+            let mut crumbs_row = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .overflow_hidden();
+            for (ix, (label, target_uri)) in crumbs.into_iter().enumerate() {
+                let is_last = ix == last_ix;
+                if ix > 1 {
+                    crumbs_row =
+                        crumbs_row.child(div().text_xs().text_color(t.text_muted).child("/"));
+                }
+                crumbs_row = crumbs_row.child(
+                    div()
+                        .id(SharedString::from(format!("hdr-crumb-{ix}")))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .flex_shrink_0()
+                        .when(is_last, |el| {
+                            el.font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                        })
+                        .when(!is_last, |el| {
+                            el.text_color(t.text_secondary)
+                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                let p = this.active_pane;
+                                this.navigate_pane(p, target_uri.clone(), true, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(label),
+                );
+            }
+            crumbs_row.into_any_element()
+        };
+
+        let left_sidebar_header = self.sidebar_visible.then(|| {
+            div()
+                .w(px(SIDEBAR_WIDTH_PX))
+                .flex_shrink_0()
+                .h_full()
+                .px_2()
+                .bg(t.bg_panel)
+                .border_r_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(header_icon_btn(
+                    "hdr-search",
+                    ICON_SEARCH_SVG,
+                    15.0,
+                    false,
+                    true,
+                    t,
+                    cx.listener(|this, _ev, w, cx| {
+                        this.on_open_fuzzy_finder(&OpenFuzzyFinder, w, cx);
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+                            if ev.click_count >= 2 {
+                                window.zoom_window();
+                            }
+                        })
+                        .child("Scriba"),
+                )
+                .child(header_icon_btn(
+                    "hdr-menu",
+                    ICON_MENU_SVG,
+                    15.0,
+                    self.menu_open,
+                    true,
+                    t,
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.menu_open = !this.menu_open;
+                        cx.notify();
+                    }),
+                ))
+        });
+
+        let drag_spacer = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(8.0))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+                    if ev.click_count >= 2 {
+                        window.zoom_window();
+                    }
+                })
+        };
+
+        let main_header = div()
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_hidden()
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(gpui::MouseButton::Left, |ev, window, _cx| {
-                if ev.click_count >= 2 {
-                    window.zoom_window();
-                }
-            });
-        for (ix, title) in tabs {
-            let is_cur = ix == active_tab_ix;
-            tab_strip = tab_strip.child(
-                div()
-                    .id(SharedString::from(format!("tab-{ix}")))
-                    .h(px(24.0))
-                    .px_2p5()
-                    .rounded(px(3.0))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .text_xs()
-                    .border_1()
-                    .when(is_cur, |el| {
-                        el.bg(t.bg_canvas)
-                            .border_color(t.border)
-                            .text_color(t.text_primary)
-                    })
-                    .when(!is_cur, |el| {
-                        el.border_color(t.bg_toolbar)
-                            .text_color(t.text_secondary)
-                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                    })
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.pane_state_mut(pane_id).active_tab = ix;
-                        cx.notify();
-                    }))
-                    .child(title),
-            );
-        }
-
-        tab_strip = tab_strip.child(toolbar_btn(
-            "btn-new-tab",
-            "+",
-            false,
-            t,
-            cx.listener(|this, _ev, _w, cx| {
-                let pane_id = this.active_pane;
-                let uri = this.pane_state(pane_id).tab().uri.clone();
-                let pane = this.pane_state_mut(pane_id);
-                pane.tabs.push(TabState::new(uri.clone()));
-                pane.active_tab = pane.tabs.len() - 1;
-                this.navigate_pane(pane_id, uri, false, cx);
-            }),
-        ));
-
-        div()
-            .h(px(TAB_BAR_HEIGHT_PX))
-            .flex_shrink_0()
-            .w_full()
-            .px_2()
+            .px_3()
             .bg(t.bg_toolbar)
             .border_b_1()
             .border_color(t.border)
             .flex()
             .items_center()
-            .gap_1p5()
-            .child(toolbar_btn(
-                "btn-sidebar",
-                "Sidebar",
-                self.sidebar_visible,
-                t,
-                cx.listener(|this, _ev, _w, cx| {
-                    this.sidebar_visible = !this.sidebar_visible;
-                    cx.notify();
-                }),
-            ))
-            .child(toolbar_btn(
-                "btn-back",
-                "<",
-                false,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_go_back(&GoBack, _w, cx)),
-            ))
-            .child(toolbar_btn(
-                "btn-fwd",
-                ">",
-                false,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_go_forward(&GoForward, _w, cx)),
-            ))
-            .child(toolbar_btn(
-                "btn-up",
-                "^",
-                false,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.go_parent(cx)),
-            ))
-            .child(div().w(px(1.0)).h(px(16.0)).bg(t.border))
-            .child(tab_strip)
-            .child(toolbar_btn(
-                "btn-view-grid",
-                "Grid",
-                view_mode == ViewMode::Grid,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_set_view_grid(&SetViewGrid, _w, cx)),
-            ))
-            .child(toolbar_btn(
-                "btn-view-list",
-                "List",
-                view_mode == ViewMode::List,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_set_view_list(&SetViewList, _w, cx)),
-            ))
-            .child(toolbar_btn(
-                "btn-hidden",
-                ".*",
-                show_hidden,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_toggle_hidden(&ToggleHidden, _w, cx)),
-            ))
-            .child(toolbar_btn(
-                "btn-split",
-                "Split",
-                self.split_enabled,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_toggle_split(&ToggleSplitPane, _w, cx)),
-            ))
-            .child(toolbar_btn(
-                "btn-preview",
-                "Preview",
-                self.preview_visible,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_toggle_preview(&TogglePreview, _w, cx)),
-            ))
-            .child(toolbar_btn(
-                "btn-refresh",
-                "Reload",
-                false,
-                t,
-                cx.listener(|this, _ev, _w, cx| this.on_refresh(&Refresh, _w, cx)),
-            ))
-            .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(t.border))
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_0p5()
+                    .gap_1()
                     .flex_shrink_0()
-                    .child(win_ctrl_btn(
-                        "win-min",
-                        ICON_WIN_MIN_SVG,
-                        WindowControlArea::Min,
+                    .when(!self.sidebar_visible, |el| {
+                        el.child(header_icon_btn(
+                            "hdr-sidebar-restore",
+                            ICON_SIDEBAR_SVG,
+                            15.0,
+                            false,
+                            true,
+                            t,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.sidebar_visible = true;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(header_icon_btn(
+                            "hdr-menu-collapsed",
+                            ICON_MENU_SVG,
+                            15.0,
+                            self.menu_open,
+                            true,
+                            t,
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.menu_open = !this.menu_open;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(header_icon_btn(
+                        "btn-back",
+                        ICON_CHEVRON_LEFT_SVG,
+                        14.0,
                         false,
+                        can_back,
                         t,
-                        |_ev, window, _cx| window.minimize_window(),
+                        cx.listener(|this, _ev, w, cx| this.on_go_back(&GoBack, w, cx)),
                     ))
-                    .child(win_ctrl_btn(
-                        "win-max",
-                        if is_maximized {
-                            ICON_WIN_RESTORE_SVG
-                        } else {
-                            ICON_WIN_MAX_SVG
-                        },
-                        WindowControlArea::Max,
+                    .child(header_icon_btn(
+                        "btn-fwd",
+                        ICON_CHEVRON_RIGHT_SVG,
+                        14.0,
                         false,
+                        can_fwd,
                         t,
-                        |_ev, window, _cx| window.zoom_window(),
-                    ))
-                    .child(win_ctrl_btn(
-                        "win-close",
-                        ICON_WIN_CLOSE_SVG,
-                        WindowControlArea::Close,
-                        true,
-                        t,
-                        |_ev, window, _cx| window.remove_window(),
+                        cx.listener(|this, _ev, w, cx| this.on_go_forward(&GoForward, w, cx)),
                     )),
             )
+            .child(drag_spacer("hdr-drag-l"))
+            .child(
+                div()
+                    .id("hdr-path-pill")
+                    .w(px(540.0))
+                    .min_w(px(180.0))
+                    .max_w(px(620.0))
+                    .flex_shrink(1.0)
+                    .h(px(30.0))
+                    .px_2p5()
+                    .rounded(px(7.0))
+                    .bg(t.bg_input)
+                    .border_1()
+                    .border_color(if editing_path {
+                        t.border_focused
+                    } else {
+                        t.border
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.menu_open = false;
+                        if !matches!(this.input_mode, InputMode::PathEdit { .. }) {
+                            let buf = this.active_pane_state().tab().uri.display_path();
+                            this.input_mode = InputMode::PathEdit { buffer: buf };
+                            cx.notify();
+                        }
+                    }))
+                    .child(path_pill_content)
+                    .when(!editing_path, |el| {
+                        el.child(
+                            div()
+                                .id("hdr-star")
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .flex_shrink_0()
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.bg_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev, _w, cx| {
+                                        this.toggle_bookmark_current(cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(render_mono_svg(
+                                    if is_bookmarked {
+                                        ICON_STAR_FILLED_SVG
+                                    } else {
+                                        ICON_STAR_SVG
+                                    },
+                                    13.0,
+                                    if is_bookmarked {
+                                        t.warning
+                                    } else {
+                                        t.text_muted
+                                    },
+                                )),
+                        )
+                    }),
+            )
+            .child(drag_spacer("hdr-drag-r"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(t.bg_input)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("btn-view-grid")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(view_mode == ViewMode::Grid, |el| {
+                                        el.bg(t.bg_selected)
+                                    })
+                                    .when(view_mode != ViewMode::Grid, |el| {
+                                        el.hover(|s| s.bg(t.bg_hover))
+                                    })
+                                    .on_click(cx.listener(|this, _ev, w, cx| {
+                                        this.on_set_view_grid(&SetViewGrid, w, cx);
+                                    }))
+                                    .child(render_mono_svg(
+                                        ICON_GRID_SVG,
+                                        13.0,
+                                        if view_mode == ViewMode::Grid {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-view-list")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .when(view_mode == ViewMode::List, |el| {
+                                        el.bg(t.bg_selected)
+                                    })
+                                    .when(view_mode != ViewMode::List, |el| {
+                                        el.hover(|s| s.bg(t.bg_hover))
+                                    })
+                                    .on_click(cx.listener(|this, _ev, w, cx| {
+                                        this.on_set_view_list(&SetViewList, w, cx);
+                                    }))
+                                    .child(render_mono_svg(
+                                        ICON_LIST_SVG,
+                                        13.0,
+                                        if view_mode == ViewMode::List {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(t.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(win_ctrl_btn(
+                                "win-min",
+                                ICON_WIN_MIN_SVG,
+                                WindowControlArea::Min,
+                                false,
+                                t,
+                                |_ev, window, _cx| window.minimize_window(),
+                            ))
+                            .child(win_ctrl_btn(
+                                "win-max",
+                                if is_maximized {
+                                    ICON_WIN_RESTORE_SVG
+                                } else {
+                                    ICON_WIN_MAX_SVG
+                                },
+                                WindowControlArea::Max,
+                                false,
+                                t,
+                                |_ev, window, _cx| window.zoom_window(),
+                            ))
+                            .child(win_ctrl_btn(
+                                "win-close",
+                                ICON_WIN_CLOSE_SVG,
+                                WindowControlArea::Close,
+                                true,
+                                t,
+                                |_ev, window, _cx| window.remove_window(),
+                            )),
+                    ),
+            );
+
+        div()
+            .h(px(HEADER_BAR_HEIGHT_PX))
+            .flex_shrink_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .when_some(left_sidebar_header, |el, left| el.child(left))
+            .child(main_header)
             .into_any_element()
     }
+
+    fn render_tab_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pane_id = self.active_pane;
+        let pane = self.pane_state(pane_id);
+        if pane.tabs.len() <= 1 {
+            return None;
+        }
+        let t = self.theme;
+        let active_tab_ix = pane.active_tab;
+        let tabs: Vec<(usize, String)> = pane
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| (i, tab.title()))
+            .collect();
+
+        let mut strip = div()
+            .h(px(TAB_BAR_HEIGHT_PX))
+            .flex_shrink_0()
+            .w_full()
+            .px_2()
+            .bg(t.bg_panel)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .gap_1()
+            .overflow_hidden();
+
+        for (ix, title) in tabs {
+            let is_cur = ix == active_tab_ix;
+            strip = strip.child(
+                div()
+                    .id(SharedString::from(format!("tab-{ix}")))
+                    .flex_1()
+                    .min_w(px(64.0))
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(is_cur, |el| {
+                        el.bg(t.bg_selected).text_color(t.text_primary)
+                    })
+                    .when(!is_cur, |el| {
+                        el.text_color(t.text_secondary)
+                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                    })
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.clear_path_edit();
+                        this.pane_state_mut(pane_id).active_tab = ix;
+                        cx.notify();
+                    }))
+                    .child(div().min_w_0().truncate().child(title))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tab-close-{ix}")))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .flex_shrink_0()
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(t.bg_badge))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _ev, _window, cx| {
+                                    this.clear_path_edit();
+                                    let p = this.pane_state_mut(pane_id);
+                                    if p.tabs.len() > 1 {
+                                        p.tabs.remove(ix);
+                                        p.active_tab = p.active_tab.min(p.tabs.len() - 1);
+                                        let uri = p.tab().uri.clone();
+                                        this.navigate_pane(pane_id, uri, false, cx);
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(render_mono_svg(ICON_CLOSE_SM_SVG, 11.0, t.text_muted)),
+                    ),
+            );
+        }
+
+        strip = strip.child(
+            div()
+                .id("btn-new-tab")
+                .w(px(22.0))
+                .h(px(22.0))
+                .flex_shrink_0()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_hover))
+                .on_click(cx.listener(|this, _ev, w, cx| this.on_new_tab(&NewTab, w, cx)))
+                .child(render_mono_svg(ICON_PLUS_SVG, 13.0, t.text_secondary)),
+        );
+
+        Some(strip.into_any_element())
+    }
+
+    fn render_app_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.menu_open {
+            return None;
+        }
+        let t = self.theme;
+        let mono = self.services.mono_font.clone();
+        let show_hidden = self.active_pane_state().tab().model.filter.show_hidden;
+        let zoom_pct = self.grid_zoom().percent;
+        let theme_label = if t.is_dark {
+            "Light Theme"
+        } else {
+            "Dark Theme"
+        };
+
+        let divider = || div().my_1().mx_1().h(px(1.0)).bg(t.border);
+
+        let menu_panel = div()
+            .id("app-menu-panel")
+            .mt(px(HEADER_BAR_HEIGHT_PX + 2.0))
+            .ml(px(12.0))
+            .w(px(224.0))
+            .p_1p5()
+            .rounded(px(8.0))
+            .bg(t.bg_panel)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .h(px(28.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(div().text_color(t.text_secondary).child("Icon Size"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("menu-zoom-out")
+                                    .w(px(24.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(t.text_primary)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.adjust_grid_zoom(-1, cx);
+                                    }))
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .id("menu-zoom-reset")
+                                    .w(px(42.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .font_family(mono.clone())
+                                    .text_color(t.text_primary)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.reset_grid_zoom(cx);
+                                    }))
+                                    .child(format!("{zoom_pct}%")),
+                            )
+                            .child(
+                                div()
+                                    .id("menu-zoom-in")
+                                    .w(px(24.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(t.text_primary)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.adjust_grid_zoom(1, cx);
+                                    }))
+                                    .child("+"),
+                            ),
+                    ),
+            )
+            .child(divider())
+            .child(menu_row(
+                "menu-new-tab",
+                "New Tab",
+                "Ctrl+T",
+                false,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_new_tab(&NewTab, w, cx);
+                }),
+            ))
+            .child(menu_row(
+                "menu-new-folder",
+                "New Folder",
+                "Ctrl+Shift+N",
+                false,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_new_folder(&NewFolder, w, cx);
+                }),
+            ))
+            .child(divider())
+            .child(menu_row(
+                "menu-split",
+                "Dual-Pane Split",
+                "Ctrl+\\",
+                self.split_enabled,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_toggle_split(&ToggleSplitPane, w, cx);
+                }),
+            ))
+            .child(menu_row(
+                "menu-preview",
+                "Quick Preview",
+                "F4",
+                self.preview_visible,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_toggle_preview(&TogglePreview, w, cx);
+                }),
+            ))
+            .child(menu_row(
+                "menu-hidden",
+                "Show Hidden Files",
+                "Ctrl+H",
+                show_hidden,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_toggle_hidden(&ToggleHidden, w, cx);
+                }),
+            ))
+            .child(menu_row(
+                "menu-sidebar",
+                "Sidebar",
+                "Ctrl+B",
+                self.sidebar_visible,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_toggle_sidebar(&ToggleSidebar, w, cx);
+                }),
+            ))
+            .child(divider())
+            .child(menu_row(
+                "menu-theme",
+                theme_label,
+                "",
+                false,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.run_palette_command(PaletteCommandId::ToggleTheme, w, cx);
+                }),
+            ))
+            .child(menu_row(
+                "menu-reload",
+                "Reload",
+                "F5",
+                false,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_refresh(&Refresh, w, cx);
+                }),
+            ))
+            .child(menu_row(
+                "menu-palette",
+                "Command Palette…",
+                "Ctrl+Shift+P",
+                false,
+                mono,
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_open_command_palette(&OpenCommandPalette, w, cx);
+                }),
+            ));
+
+        Some(
+            div()
+                .id("app-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_start()
+                .justify_start()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(menu_panel)
+                .into_any_element(),
+        )
+    }
+}
+
+fn header_icon_btn(
+    id: &'static str,
+    icon_svg: &'static [u8],
+    size_px: f32,
+    active: bool,
+    enabled: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let icon_color = if !enabled {
+        t.text_muted
+    } else if active {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
+    div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(active, |el| el.bg(t.bg_selected))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .when(!active, |s| s.hover(|h| h.bg(t.bg_hover)))
+                .on_click(on_click)
+        })
+        .when(!enabled, |el| el.opacity(0.45))
+        .child(render_mono_svg(icon_svg, size_px, icon_color))
+}
+
+fn menu_row(
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    checked: bool,
+    mono: SharedString,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(t.text_primary)
+        .hover(|s| s.bg(t.bg_hover))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .when(checked, |el| el.bg(t.accent)),
+                )
+                .child(label),
+        )
+        .when(!shortcut.is_empty(), |el| {
+            el.child(
+                div()
+                    .font_family(mono)
+                    .text_color(t.text_muted)
+                    .child(shortcut),
+            )
+        })
 }
 
 fn win_ctrl_btn(
@@ -1965,31 +2628,6 @@ fn win_ctrl_btn(
         })
         .on_click(on_click)
         .child(render_mono_svg(icon_svg, 12.0, t.text_secondary))
-}
-
-fn toolbar_btn(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    t: Theme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .h(px(22.0))
-        .px_2()
-        .rounded(px(3.0))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_xs()
-        .when(active, |el| el.bg(t.bg_selected).text_color(t.accent))
-        .when(!active, |el| {
-            el.text_color(t.text_secondary)
-                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-        })
-        .on_click(on_click)
-        .child(label)
 }
 
 impl Render for WorkspaceView {
@@ -2024,19 +2662,33 @@ impl Render for WorkspaceView {
             "FilePane"
         };
 
-        let mut content = div().flex_1().min_h_0().w_full().flex().overflow_hidden();
-        if self.sidebar_visible {
-            content = content.child(render_sidebar(self, cx));
-        }
-        content = content.child(render_pane(self, PaneId::Left, cx));
+        let mut panes_row = div().flex_1().min_h_0().w_full().flex().overflow_hidden();
+        panes_row = panes_row.child(render_pane(self, PaneId::Left, cx));
         if self.split_enabled {
-            content = content
+            panes_row = panes_row
                 .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(t.border))
                 .child(render_pane(self, PaneId::Right, cx));
         }
         if let Some(preview) = render_preview_pane(self) {
-            content = content.child(preview);
+            panes_row = panes_row.child(preview);
         }
+
+        let tab_strip = self.render_tab_strip(cx);
+        let right_col = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .when_some(tab_strip, |el, bar| el.child(bar))
+            .child(panes_row);
+
+        let mut content = div().flex_1().min_h_0().w_full().flex().overflow_hidden();
+        if self.sidebar_visible {
+            content = content.child(render_sidebar(self, cx));
+        }
+        content = content.child(right_col);
 
         let ops_drawer = render_ops_drawer(self, cx);
         let conflict_modal = render_conflict_modal(self, cx);
@@ -2044,6 +2696,7 @@ impl Render for WorkspaceView {
         let auth_modal = render_auth_modal(self, cx);
         let fuzzy_overlay = render_fuzzy_finder(self, cx);
         let palette_overlay = render_command_palette(self, cx);
+        let app_menu_overlay = self.render_app_menu(cx);
 
         div()
             .id("scriba-workspace")
@@ -2051,6 +2704,7 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(t.bg_canvas)
             .text_color(t.text_primary)
+            .font_family(self.services.ui_font.clone())
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -2083,7 +2737,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_grid_zoom_in))
             .on_action(cx.listener(Self::on_grid_zoom_out))
             .on_action(cx.listener(Self::on_grid_zoom_reset))
-            .child(self.render_toolbar(window, cx))
+            .child(self.render_header_bar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2123,5 +2777,6 @@ impl Render for WorkspaceView {
             .when_some(auth_modal, |el, m| el.child(m))
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
+            .when_some(app_menu_overlay, |el, m| el.child(m))
     }
 }
