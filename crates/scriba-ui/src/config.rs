@@ -6,12 +6,16 @@ use crate::state::ViewMode;
 
 /// Theme mode selection persisted in `~/.config/scriba/config.toml`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
     #[default]
     Auto,
-    Dark,
-    Light,
+    #[serde(alias = "dark")]
+    DeltaDark,
+    ZedDark,
+    #[serde(alias = "light")]
+    ZedLight,
+    PaperLight,
 }
 
 /// View mode serialized in TOML config.
@@ -77,6 +81,16 @@ impl ScribaConfig {
         };
         toml::from_str(&raw).unwrap_or_default()
     }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        std::fs::write(path, body)
+    }
 }
 
 #[cfg(test)]
@@ -96,10 +110,23 @@ default_view = "list"
 "#,
         )
         .unwrap();
-        assert_eq!(cfg.theme_mode, ThemeMode::Light);
+        assert_eq!(cfg.theme_mode, ThemeMode::ZedLight);
         assert!(cfg.show_hidden);
         assert!(cfg.directories_first);
         assert_eq!(cfg.default_view, ConfigViewMode::List);
         assert!(cfg.sidebar_visible);
+
+        for (raw, expected) in [
+            ("auto", ThemeMode::Auto),
+            ("dark", ThemeMode::DeltaDark),
+            ("delta-dark", ThemeMode::DeltaDark),
+            ("zed-dark", ThemeMode::ZedDark),
+            ("light", ThemeMode::ZedLight),
+            ("zed-light", ThemeMode::ZedLight),
+            ("paper-light", ThemeMode::PaperLight),
+        ] {
+            let c: ScribaConfig = toml::from_str(&format!("theme_mode = \"{raw}\"\n")).unwrap();
+            assert_eq!(c.theme_mode, expected, "failed for {raw}");
+        }
     }
 }

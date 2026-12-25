@@ -268,7 +268,7 @@ impl WorkspaceView {
                         match pref {
                             PortalThemePreference::PreferLight => view.theme = Theme::zed_light(),
                             PortalThemePreference::PreferDark | PortalThemePreference::Default => {
-                                view.theme = Theme::zed_dark();
+                                view.theme = Theme::delta_dark();
                             }
                         }
                         cx.notify();
@@ -281,10 +281,7 @@ impl WorkspaceView {
         });
 
         let cfg = ScribaConfig::load();
-        let initial_theme = match cfg.theme_mode {
-            ThemeMode::Light => Theme::zed_light(),
-            ThemeMode::Dark | ThemeMode::Auto => Theme::zed_dark(),
-        };
+        let initial_theme = Theme::for_mode(cfg.theme_mode);
         let mut left_pane = PaneState::new(PaneId::Left, initial_uri.clone());
         left_pane.tab_mut().model.filter.show_hidden = cfg.show_hidden;
         left_pane.tab_mut().model.sort.directories_first = cfg.directories_first;
@@ -560,6 +557,15 @@ impl WorkspaceView {
         }
     }
 
+    pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.theme_mode = mode;
+        self.theme = Theme::for_mode(mode);
+        let mut cfg = ScribaConfig::load();
+        cfg.theme_mode = mode;
+        let _ = cfg.save();
+        cx.notify();
+    }
+
     pub fn run_palette_command(
         &mut self,
         cmd: PaletteCommandId,
@@ -574,14 +580,15 @@ impl WorkspaceView {
             PaletteCommandId::ToggleHidden => self.on_toggle_hidden(&ToggleHidden, w, cx),
             PaletteCommandId::ToggleTheme => {
                 if self.theme.is_dark {
-                    self.theme = Theme::zed_light();
-                    self.theme_mode = ThemeMode::Light;
+                    self.set_theme(ThemeMode::ZedLight, cx);
                 } else {
-                    self.theme = Theme::zed_dark();
-                    self.theme_mode = ThemeMode::Dark;
+                    self.set_theme(ThemeMode::DeltaDark, cx);
                 }
-                cx.notify();
             }
+            PaletteCommandId::ThemeDeltaDark => self.set_theme(ThemeMode::DeltaDark, cx),
+            PaletteCommandId::ThemeZedDark => self.set_theme(ThemeMode::ZedDark, cx),
+            PaletteCommandId::ThemeZedLight => self.set_theme(ThemeMode::ZedLight, cx),
+            PaletteCommandId::ThemePaperLight => self.set_theme(ThemeMode::PaperLight, cx),
             PaletteCommandId::ViewList => self.on_set_view_list(&SetViewList, w, cx),
             PaletteCommandId::ViewGrid => self.on_set_view_grid(&SetViewGrid, w, cx),
             PaletteCommandId::GridZoomIn => self.adjust_grid_zoom(1, cx),
@@ -2295,11 +2302,7 @@ impl WorkspaceView {
         let mono = self.services.mono_font.clone();
         let show_hidden = self.active_pane_state().tab().model.filter.show_hidden;
         let zoom_pct = self.grid_zoom().percent;
-        let theme_label = if t.is_dark {
-            "Light Theme"
-        } else {
-            "Dark Theme"
-        };
+        let active_theme_mode = self.theme_mode;
 
         let divider = || div().my_1().mx_1().h(px(1.0)).bg(t.border);
 
@@ -2469,18 +2472,39 @@ impl WorkspaceView {
                 }),
             ))
             .child(divider())
-            .child(menu_row(
-                "menu-theme",
-                theme_label,
-                "",
-                false,
-                mono.clone(),
-                t,
-                cx.listener(|this, _ev, w, cx| {
-                    this.menu_open = false;
-                    this.run_palette_command(PaletteCommandId::ToggleTheme, w, cx);
+            .child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child("Theme"),
+            )
+            .children(
+                [
+                    ("menu-theme-delta", "Delta Dark", ThemeMode::DeltaDark, Theme::delta_dark()),
+                    ("menu-theme-zed-dark", "Zed Dark", ThemeMode::ZedDark, Theme::zed_dark()),
+                    ("menu-theme-zed-light", "Zed Light", ThemeMode::ZedLight, Theme::zed_light()),
+                    ("menu-theme-paper", "Paper Light", ThemeMode::PaperLight, Theme::paper_light()),
+                ]
+                .into_iter()
+                .map(|(id, label, mode, swatch)| {
+                    let is_active = active_theme_mode == mode
+                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::DeltaDark && t.is_dark)
+                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::ZedLight && !t.is_dark);
+                    theme_menu_row(
+                        id,
+                        label,
+                        swatch,
+                        is_active,
+                        t,
+                        cx.listener(move |this, _ev, _w, cx| {
+                            this.set_theme(mode, cx);
+                        }),
+                    )
                 }),
-            ))
+            )
+            .child(divider())
             .child(menu_row(
                 "menu-reload",
                 "Reload",
@@ -2563,6 +2587,56 @@ fn header_icon_btn(
         })
         .when(!enabled, |el| el.opacity(0.45))
         .child(render_mono_svg(icon_svg, size_px, icon_color))
+}
+
+fn theme_menu_row(
+    id: &'static str,
+    label: &'static str,
+    swatch: Theme,
+    checked: bool,
+    t: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(t.text_primary)
+        .hover(|s| s.bg(t.bg_hover))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .when(checked, |el| el.bg(t.accent)),
+                )
+                .child(label),
+        )
+        .child(
+            div()
+                .w(px(22.0))
+                .h(px(14.0))
+                .rounded(px(3.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .child(div().w(px(8.0)).h_full().bg(swatch.bg_panel))
+                .child(div().flex_1().h_full().bg(swatch.bg_canvas)),
+        )
 }
 
 fn menu_row(

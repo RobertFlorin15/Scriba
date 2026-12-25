@@ -1,6 +1,8 @@
 use gpui::{Hsla, rgb};
 
-/// Delta-style carbon dark & Zed-style light theme palettes and layout tokens.
+use crate::config::ThemeMode;
+
+/// Delta Dark, Zed Dark (Ayu Dark), Zed Light, and Paper Light theme palettes.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub is_dark: bool,
@@ -27,8 +29,17 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Auto | ThemeMode::DeltaDark => Self::delta_dark(),
+            ThemeMode::ZedDark => Self::zed_dark(),
+            ThemeMode::ZedLight => Self::zed_light(),
+            ThemeMode::PaperLight => Self::paper_light(),
+        }
+    }
+
     /// Delta-inspired deep carbon dark theme.
-    pub fn zed_dark() -> Self {
+    pub fn delta_dark() -> Self {
         Self {
             is_dark: true,
             bg_canvas: rgb(0x101315).into(),
@@ -54,29 +65,84 @@ impl Theme {
         }
     }
 
+    /// Zed dark theme sampled from the user's screenshot (Ayu Dark).
+    pub fn zed_dark() -> Self {
+        Self {
+            is_dark: true,
+            bg_canvas: rgb(0x0d1016).into(),
+            bg_panel: rgb(0x1f2127).into(),
+            bg_toolbar: rgb(0x1f2127).into(),
+            bg_hover: rgb(0x252830).into(),
+            bg_selected: rgb(0x2a2f3a).into(),
+            bg_selected_inactive: rgb(0x22262e).into(),
+            bg_input: rgb(0x15181e).into(),
+            bg_badge: rgb(0x282c34).into(),
+            border: rgb(0x313337).into(),
+            border_subtle: rgb(0x1c1f26).into(),
+            border_focused: rgb(0x59c2ff).into(),
+            text_primary: rgb(0xe2e5ea).into(),
+            text_secondary: rgb(0x9298a3).into(),
+            text_muted: rgb(0x636975).into(),
+            accent: rgb(0x59c2ff).into(),
+            accent_dir: rgb(0x7e848f).into(),
+            accent_symlink: rgb(0x73d0ff).into(),
+            accent_exec: rgb(0xaad94c).into(),
+            danger: rgb(0xf07178).into(),
+            warning: rgb(0xe6b450).into(),
+        }
+    }
+
+    /// Crisp pure white Zed-style light theme.
     pub fn zed_light() -> Self {
         Self {
             is_dark: false,
-            bg_canvas: rgb(0xfafafa).into(),
-            bg_panel: rgb(0xf0f1f4).into(),
-            bg_toolbar: rgb(0xf0f1f4).into(),
-            bg_hover: rgb(0xe6e8ed).into(),
-            bg_selected: rgb(0xd4e2f7).into(),
-            bg_selected_inactive: rgb(0xe3e6ec).into(),
+            bg_canvas: rgb(0xffffff).into(),
+            bg_panel: rgb(0xf3f4f6).into(),
+            bg_toolbar: rgb(0xf7f8fa).into(),
+            bg_hover: rgb(0xe9ecef).into(),
+            bg_selected: rgb(0xdde9fc).into(),
+            bg_selected_inactive: rgb(0xe8ecf2).into(),
             bg_input: rgb(0xffffff).into(),
-            bg_badge: rgb(0xe4e6eb).into(),
-            border: rgb(0xd4d7dd).into(),
-            border_subtle: rgb(0xe6e8ec).into(),
-            border_focused: rgb(0x3a6fe2).into(),
-            text_primary: rgb(0x24292f).into(),
+            bg_badge: rgb(0xe5e7eb).into(),
+            border: rgb(0xdcdfe4).into(),
+            border_subtle: rgb(0xeef0f3).into(),
+            border_focused: rgb(0x3b82f6).into(),
+            text_primary: rgb(0x1f2328).into(),
             text_secondary: rgb(0x57606a).into(),
-            text_muted: rgb(0x8c959f).into(),
-            accent: rgb(0x2b6cb0).into(),
-            accent_dir: rgb(0x666e78).into(),
-            accent_symlink: rgb(0x0b7285).into(),
-            accent_exec: rgb(0x2f855a).into(),
-            danger: rgb(0xc53030).into(),
-            warning: rgb(0xb7791f).into(),
+            text_muted: rgb(0x8b949e).into(),
+            accent: rgb(0x2563eb).into(),
+            accent_dir: rgb(0x6b7280).into(),
+            accent_symlink: rgb(0x0891b2).into(),
+            accent_exec: rgb(0x16a34a).into(),
+            danger: rgb(0xdc2626).into(),
+            warning: rgb(0xd97706).into(),
+        }
+    }
+
+    /// Warm off-white / Alabaster-inspired light theme.
+    pub fn paper_light() -> Self {
+        Self {
+            is_dark: false,
+            bg_canvas: rgb(0xfcfbf8).into(),
+            bg_panel: rgb(0xf3f1eb).into(),
+            bg_toolbar: rgb(0xf6f4ee).into(),
+            bg_hover: rgb(0xeae7df).into(),
+            bg_selected: rgb(0xe3ebf7).into(),
+            bg_selected_inactive: rgb(0xece9e2).into(),
+            bg_input: rgb(0xffffff).into(),
+            bg_badge: rgb(0xe7e4dc).into(),
+            border: rgb(0xdcd8ce).into(),
+            border_subtle: rgb(0xeeebe3).into(),
+            border_focused: rgb(0x399ee6).into(),
+            text_primary: rgb(0x2b2d30).into(),
+            text_secondary: rgb(0x666a70).into(),
+            text_muted: rgb(0x96999e).into(),
+            accent: rgb(0x2b7fc3).into(),
+            accent_dir: rgb(0x7a7d82).into(),
+            accent_symlink: rgb(0x2e9599).into(),
+            accent_exec: rgb(0x5c9a1b).into(),
+            danger: rgb(0xd94848).into(),
+            warning: rgb(0xd4821c).into(),
         }
     }
 }
