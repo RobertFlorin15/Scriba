@@ -1,11 +1,12 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, prelude::FluentBuilder, px,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use scriba_core::{ScribaUri, VfsEntry};
 
+use crate::icons::{FALLBACK_FILE_SVG, render_zed_folder_svg};
 use crate::views::workspace_view::WorkspaceView;
 
 /// Ranked match displayed inside the `Ctrl+P` fuzzy finder overlay.
@@ -91,6 +92,24 @@ pub fn render_fuzzy_finder(
             let selected = ix == state.selected;
             let uri = m.uri.clone();
             let is_dir = m.is_dir;
+            let icon_el: AnyElement = if is_dir {
+                render_zed_folder_svg(15.0, false, t.accent_dir)
+            } else if let Some(path) = view.services.interop.resolve_file_icon_path(&m.name, None) {
+                img(path)
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                gpui::svg()
+                    .data(FALLBACK_FILE_SVG)
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(t.text_muted)
+                    .into_any_element()
+            };
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("fuzzy-{ix}")))
@@ -116,12 +135,7 @@ pub fn render_fuzzy_finder(
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .font_family("monospace")
-                                    .text_color(if is_dir { t.accent_dir } else { t.text_muted })
-                                    .child(if is_dir { "DIR" } else { "FIL" }),
-                            )
+                            .child(icon_el)
                             .child(div().truncate().child(m.name.clone())),
                     ),
             );

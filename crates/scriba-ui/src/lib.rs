@@ -1,5 +1,6 @@
 pub mod config;
 pub mod format;
+pub mod icons;
 pub mod keymap;
 pub mod state;
 pub mod theme;

@@ -581,6 +581,16 @@ impl WorkspaceView {
         self.navigate_pane(pane_id, uri, false, cx);
     }
 
+    pub fn grid_columns(&self) -> usize {
+        if self.split_enabled {
+            3
+        } else if self.preview_visible {
+            5
+        } else {
+            6
+        }
+    }
+
     /// Requests a shared Freedesktop thumbnail asynchronously for a grid tile.
     pub fn ensure_thumbnail(&mut self, entry: &VfsEntry, cx: &mut Context<Self>) {
         if self.thumbnail_inflight.contains(&entry.uri)
@@ -600,7 +610,7 @@ impl WorkspaceView {
         let interop = self.services.interop.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = interop
-                .request_thumbnail(&uri, mtime, ThumbnailSize::Normal, epoch)
+                .request_thumbnail(&uri, mtime, ThumbnailSize::Large, epoch)
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.thumbnail_inflight.remove(&uri);
@@ -876,6 +886,7 @@ impl WorkspaceView {
 
     fn move_selection(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
+        let cols = self.grid_columns();
         let tab = self.pane_state_mut(pane_id).tab_mut();
         let len = tab.model.visible_indices.len();
         if len == 0 {
@@ -889,7 +900,7 @@ impl WorkspaceView {
             tab.model.select_single(next);
         }
         let scroll_ix = if tab.view_mode == ViewMode::Grid {
-            next / 5
+            next / cols
         } else {
             next
         };
@@ -900,6 +911,7 @@ impl WorkspaceView {
     }
 
     fn jump_to(&mut self, index: usize, cx: &mut Context<Self>) {
+        let cols = self.grid_columns();
         let tab = self.pane_state_mut(self.active_pane).tab_mut();
         let len = tab.model.visible_indices.len();
         if len == 0 {
@@ -908,7 +920,7 @@ impl WorkspaceView {
         let target = index.min(len - 1);
         tab.model.select_single(target);
         let scroll_ix = if tab.view_mode == ViewMode::Grid {
-            target / 5
+            target / cols
         } else {
             target
         };

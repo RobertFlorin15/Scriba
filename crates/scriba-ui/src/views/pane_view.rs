@@ -1,17 +1,17 @@
 use gpui::{
     AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, img,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
     prelude::FluentBuilder, px, uniform_list,
 };
 use scriba_core::{FileKind, FileOperation, ScribaUri, SortDirection, SortField};
 
 use crate::format::{format_modified, format_size, format_unix_mode};
+use crate::icons::render_entry_icon;
 use crate::state::{InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
 use crate::views::workspace_view::WorkspaceView;
 
-const GRID_COLUMNS: usize = 5;
-const GRID_ROW_HEIGHT_PX: f32 = 132.0;
+const GRID_ROW_HEIGHT_PX: f32 = 148.0;
 
 /// Renders one browser pane: path/breadcrumb bar, sortable column headers,
 /// external drop target, and virtualized List or Grid view.
@@ -118,7 +118,7 @@ pub fn render_pane(
             })
             .into_any_element()
     } else if view_mode == ViewMode::Grid {
-        render_grid(pane_id, visible_len, scroll_handle, cx)
+        render_grid(pane_id, visible_len, view.grid_columns(), scroll_handle, cx)
     } else {
         render_list(pane_id, visible_len, scroll_handle, cx)
     };
@@ -215,18 +215,29 @@ fn render_list(
                 let is_selected = model.is_selected(row_ix);
                 let is_cut = this.cut_uris.contains(&entry.uri);
                 let is_dir = entry.is_dir_like();
-                let kind_label = entry.kind.short_label();
 
-                let (badge_color, name_color) = match entry.kind {
-                    FileKind::Directory | FileKind::MountPoint => (t.accent_dir, t.text_primary),
-                    FileKind::Symlink { broken: true, .. } => (t.danger, t.danger),
-                    FileKind::Symlink { .. } => (t.accent_symlink, t.accent_symlink),
-                    _ if entry.unix_mode.is_some_and(|m| m & 0o111 != 0) => {
-                        (t.accent_exec, t.accent_exec)
-                    }
-                    _ if entry.is_hidden || is_cut => (t.text_muted, t.text_secondary),
-                    _ => (t.text_muted, t.text_primary),
+                let name_color = match entry.kind {
+                    FileKind::Directory | FileKind::MountPoint => t.text_primary,
+                    FileKind::Symlink { broken: true, .. } => t.danger,
+                    FileKind::Symlink { .. } => t.accent_symlink,
+                    _ if entry.unix_mode.is_some_and(|m| m & 0o111 != 0) => t.accent_exec,
+                    _ if entry.is_hidden || is_cut => t.text_secondary,
+                    _ => t.text_primary,
                 };
+
+                let icon_path = if is_dir {
+                    None
+                } else {
+                    this.services
+                        .interop
+                        .resolve_file_icon_path(&entry.name, entry.mime_type.as_deref())
+                };
+                let thumb_path = if is_dir {
+                    None
+                } else {
+                    this.thumbnail_cache.get(&entry.uri).cloned()
+                };
+                let icon_el = render_entry_icon(entry, thumb_path, icon_path, false, t);
 
                 let display_name = match &entry.symlink_target {
                     Some(target) => format!("{} -> {target}", entry.name),
@@ -292,15 +303,12 @@ fn render_list(
                                 .pr_2()
                                 .child(
                                     div()
-                                        .w(px(30.0))
+                                        .w(px(20.0))
                                         .flex_shrink_0()
-                                        .text_center()
-                                        .py_0p5()
-                                        .rounded(px(2.0))
-                                        .bg(t.bg_badge)
-                                        .font_family("monospace")
-                                        .text_color(badge_color)
-                                        .child(kind_label),
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon_el),
                                 )
                                 .child(
                                     div()
@@ -352,10 +360,12 @@ fn render_list(
 fn render_grid(
     pane_id: PaneId,
     visible_len: usize,
+    columns: usize,
     scroll_handle: gpui::UniformListScrollHandle,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
-    let row_count = visible_len.div_ceil(GRID_COLUMNS);
+    let cols = columns.max(1);
+    let row_count = visible_len.div_ceil(cols);
     let list_id = SharedString::from(format!("{}-grid", pane_id.element_key()));
 
     uniform_list(
@@ -367,9 +377,9 @@ fn render_grid(
             let mut rows = Vec::with_capacity(range.len());
 
             for grid_row in range {
-                let start = grid_row * GRID_COLUMNS;
-                let end = (start + GRID_COLUMNS).min(visible_len);
-                let mut tiles: Vec<AnyElement> = Vec::with_capacity(GRID_COLUMNS);
+                let start = grid_row * cols;
+                let end = (start + cols).min(visible_len);
+                let mut tiles: Vec<AnyElement> = Vec::with_capacity(cols);
 
                 for row_ix in start..end {
                     let Some(entry) = this.pane_state(pane_id).tab().model.entry_at(row_ix).cloned()
@@ -379,47 +389,38 @@ fn render_grid(
                     let is_selected = this.pane_state(pane_id).tab().model.is_selected(row_ix);
                     let is_cut = this.cut_uris.contains(&entry.uri);
                     let is_dir = entry.is_dir_like();
-                    let thumb_path = this.thumbnail_cache.get(&entry.uri).cloned();
+                    let thumb_path = if is_dir {
+                        None
+                    } else {
+                        this.thumbnail_cache.get(&entry.uri).cloned()
+                    };
                     if thumb_path.is_none() && !is_dir && entry.uri.is_local_file() {
                         this.ensure_thumbnail(&entry, cx);
                     }
-
-                    let preview_el: AnyElement = if let Some(path) = thumb_path {
-                        img(path)
-                            .w(px(72.0))
-                            .h(px(72.0))
-                            .rounded(px(3.0))
-                            .into_any_element()
+                    let icon_path = if is_dir || thumb_path.is_some() {
+                        None
                     } else {
-                        div()
-                            .w(px(64.0))
-                            .h(px(64.0))
-                            .rounded(px(4.0))
-                            .bg(t.bg_badge)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family("monospace")
-                            .text_xs()
-                            .text_color(if is_dir { t.accent_dir } else { t.text_muted })
-                            .child(entry.kind.short_label())
-                            .into_any_element()
+                        this.services
+                            .interop
+                            .resolve_file_icon_path(&entry.name, entry.mime_type.as_deref())
                     };
 
+                    let preview_el = render_entry_icon(&entry, thumb_path, icon_path, true, t);
                     let entry_uri = entry.uri.clone();
                     tiles.push(
                         div()
                             .id(SharedString::from(format!("tile-{row_ix}")))
                             .flex_1()
                             .min_w_0()
-                            .h(px(GRID_ROW_HEIGHT_PX - 8.0))
-                            .p_2()
-                            .rounded(px(4.0))
+                            .h(px(GRID_ROW_HEIGHT_PX - 10.0))
+                            .px_2()
+                            .py_2()
+                            .rounded(px(8.0))
                             .flex()
                             .flex_col()
                             .items_center()
-                            .justify_center()
-                            .gap_1p5()
+                            .justify_start()
+                            .gap_2()
                             .cursor_pointer()
                             .border_1()
                             .when(is_cut, |el| el.opacity(0.55))
@@ -437,10 +438,17 @@ fn render_grid(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                                     this.active_pane = pane_id;
-                                    this.pane_state_mut(pane_id)
-                                        .tab_mut()
-                                        .model
-                                        .select_single(row_ix);
+                                    {
+                                        let model =
+                                            &mut this.pane_state_mut(pane_id).tab_mut().model;
+                                        if ev.modifiers.shift {
+                                            model.select_range_to(row_ix);
+                                        } else if ev.modifiers.control {
+                                            model.toggle_row(row_ix);
+                                        } else {
+                                            model.select_single(row_ix);
+                                        }
+                                    }
                                     if ev.click_count >= 2 {
                                         if is_dir {
                                             this.navigate_pane(pane_id, entry_uri.clone(), true, cx);
@@ -453,13 +461,25 @@ fn render_grid(
                                     }
                                 }),
                             )
-                            .child(preview_el)
+                            .child(
+                                div()
+                                    .w(px(82.0))
+                                    .h(px(66.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(preview_el),
+                            )
                             .child(
                                 div()
                                     .w_full()
+                                    .max_h(px(46.0))
+                                    .overflow_hidden()
                                     .text_center()
                                     .text_xs()
-                                    .truncate()
+                                    .line_height(px(15.0))
+                                    .line_clamp(3)
                                     .text_color(t.text_primary)
                                     .child(entry.name),
                             )
@@ -468,7 +488,7 @@ fn render_grid(
                 }
 
                 // Fill trailing empty slots to keep grid columns evenly aligned.
-                while tiles.len() < GRID_COLUMNS {
+                while tiles.len() < cols {
                     tiles.push(div().flex_1().min_w_0().into_any_element());
                 }
 
@@ -477,7 +497,7 @@ fn render_grid(
                         .id(SharedString::from(format!("grow-{grid_row}")))
                         .h(px(GRID_ROW_HEIGHT_PX))
                         .w_full()
-                        .px_2()
+                        .px_3()
                         .py_1()
                         .flex()
                         .items_center()

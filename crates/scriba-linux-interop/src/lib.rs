@@ -27,6 +27,7 @@ pub struct LinuxDesktopInterop {
     user_dirs: UserDirs,
     clipboard: LinuxClipboard,
     thumbnails: ThumbnailService,
+    icons: xdg::icons::SystemIconResolver,
 }
 
 impl Default for LinuxDesktopInterop {
@@ -41,6 +42,7 @@ impl LinuxDesktopInterop {
             user_dirs: xdg::user_dirs::load_user_dirs(),
             clipboard: LinuxClipboard::new(),
             thumbnails: ThumbnailService::new(),
+            icons: xdg::icons::SystemIconResolver::new(),
         }
     }
 }
@@ -146,5 +148,9 @@ impl DesktopInterop for LinuxDesktopInterop {
         Box::pin(async move {
             smol::unblock(move || thumbnails.fetch_or_generate(&uri, mtime, size, epoch)).await
         })
+    }
+
+    fn resolve_file_icon_path(&self, filename: &str, mime_hint: Option<&str>) -> Option<PathBuf> {
+        self.icons.resolve(filename, mime_hint)
     }
 }

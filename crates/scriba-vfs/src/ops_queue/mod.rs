@@ -590,6 +590,9 @@ mod tests {
         ) -> BoxFuture<'_, Result<Option<PathBuf>, InteropError>> {
             Box::pin(async { Ok(None) })
         }
+        fn resolve_file_icon_path(&self, _: &str, _: Option<&str>) -> Option<PathBuf> {
+            None
+        }
     }
 
     #[test]

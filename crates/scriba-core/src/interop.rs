@@ -105,4 +105,8 @@ pub trait DesktopInterop: Send + Sync {
         size: ThumbnailSize,
         epoch: u64,
     ) -> BoxFuture<'_, Result<Option<PathBuf>, InteropError>>;
+
+    /// Resolves a full-color Freedesktop MIME icon path (`.svg` / `.png`) from
+    /// the active system icon theme (Adwaita / Yaru / hicolor), matching Nautilus.
+    fn resolve_file_icon_path(&self, filename: &str, mime_hint: Option<&str>) -> Option<PathBuf>;
 }

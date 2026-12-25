@@ -66,6 +66,17 @@ impl ThumbnailService {
             return Ok(Some(cache_path));
         }
 
+        // Reuse existing Nautilus thumbnails across both `large` and `normal` caches
+        // before spawning any decoder or external thumbnailer.
+        let alt_size = match size {
+            ThumbnailSize::Normal => ThumbnailSize::Large,
+            ThumbnailSize::Large => ThumbnailSize::Normal,
+        };
+        let alt_path = thumbnail_cache_path(&self.cache_root, uri, alt_size);
+        if is_valid_cached_thumbnail(&alt_path, uri, mtime) {
+            return Ok(Some(alt_path));
+        }
+
         let Some(local_path) = uri.to_local_path() else {
             return Ok(None);
         };
@@ -88,6 +99,12 @@ impl ThumbnailService {
 
         // Check if epoch became stale before running external thumbnailer.
         if epoch < self.latest_epoch.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        // Only invoke external thumbnailers for visual/document media so archives,
+        // HTML, Markdown, SRT, CSV, and text keep their crisp Nautilus MIME icons.
+        if !is_external_thumbnail_candidate(&local_path) {
             return Ok(None);
         }
 
@@ -160,6 +177,32 @@ fn is_builtin_image(path: &Path) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+    )
+}
+
+fn is_external_thumbnail_candidate(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "svg"
+            | "avif"
+            | "heif"
+            | "heic"
+            | "jxl"
+            | "mp4"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "mov"
+            | "m4v"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "exr"
+            | "qoi"
     )
 }
 

@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, img, px};
+use gpui::{AnyElement, IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
 use scriba_core::ScribaUri;
 
 use crate::format::{format_modified, format_size, format_unix_mode};
+use crate::icons::render_entry_icon;
 use crate::theme::PREVIEW_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -40,7 +41,12 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                 .p_2()
                 .bg(t.bg_input)
                 .rounded(px(4.0))
-                .child(img(path.clone()).max_w(px(250.0)).max_h(px(220.0)))
+                .child(
+                    img(path.clone())
+                        .max_w(px(250.0))
+                        .max_h(px(220.0))
+                        .object_fit(ObjectFit::Contain),
+                )
                 .into_any_element(),
             PreviewContent::Text(text) => div()
                 .flex_1()
@@ -54,20 +60,37 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                 .text_color(t.text_secondary)
                 .child(text.clone())
                 .into_any_element(),
-            PreviewContent::Binary => div()
-                .p_3()
-                .bg(t.bg_input)
-                .rounded(px(4.0))
-                .text_xs()
-                .text_color(t.text_muted)
-                .child("Binary file — press Enter to open with default app")
-                .into_any_element(),
+            PreviewContent::Binary => {
+                let icon_path = view
+                    .services
+                    .interop
+                    .resolve_file_icon_path(&entry.name, ps.mime.as_deref());
+                let thumb_path = view.thumbnail_cache.get(&entry.uri).cloned();
+                div()
+                    .p_4()
+                    .bg(t.bg_input)
+                    .rounded(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child(render_entry_icon(entry, thumb_path, icon_path, true, t))
+                    .child("Press Enter to open with default app")
+                    .into_any_element()
+            }
             PreviewContent::Directory => div()
-                .p_3()
+                .p_4()
                 .bg(t.bg_input)
                 .rounded(px(4.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
                 .text_xs()
                 .text_color(t.text_muted)
+                .child(render_entry_icon(entry, None, None, true, t))
                 .child("Directory — press Enter / l to open")
                 .into_any_element(),
         },

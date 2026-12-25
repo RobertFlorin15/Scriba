@@ -4,6 +4,7 @@ use gpui::{
 };
 use scriba_core::{ScribaUri, VolumeKind};
 
+use crate::icons::render_zed_folder_svg;
 use crate::theme::SIDEBAR_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -216,12 +217,10 @@ fn sidebar_row(
             let pane = this.active_pane;
             this.navigate_pane(pane, uri.clone(), true, cx);
         }))
-        .child(
-            div()
-                .w(px(4.0))
-                .h(px(4.0))
-                .rounded_full()
-                .bg(if is_active { t.accent } else { t.text_muted }),
-        )
+        .child(render_zed_folder_svg(
+            14.0,
+            is_active,
+            if is_active { t.accent_dir } else { t.text_muted },
+        ))
         .child(div().truncate().child(label))
 }
