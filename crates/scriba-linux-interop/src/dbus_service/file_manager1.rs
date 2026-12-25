@@ -73,3 +73,47 @@ pub fn start_file_manager1_service() -> async_channel::Receiver<FileManagerComma
         });
     rx
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_manager1_emits_show_folders_items_and_properties() {
+        smol::block_on(async {
+            let (tx, rx) = async_channel::bounded(8);
+            let svc = FileManager1Impl { tx };
+
+            svc.show_folders(vec!["file:///tmp".into()], "tok-1".into())
+                .await;
+            match rx.recv().await.unwrap() {
+                FileManagerCommand::ShowFolders { uris, startup_id } => {
+                    assert_eq!(uris.len(), 1);
+                    assert_eq!(uris[0].as_str(), "file:///tmp");
+                    assert_eq!(startup_id, "tok-1");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+
+            svc.show_items(vec!["file:///tmp/demo.txt".into()], "tok-2".into())
+                .await;
+            match rx.recv().await.unwrap() {
+                FileManagerCommand::ShowItems { uris, startup_id } => {
+                    assert_eq!(uris[0].file_name().as_deref(), Some("demo.txt"));
+                    assert_eq!(startup_id, "tok-2");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+
+            svc.show_item_properties(vec!["file:///tmp/demo.txt".into()], "tok-3".into())
+                .await;
+            match rx.recv().await.unwrap() {
+                FileManagerCommand::ShowItemProperties { uris, startup_id } => {
+                    assert_eq!(uris[0].file_name().as_deref(), Some("demo.txt"));
+                    assert_eq!(startup_id, "tok-3");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        });
+    }
+}

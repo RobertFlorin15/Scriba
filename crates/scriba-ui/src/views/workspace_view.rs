@@ -381,16 +381,25 @@ impl WorkspaceView {
                                 view.navigate_pane(pane, u.clone(), true, cx);
                             }
                         }
-                        FileManagerCommand::ShowItems { uris, .. }
-                        | FileManagerCommand::ShowItemProperties { uris, .. } => {
+                        FileManagerCommand::ShowItems { uris, .. } => {
                             if let Some(u) = uris.first()
                                 && let Some(parent) = u.parent()
                             {
+                                view.pane_state_mut(pane).pending_highlight_uri = Some(u.clone());
                                 view.navigate_pane(pane, parent, true, cx);
                                 view.status_message = Some(format!(
-                                    "Requested: {}",
+                                    "Highlighted: {}",
                                     u.file_name().unwrap_or_else(|| u.display_path())
                                 ));
+                            }
+                        }
+                        FileManagerCommand::ShowItemProperties { uris, .. } => {
+                            if let Some(u) = uris.first() {
+                                if let Some(parent) = u.parent() {
+                                    view.pane_state_mut(pane).pending_highlight_uri = Some(u.clone());
+                                    view.navigate_pane(pane, parent, true, cx);
+                                }
+                                view.open_properties_for_uri(u.clone(), cx);
                             }
                         }
                     }
