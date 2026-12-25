@@ -7,8 +7,9 @@ use gpui::{
 use scriba_core::ScribaUri;
 
 use crate::icons::{
-    ICON_DRIVE_SVG, ICON_EJECT_SVG, ICON_GITHUB_SVG, ICON_HOME_SVG, ICON_LOCK_SVG,
-    ICON_NETWORK_SVG, ICON_RECENT_SVG, ICON_TRASH_SVG, render_mono_svg, render_sidebar_folder_icon,
+    ICON_DRIVE_SVG, ICON_EJECT_SVG, ICON_GDRIVE_SVG, ICON_GITHUB_SVG, ICON_HOME_SVG,
+    ICON_LOCK_SVG, ICON_NETWORK_SVG, ICON_RECENT_SVG, ICON_TRASH_SVG, render_mono_svg,
+    render_sidebar_folder_icon,
 };
 use crate::theme::SIDEBAR_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
@@ -180,50 +181,108 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
         t.text_secondary
     };
     let github_user = view.github_status.username().map(|u| format!("@{u}"));
-    let group_cloud = div().flex().flex_col().gap_0p5().child(
-        div()
-            .id("cloud-github")
-            .mx_2()
-            .px_2p5()
-            .h(px(30.0))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .cursor_pointer()
-            .text_xs()
-            .when(github_active, |el| {
-                el.bg(t.bg_selected).text_color(t.text_primary)
-            })
-            .when(!github_active, |el| {
-                el.text_color(t.text_secondary)
-                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-            })
-            .on_click(cx.listener(|this, _ev, window, cx| {
-                window.focus(&this.focus_handle, cx);
-                this.open_github(cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .min_w_0()
-                    .child(render_mono_svg(ICON_GITHUB_SVG, 15.0, github_icon_color))
-                    .child(div().truncate().child("GitHub")),
-            )
-            .when_some(github_user, |el, handle| {
-                el.child(
+    let gdrive_active = active_uri.scheme() == "gdrive";
+    let gdrive_icon_color = if gdrive_active {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
+    let gdrive_user = view
+        .gdrive_status
+        .username()
+        .map(|u| u.split('@').next().unwrap_or(u).to_string());
+    let group_cloud = div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .id("cloud-github")
+                .mx_2()
+                .px_2p5()
+                .h(px(30.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .text_xs()
+                .when(github_active, |el| {
+                    el.bg(t.bg_selected).text_color(t.text_primary)
+                })
+                .when(!github_active, |el| {
+                    el.text_color(t.text_secondary)
+                        .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                })
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.open_github(cx);
+                }))
+                .child(
                     div()
-                        .max_w(px(88.0))
-                        .truncate()
-                        .text_size(px(10.5))
-                        .text_color(t.text_muted)
-                        .child(handle),
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .child(render_mono_svg(ICON_GITHUB_SVG, 15.0, github_icon_color))
+                        .child(div().truncate().child("GitHub")),
                 )
-            }),
-    );
+                .when_some(github_user, |el, handle| {
+                    el.child(
+                        div()
+                            .max_w(px(88.0))
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(handle),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("cloud-gdrive")
+                .mx_2()
+                .px_2p5()
+                .h(px(30.0))
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .text_xs()
+                .when(gdrive_active, |el| {
+                    el.bg(t.bg_selected).text_color(t.text_primary)
+                })
+                .when(!gdrive_active, |el| {
+                    el.text_color(t.text_secondary)
+                        .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                })
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    this.open_gdrive(cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .min_w_0()
+                        .child(render_mono_svg(ICON_GDRIVE_SVG, 15.0, gdrive_icon_color))
+                        .child(div().truncate().child("Google Drive")),
+                )
+                .when_some(gdrive_user, |el, handle| {
+                    el.child(
+                        div()
+                            .max_w(px(88.0))
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(t.text_muted)
+                            .child(handle),
+                    )
+                }),
+        );
 
     let has_folders = !view.bookmarks.is_empty() || view.user_dirs.sidebar_places().len() > 1;
     let has_volumes = !view.volumes.is_empty();

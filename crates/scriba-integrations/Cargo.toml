@@ -8,11 +8,13 @@ description = "Git inspector, GitHub remote VFS, and Google Drive integrations f
 
 [dependencies]
 async-channel.workspace = true
+base64.workspace = true
 chrono.workspace = true
 percent-encoding.workspace = true
 scriba-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 smol.workspace = true
 tracing.workspace = true
 ureq.workspace = true

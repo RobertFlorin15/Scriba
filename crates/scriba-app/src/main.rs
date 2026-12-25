@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use scriba_core::{DesktopInterop, ScribaUri};
-use scriba_integrations::{GitHubProvider, LocalGitProvider};
+use scriba_integrations::{GitHubProvider, GoogleDriveProvider, LocalGitProvider};
 use scriba_linux_interop::{
     LinuxDesktopInterop, LinuxVolumeManager, TrashVfsProvider, start_file_manager1_service,
     watch_portal_appearance,
@@ -54,8 +54,10 @@ fn main() {
 
     let mut router = CompositeVfsRouter::new(Arc::new(LocalFsProvider::new()));
     let github = Arc::new(GitHubProvider::new());
+    let gdrive = Arc::new(GoogleDriveProvider::new());
     router.register_provider(Arc::new(TrashVfsProvider::new()));
     router.register_provider(github.clone());
+    router.register_provider(gdrive.clone());
     router.register_provider(gvfs);
     let vfs = Arc::new(router);
     let ops = Arc::new(OpQueueEngine::new(interop.clone()));
@@ -81,6 +83,7 @@ fn main() {
         ops,
         git,
         github,
+        gdrive,
         auth_requests,
         file_manager_commands,
         theme_events,

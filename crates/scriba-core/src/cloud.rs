@@ -71,3 +71,47 @@ pub trait GitHubService: Send + Sync {
     /// or `None` at the repo root, owner view, or GitHub root.
     fn repo_subpath(&self, uri: &ScribaUri) -> Option<String>;
 }
+
+/// Google Drive storage quota reported by Drive API v3 `/about`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DriveStorageQuota {
+    pub usage_bytes: u64,
+    pub limit_bytes: Option<u64>,
+}
+
+/// Async Google Drive authentication, metadata, materialization, and upload contract
+/// consumed by `scriba-ui`.
+pub trait GoogleDriveService: Send + Sync {
+    fn status(&self) -> CloudAccountStatus;
+    fn restore_session(&self) -> BoxFuture<'_, CloudAccountStatus>;
+    fn has_goa_account(&self) -> BoxFuture<'_, Option<String>>;
+    fn saved_client_credentials(&self) -> (String, String);
+    fn sign_in_with_goa(&self) -> BoxFuture<'_, Result<CloudAccountStatus, VfsError>>;
+    fn start_oauth_pkce_sign_in(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+    ) -> BoxFuture<'_, Result<CloudAccountStatus, VfsError>>;
+    fn cancel_oauth_sign_in(&self);
+    fn sign_in_with_access_token(
+        &self,
+        access_token: &str,
+    ) -> BoxFuture<'_, Result<CloudAccountStatus, VfsError>>;
+    fn sign_out(&self) -> BoxFuture<'_, Result<(), VfsError>>;
+    fn storage_quota(&self) -> BoxFuture<'_, Option<DriveStorageQuota>>;
+    /// Returns `Ok(Some(local_path))` for downloadable files, or `Ok(None)` for native
+    /// Google Docs/Sheets/Slides items that should open in the browser via `web_url`.
+    fn materialize_for_open(&self, uri: &ScribaUri) -> BoxFuture<'_, Result<Option<PathBuf>, VfsError>>;
+    fn materialize_for_copy(
+        &self,
+        uri: &ScribaUri,
+        is_dir: bool,
+    ) -> BoxFuture<'_, Result<PathBuf, VfsError>>;
+    fn upload_local_paths(
+        &self,
+        sources: &[PathBuf],
+        dest_dir_uri: &ScribaUri,
+    ) -> BoxFuture<'_, Result<usize, VfsError>>;
+    fn trash_items(&self, uris: &[ScribaUri]) -> BoxFuture<'_, Result<(), VfsError>>;
+    fn web_url(&self, uri: &ScribaUri) -> String;
+}

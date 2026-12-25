@@ -13,10 +13,10 @@ use gpui::{
 };
 use scriba_core::{
     AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, CloudAccountStatus,
-    ConflictRequest, ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand,
-    FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress, OpState,
-    PortalAppearance, PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs,
-    VfsEntry, VolumeInfo, compute_search_indices, is_archive_filename,
+    ConflictRequest, ConflictResolution, DesktopApp, DriveStorageQuota, FileClipboardPayload,
+    FileManagerCommand, FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress,
+    OpState, PortalAppearance, PortalThemePreference, ScribaUri, SortField, ThumbnailSize,
+    UserDirs, VfsEntry, VolumeInfo, compute_search_indices, is_archive_filename,
 };
 
 use crate::AppServices;
@@ -49,7 +49,8 @@ use crate::views::command_palette::{
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel, simple_tooltip};
 use crate::views::ops_ui::{
-    render_auth_modal, render_clone_modal, render_conflict_modal, render_github_login_modal,
+    render_auth_modal, render_clone_modal, render_conflict_modal, render_gdrive_login_modal,
+    render_github_login_modal,
     render_name_dialog, render_open_with_modal, render_ops_drawer, render_toast,
 };
 use crate::views::pane_view::{compute_marquee_hits, render_pane};
@@ -83,6 +84,25 @@ pub struct AuthModalState {
     pub username_buf: String,
     pub password_buf: String,
     pub kind: AuthModalKind,
+}
+
+/// Active text field inside the Google Drive Sign-In modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GDriveLoginField {
+    ClientId,
+    ClientSecret,
+    AccessToken,
+}
+
+/// State for the Google Drive Sign-In modal (GOA, OAuth2 PKCE + browser, or access token).
+pub struct GDriveLoginModalState {
+    pub client_id_buf: String,
+    pub client_secret_buf: String,
+    pub token_buf: String,
+    pub active_field: GDriveLoginField,
+    pub waiting_browser: bool,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 /// State for the GitHub Sign-In modal (`gh` CLI 1-click import + PAT).
@@ -180,6 +200,10 @@ pub struct WorkspaceView {
     pub github_avatar_path: Option<PathBuf>,
     pub github_account_menu_open: bool,
     github_repo_gen: u64,
+    pub gdrive_status: CloudAccountStatus,
+    pub gdrive_goa_email: Option<String>,
+    pub gdrive_quota: Option<DriveStorageQuota>,
+    pub gdrive_login_modal: Option<GDriveLoginModalState>,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
@@ -443,6 +467,10 @@ impl WorkspaceView {
             github_avatar_path: None,
             github_account_menu_open: false,
             github_repo_gen: 0,
+            gdrive_status: CloudAccountStatus::SignedOut,
+            gdrive_goa_email: None,
+            gdrive_quota: None,
+            gdrive_login_modal: None,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
@@ -466,6 +494,29 @@ impl WorkspaceView {
                     view.refresh_github_avatar(cx);
                 }
                 if view.active_pane_state().tab().uri.scheme() == "github" && signed_in {
+                    let pane = view.active_pane;
+                    view.refresh_pane(pane, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        let gd = view.services.gdrive.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let status = gd.restore_session().await;
+            let goa_email = gd.has_goa_account().await;
+            let quota = if status.is_signed_in() {
+                gd.storage_quota().await
+            } else {
+                None
+            };
+            let _ = this.update(cx, |view, cx| {
+                let signed_in = status.is_signed_in();
+                view.gdrive_status = status;
+                view.gdrive_goa_email = goa_email;
+                view.gdrive_quota = quota;
+                if view.active_pane_state().tab().uri.scheme() == "gdrive" && signed_in {
                     let pane = view.active_pane;
                     view.refresh_pane(pane, cx);
                 }
@@ -764,6 +815,8 @@ impl WorkspaceView {
             }
             PaletteCommandId::OpenGitHub => self.open_github(cx),
             PaletteCommandId::GitHubSignIn => self.open_github_login_modal(cx),
+            PaletteCommandId::OpenGoogleDrive => self.open_gdrive(cx),
+            PaletteCommandId::GoogleDriveSignIn => self.open_gdrive_login_modal(cx),
             PaletteCommandId::SortName => self.on_sort_by_name(&SortByName, w, cx),
             PaletteCommandId::SortSize => self.on_sort_by_size(&SortBySize, w, cx),
             PaletteCommandId::SortModified => self.on_sort_by_modified(&SortByModified, w, cx),
@@ -1896,6 +1949,261 @@ impl WorkspaceView {
         .detach();
     }
 
+    // ---- Google Drive integration ----
+
+    pub fn open_gdrive(&mut self, cx: &mut Context<Self>) {
+        if let Ok(uri) = ScribaUri::parse("gdrive://my-drive") {
+            let pane = self.active_pane;
+            self.navigate_pane(pane, uri, true, cx);
+        }
+    }
+
+    pub fn open_gdrive_login_modal(&mut self, cx: &mut Context<Self>) {
+        let (client_id_buf, client_secret_buf) = self.services.gdrive.saved_client_credentials();
+        self.gdrive_login_modal = Some(GDriveLoginModalState {
+            client_id_buf,
+            client_secret_buf,
+            token_buf: String::new(),
+            active_field: GDriveLoginField::ClientId,
+            waiting_browser: false,
+            loading: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn close_gdrive_login_modal(&mut self, cx: &mut Context<Self>) {
+        if self
+            .gdrive_login_modal
+            .as_ref()
+            .is_some_and(|m| m.waiting_browser)
+        {
+            self.services.gdrive.cancel_oauth_sign_in();
+        }
+        self.gdrive_login_modal = None;
+        cx.notify();
+    }
+
+    pub fn refresh_gdrive_quota(&mut self, cx: &mut Context<Self>) {
+        if !self.gdrive_status.is_signed_in() {
+            return;
+        }
+        let gd = self.services.gdrive.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let quota = gd.storage_quota().await;
+            let _ = this.update(cx, |view, cx| {
+                view.gdrive_quota = quota;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn gdrive_sign_in_goa(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = &mut self.gdrive_login_modal {
+            m.loading = true;
+            m.error = None;
+        }
+        cx.notify();
+        let gd = self.services.gdrive.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = gd.sign_in_with_goa().await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(status) => {
+                    let msg = format!(
+                        "Signed in to Google Drive as {}",
+                        status.username().unwrap_or("account")
+                    );
+                    view.gdrive_status = status;
+                    view.gdrive_login_modal = None;
+                    view.refresh_gdrive_quota(cx);
+                    view.show_toast(msg, false, None, Duration::from_secs(3), cx);
+                    let pane = view.active_pane;
+                    if view.pane_state(pane).tab().uri.scheme() == "gdrive" {
+                        view.refresh_pane(pane, cx);
+                    } else {
+                        view.open_gdrive(cx);
+                    }
+                }
+                Err(err) => {
+                    if let Some(m) = &mut view.gdrive_login_modal {
+                        m.loading = false;
+                        m.error = Some(err.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn gdrive_sign_in_oauth(&mut self, cx: &mut Context<Self>) {
+        let (client_id, client_secret) = match &self.gdrive_login_modal {
+            Some(m) if !m.loading && !m.waiting_browser => (
+                m.client_id_buf.trim().to_string(),
+                m.client_secret_buf.trim().to_string(),
+            ),
+            _ => return,
+        };
+        if client_id.is_empty() {
+            return;
+        }
+        if let Some(m) = &mut self.gdrive_login_modal {
+            m.waiting_browser = true;
+            m.error = None;
+        }
+        cx.notify();
+        let gd = self.services.gdrive.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = gd.start_oauth_pkce_sign_in(&client_id, &client_secret).await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(status) => {
+                    let msg = format!(
+                        "Signed in to Google Drive as {}",
+                        status.username().unwrap_or("account")
+                    );
+                    view.gdrive_status = status;
+                    view.gdrive_login_modal = None;
+                    view.refresh_gdrive_quota(cx);
+                    view.show_toast(msg, false, None, Duration::from_secs(3), cx);
+                    let pane = view.active_pane;
+                    if view.pane_state(pane).tab().uri.scheme() == "gdrive" {
+                        view.refresh_pane(pane, cx);
+                    } else {
+                        view.open_gdrive(cx);
+                    }
+                }
+                Err(err) => {
+                    if let Some(m) = &mut view.gdrive_login_modal {
+                        m.waiting_browser = false;
+                        m.loading = false;
+                        m.error = Some(err.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn gdrive_sign_in_token(&mut self, cx: &mut Context<Self>) {
+        let token = match &self.gdrive_login_modal {
+            Some(m) if !m.loading && !m.waiting_browser => m.token_buf.trim().to_string(),
+            _ => return,
+        };
+        if token.is_empty() {
+            return;
+        }
+        if let Some(m) = &mut self.gdrive_login_modal {
+            m.loading = true;
+            m.error = None;
+        }
+        cx.notify();
+        let gd = self.services.gdrive.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = gd.sign_in_with_access_token(&token).await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(status) => {
+                    let msg = format!(
+                        "Signed in to Google Drive as {}",
+                        status.username().unwrap_or("account")
+                    );
+                    view.gdrive_status = status;
+                    view.gdrive_login_modal = None;
+                    view.refresh_gdrive_quota(cx);
+                    view.show_toast(msg, false, None, Duration::from_secs(3), cx);
+                    let pane = view.active_pane;
+                    if view.pane_state(pane).tab().uri.scheme() == "gdrive" {
+                        view.refresh_pane(pane, cx);
+                    } else {
+                        view.open_gdrive(cx);
+                    }
+                }
+                Err(err) => {
+                    if let Some(m) = &mut view.gdrive_login_modal {
+                        m.loading = false;
+                        m.error = Some(err.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn gdrive_sign_out(&mut self, cx: &mut Context<Self>) {
+        let gd = self.services.gdrive.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let _ = gd.sign_out().await;
+            let _ = this.update(cx, |view, cx| {
+                view.gdrive_status = CloudAccountStatus::SignedOut;
+                view.gdrive_quota = None;
+                view.show_toast("Signed out of Google Drive", false, None, Duration::from_secs(3), cx);
+                let pane = view.active_pane;
+                if view.pane_state(pane).tab().uri.scheme() == "gdrive" {
+                    view.refresh_pane(pane, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_gdrive_in_browser(&mut self, cx: &mut Context<Self>) {
+        let uri = self.active_pane_state().tab().uri.clone();
+        let url = self.services.gdrive.web_url(&uri);
+        self.open_url_external(&url, cx);
+    }
+
+    pub fn upload_local_paths_to_gdrive(
+        &mut self,
+        pane_id: PaneId,
+        sources: Vec<PathBuf>,
+        dest_uri: ScribaUri,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let count = sources.len();
+        self.show_toast(
+            format!("Uploading {count} item(s) to Google Drive…"),
+            false,
+            None,
+            Duration::from_secs(4),
+            cx,
+        );
+        let gd = self.services.gdrive.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = gd.upload_local_paths(&sources, &dest_uri).await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(n) => {
+                    view.show_toast(
+                        format!("Uploaded {n} file(s) to Google Drive"),
+                        false,
+                        None,
+                        Duration::from_secs(3),
+                        cx,
+                    );
+                    if view.pane_state(pane_id).tab().uri == dest_uri {
+                        view.refresh_pane(pane_id, cx);
+                    }
+                    view.refresh_gdrive_quota(cx);
+                }
+                Err(err) => {
+                    view.show_toast(
+                        format!("Upload failed: {err}"),
+                        true,
+                        None,
+                        Duration::from_secs(5),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn open_github_in_browser(&mut self, cx: &mut Context<Self>) {
         let uri = self.active_pane_state().tab().uri.clone();
         let url = self.services.github.web_url(&uri);
@@ -2425,6 +2733,57 @@ impl WorkspaceView {
             self.navigate_pane(pane_id, entry.uri, true, cx);
         } else if entry.uri.scheme() == "file" && is_archive_filename(&entry.name) {
             self.extract_archive_entry(&entry, cx);
+        } else if entry.uri.scheme() == "gdrive" {
+            let uri = entry.uri.clone();
+            let name = entry.name.clone();
+            let gd = self.services.gdrive.clone();
+            let interop = self.services.interop.clone();
+            self.show_toast(
+                format!("Opening {name}…"),
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                match gd.materialize_for_open(&uri).await {
+                    Ok(Some(local_path)) => {
+                        let open_res = interop
+                            .open_default(&[ScribaUri::from_local_path(&local_path)], None)
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            if let Err(err) = open_res {
+                                view.show_toast(
+                                    format!("Failed to open {name}: {err}"),
+                                    true,
+                                    None,
+                                    Duration::from_secs(4),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Ok(None) => {
+                        let url = gd.web_url(&uri);
+                        let _ = this.update(cx, |view, cx| {
+                            view.open_url_external(&url, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |view, cx| {
+                            view.show_toast(
+                                format!("Google Drive open failed: {err}"),
+                                true,
+                                None,
+                                Duration::from_secs(4),
+                                cx,
+                            );
+                        });
+                    }
+                }
+            })
+            .detach();
         } else if entry.uri.scheme() == "github" {
             let uri = entry.uri.clone();
             let name = entry.name.clone();
@@ -2609,6 +2968,73 @@ impl WorkspaceView {
                 .collect()
         };
         if items.is_empty() {
+            return;
+        }
+        let has_gdrive = items.iter().any(|(u, _, _)| u.scheme() == "gdrive");
+        if has_gdrive {
+            if action == ClipboardAction::Cut {
+                self.show_toast(
+                    "Use Ctrl+C to copy from Google Drive (Cut is not supported)",
+                    false,
+                    None,
+                    Duration::from_secs(3),
+                    cx,
+                );
+                return;
+            }
+            self.cut_uris.clear();
+            let count = items.len();
+            self.show_toast(
+                format!("Copying {count} item(s) from Google Drive…"),
+                false,
+                None,
+                Duration::from_secs(4),
+                cx,
+            );
+            let gd = self.services.gdrive.clone();
+            let interop = self.services.interop.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut local_uris = Vec::new();
+                for (uri, is_dir, _) in items {
+                    match gd.materialize_for_copy(&uri, is_dir).await {
+                        Ok(path) => local_uris.push(ScribaUri::from_local_path(&path)),
+                        Err(err) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.show_toast(
+                                    format!("Copy failed: {err}"),
+                                    true,
+                                    None,
+                                    Duration::from_secs(4),
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    }
+                }
+                let payload = FileClipboardPayload {
+                    action: ClipboardAction::Copy,
+                    uris: local_uris,
+                };
+                let res = interop.write_file_clipboard(&payload).await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(()) => view.show_toast(
+                        format!("Copied {count} item(s) from Google Drive"),
+                        false,
+                        None,
+                        Duration::from_secs(3),
+                        cx,
+                    ),
+                    Err(err) => view.show_toast(
+                        format!("Clipboard write failed: {err}"),
+                        true,
+                        None,
+                        Duration::from_secs(4),
+                        cx,
+                    ),
+                });
+            })
+            .detach();
             return;
         }
         let has_github = items.iter().any(|(u, _, _)| u.scheme() == "github");
@@ -2835,6 +3261,10 @@ impl WorkspaceView {
         if !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
         }
+        if self.gdrive_login_modal.is_some() {
+            self.close_gdrive_login_modal(cx);
+            return;
+        }
         if self.github_login_modal.is_some() {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
@@ -2871,6 +3301,104 @@ impl WorkspaceView {
                         && let Some(m) = &mut self.github_login_modal
                     {
                         m.token_buf.push_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.gdrive_login_modal.is_some() {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => self.close_gdrive_login_modal(cx),
+                "tab" => {
+                    if let Some(m) = &mut self.gdrive_login_modal {
+                        m.active_field = match m.active_field {
+                            GDriveLoginField::ClientId => GDriveLoginField::ClientSecret,
+                            GDriveLoginField::ClientSecret => GDriveLoginField::AccessToken,
+                            GDriveLoginField::AccessToken => GDriveLoginField::ClientId,
+                        };
+                        cx.notify();
+                    }
+                }
+                "enter" => {
+                    let field = self
+                        .gdrive_login_modal
+                        .as_ref()
+                        .map(|m| m.active_field);
+                    if field == Some(GDriveLoginField::AccessToken) {
+                        self.gdrive_sign_in_token(cx);
+                    } else {
+                        self.gdrive_sign_in_oauth(cx);
+                    }
+                }
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                        && let Some(m) = &mut self.gdrive_login_modal
+                    {
+                        let trimmed = text.trim();
+                        if trimmed.starts_with('{')
+                            && let Some(cid) = extract_json_string_field(trimmed, "client_id")
+                        {
+                            m.client_id_buf = cid;
+                            if let Some(sec) =
+                                extract_json_string_field(trimmed, "client_secret")
+                            {
+                                m.client_secret_buf = sec;
+                            }
+                            m.error = None;
+                        } else {
+                            match m.active_field {
+                                GDriveLoginField::ClientId => m.client_id_buf.push_str(trimmed),
+                                GDriveLoginField::ClientSecret => {
+                                    m.client_secret_buf.push_str(trimmed)
+                                }
+                                GDriveLoginField::AccessToken => m.token_buf.push_str(trimmed),
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                "u" if mods.control => {
+                    if let Some(m) = &mut self.gdrive_login_modal {
+                        match m.active_field {
+                            GDriveLoginField::ClientId => m.client_id_buf.clear(),
+                            GDriveLoginField::ClientSecret => m.client_secret_buf.clear(),
+                            GDriveLoginField::AccessToken => m.token_buf.clear(),
+                        }
+                        cx.notify();
+                    }
+                }
+                "backspace" => {
+                    if let Some(m) = &mut self.gdrive_login_modal {
+                        match m.active_field {
+                            GDriveLoginField::ClientId => {
+                                m.client_id_buf.pop();
+                            }
+                            GDriveLoginField::ClientSecret => {
+                                m.client_secret_buf.pop();
+                            }
+                            GDriveLoginField::AccessToken => {
+                                m.token_buf.pop();
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                        && let Some(m) = &mut self.gdrive_login_modal
+                    {
+                        match m.active_field {
+                            GDriveLoginField::ClientId => m.client_id_buf.push_str(ch),
+                            GDriveLoginField::ClientSecret => m.client_secret_buf.push_str(ch),
+                            GDriveLoginField::AccessToken => m.token_buf.push_str(ch),
+                        }
                         cx.notify();
                     }
                 }
@@ -3566,6 +4094,10 @@ impl WorkspaceView {
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.gdrive_login_modal.is_some() {
+            self.close_gdrive_login_modal(cx);
+            return;
+        }
         if self.github_login_modal.is_some() {
             self.github_login_modal = None;
             cx.notify();
@@ -3683,7 +4215,29 @@ impl WorkspaceView {
     }
 
     fn on_paste_here(&mut self, _: &PasteHere, _: &mut Window, cx: &mut Context<Self>) {
-        let dest = self.active_pane_state().tab().uri.clone();
+        let pane_id = self.active_pane;
+        let dest = self.pane_state(pane_id).tab().uri.clone();
+        if dest.scheme() == "gdrive" {
+            let interop = self.services.interop.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let Ok(Some(payload)) = interop.read_file_clipboard().await else {
+                    return;
+                };
+                let sources: Vec<PathBuf> = payload
+                    .uris
+                    .into_iter()
+                    .filter_map(|u| u.to_local_path())
+                    .collect();
+                if sources.is_empty() {
+                    return;
+                }
+                let _ = this.update(cx, |view, cx| {
+                    view.upload_local_paths_to_gdrive(pane_id, sources, dest, cx);
+                });
+            })
+            .detach();
+            return;
+        }
         if dest.scheme() == "github" {
             self.show_toast(
                 "GitHub repositories are read-only — paste into a local folder",
@@ -3725,6 +4279,43 @@ impl WorkspaceView {
 
     fn on_trash_selected(&mut self, _: &TrashSelected, _: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
+        if self.pane_state(pane_id).tab().uri.scheme() == "gdrive" {
+            let uris = self.pane_state(pane_id).tab().model.selected_uris();
+            if uris.is_empty() {
+                return;
+            }
+            let count = uris.len();
+            self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
+            cx.notify();
+            let gd = self.services.gdrive.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = gd.trash_items(&uris).await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(()) => {
+                        view.refresh_pane(pane_id, cx);
+                        view.refresh_gdrive_quota(cx);
+                        view.show_toast(
+                            format!("Moved {count} item(s) to Google Drive Trash"),
+                            false,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Could not trash Drive items: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(5),
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         if self.pane_state(pane_id).tab().uri.scheme() == "trash" {
             self.show_toast(
                 "Use Shift+Delete to permanently delete from trash",
@@ -5383,6 +5974,7 @@ impl Render for WorkspaceView {
             || git_input_active
             || self.github_login_modal.is_some()
             || self.github_clone_modal.is_some()
+            || self.gdrive_login_modal.is_some()
             || self.auth_modal.is_some()
             || self.fuzzy_finder.is_some()
             || self.command_palette.is_some()
@@ -5432,6 +6024,7 @@ impl Render for WorkspaceView {
         let auth_modal = render_auth_modal(self, cx);
         let github_login_modal = render_github_login_modal(self, cx);
         let github_clone_modal = render_clone_modal(self, cx);
+        let gdrive_login_modal = render_gdrive_login_modal(self, cx);
         let name_dialog = render_name_dialog(self, cx);
         let fuzzy_overlay = render_fuzzy_finder(self, cx);
         let palette_overlay = render_command_palette(self, cx);
@@ -5520,6 +6113,7 @@ impl Render for WorkspaceView {
             .when_some(auth_modal, |el, m| el.child(m))
             .when_some(github_login_modal, |el, m| el.child(m))
             .when_some(github_clone_modal, |el, m| el.child(m))
+            .when_some(gdrive_login_modal, |el, m| el.child(m))
             .when_some(name_dialog, |el, m| el.child(m))
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
@@ -5585,6 +6179,28 @@ impl Render for WorkspaceView {
             .child(workspace)
             .children(render_resize_handles(window))
     }
+}
+
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let after_colon = json[start..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = after_colon.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return (!out.is_empty()).then_some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 fn resolve_theme(mode: ThemeMode, appearance: PortalAppearance) -> Theme {

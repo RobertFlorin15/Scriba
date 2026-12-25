@@ -15,7 +15,10 @@ pub mod uri;
 pub mod vfs;
 pub mod volume;
 
-pub use cloud::{CloudAccountStatus, CloudProviderId, GitHubRepoSummary, GitHubService};
+pub use cloud::{
+    CloudAccountStatus, CloudProviderId, DriveStorageQuota, GitHubRepoSummary, GitHubService,
+    GoogleDriveService,
+};
 pub use error::{InteropError, VfsError};
 pub use git::{
     GitBranchInfo, GitCommitSummary, GitDiffLine, GitDiffLineKind, GitDiffView, GitFileChange,

@@ -5,9 +5,11 @@ use gpui::{
 use scriba_core::{ConflictResolution, OpState};
 
 use crate::format::format_size;
-use crate::icons::{ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GITHUB_SVG, render_mono_svg};
+use crate::icons::{
+    ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GDRIVE_SVG, ICON_GITHUB_SVG, render_mono_svg,
+};
 use crate::state::InputMode;
-use crate::views::workspace_view::{CloneScope, WorkspaceView};
+use crate::views::workspace_view::{CloneScope, GDriveLoginField, WorkspaceView};
 
 /// Renders the bottom ops progress drawer when background file operations exist.
 pub fn render_ops_drawer(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> Option<AnyElement> {
@@ -1436,6 +1438,400 @@ pub fn render_clone_modal(
                                     })
                                     .child(submit_label),
                             ),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Renders the Google Drive Sign-In modal (GOA 1-click if enabled, OAuth2 PKCE + browser,
+/// or direct access token paste).
+pub fn render_gdrive_login_modal(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let modal = view.gdrive_login_modal.as_ref()?;
+    let t = view.theme;
+    let mono = view.services.mono_font.clone();
+    let busy = modal.loading || modal.waiting_browser;
+    let can_oauth = !busy && !modal.client_id_buf.trim().is_empty();
+    let can_token = !busy && !modal.token_buf.trim().is_empty();
+
+    let id_active = modal.active_field == GDriveLoginField::ClientId;
+    let secret_active = modal.active_field == GDriveLoginField::ClientSecret;
+    let token_active = modal.active_field == GDriveLoginField::AccessToken;
+
+    let masked_secret = "•".repeat(modal.client_secret_buf.chars().count().min(36));
+    let masked_token = "•".repeat(modal.token_buf.chars().count().min(36));
+
+    Some(
+        div()
+            .id("gd-login-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.close_gdrive_login_modal(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("gd-login-card")
+                    .w(px(470.0))
+                    .p_5()
+                    .rounded(px(12.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(render_mono_svg(ICON_GDRIVE_SVG, 16.0, t.text_primary))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_primary)
+                                            .child("Sign in to Google Drive"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("gd-login-close")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.close_gdrive_login_modal(cx);
+                                    }))
+                                    .child(render_mono_svg(ICON_CLOSE_SM_SVG, 12.0, t.text_muted)),
+                            ),
+                    )
+                    .when_some(view.gdrive_goa_email.as_ref(), |el, email| {
+                        el.child(
+                            div()
+                                .id("gd-login-goa")
+                                .h(px(34.0))
+                                .px_3()
+                                .rounded(px(7.0))
+                                .bg(t.accent)
+                                .text_color(t.on_accent)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .when(!busy, |b| {
+                                    b.cursor_pointer().on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.gdrive_sign_in_goa(cx);
+                                    }))
+                                })
+                                .when(busy, |b| b.opacity(0.6))
+                                .child(format!("Connect with GNOME ({email})")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_color(t.text_secondary)
+                                    .child("OAuth2 PKCE (Desktop App credentials)"),
+                            )
+                            .child(
+                                div()
+                                    .id("gd-open-console")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(11.0))
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.open_url_external(
+                                            "https://console.cloud.google.com/apis/credentials",
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Google Cloud")
+                                    .child(render_mono_svg(ICON_EXTERNAL_LINK_SVG, 10.0, t.accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("gd-field-client-id")
+                            .w_full()
+                            .min_h(px(50.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .bg(if t.is_dark { t.bg_hover } else { t.bg_input })
+                            .border_2()
+                            .border_color(if id_active { t.border_focused } else { t.border })
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(2.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    if let Some(m) = &mut this.gdrive_login_modal {
+                                        m.active_field = GDriveLoginField::ClientId;
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_secondary)
+                                    .child("Client ID (or paste client_secret.json)"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(18.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .font_family(mono.clone())
+                                    .overflow_hidden()
+                                    .when(!modal.client_id_buf.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(t.text_primary)
+                                                .child(modal.client_id_buf.clone()),
+                                        )
+                                    })
+                                    .when(id_active, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(1.5))
+                                                .h(px(14.0))
+                                                .when(!modal.client_id_buf.is_empty(), |c| {
+                                                    c.ml(px(1.0))
+                                                })
+                                                .bg(t.text_primary)
+                                                .flex_shrink_0(),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("gd-field-client-secret")
+                            .w_full()
+                            .min_h(px(50.0))
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .bg(if t.is_dark { t.bg_hover } else { t.bg_input })
+                            .border_2()
+                            .border_color(if secret_active {
+                                t.border_focused
+                            } else {
+                                t.border
+                            })
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(2.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    if let Some(m) = &mut this.gdrive_login_modal {
+                                        m.active_field = GDriveLoginField::ClientSecret;
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_secondary)
+                                    .child("Client Secret (optional)"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(18.0))
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .font_family(mono.clone())
+                                    .overflow_hidden()
+                                    .when(!masked_secret.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(t.text_primary)
+                                                .child(masked_secret),
+                                        )
+                                    })
+                                    .when(secret_active, |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(1.5))
+                                                .h(px(14.0))
+                                                .when(!modal.client_secret_buf.is_empty(), |c| {
+                                                    c.ml(px(1.0))
+                                                })
+                                                .bg(t.text_primary)
+                                                .flex_shrink_0(),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("gd-login-oauth-submit")
+                            .h(px(34.0))
+                            .rounded(px(7.0))
+                            .bg(if can_oauth || modal.waiting_browser {
+                                t.accent
+                            } else {
+                                t.bg_badge
+                            })
+                            .text_color(if can_oauth || modal.waiting_browser {
+                                t.on_accent
+                            } else {
+                                t.text_muted
+                            })
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(can_oauth, |el| {
+                                el.cursor_pointer().on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.gdrive_sign_in_oauth(cx);
+                                }))
+                            })
+                            .when(modal.waiting_browser, |el| el.opacity(0.8))
+                            .child(if modal.waiting_browser {
+                                "Waiting for browser authorization…"
+                            } else {
+                                "Continue in Browser"
+                            }),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(t.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("gd-field-token")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.0))
+                                    .px_2p5()
+                                    .rounded(px(6.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(if token_active {
+                                        t.border_focused
+                                    } else {
+                                        t.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .font_family(mono)
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _ev, _w, cx| {
+                                            if let Some(m) = &mut this.gdrive_login_modal {
+                                                m.active_field = GDriveLoginField::AccessToken;
+                                                cx.notify();
+                                            }
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(if masked_token.is_empty() {
+                                        div()
+                                            .text_color(t.text_muted)
+                                            .child("Or paste OAuth access token (ya29.…)")
+                                    } else {
+                                        div()
+                                            .truncate()
+                                            .text_color(t.text_primary)
+                                            .child(masked_token)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("gd-login-token-submit")
+                                    .px_3()
+                                    .h(px(32.0))
+                                    .rounded(px(6.0))
+                                    .bg(if can_token { t.accent } else { t.bg_badge })
+                                    .text_color(if can_token {
+                                        t.on_accent
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .when(can_token, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            |this, _ev, _w, cx| {
+                                                this.gdrive_sign_in_token(cx);
+                                            },
+                                        ))
+                                    })
+                                    .child("Sign In"),
+                            ),
+                    )
+                    .when_some(modal.error.as_ref(), |el, err| {
+                        el.child(div().text_color(t.danger).child(err.clone()))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(conflict_btn(
+                                "gd-login-cancel",
+                                "Cancel",
+                                t,
+                                cx.listener(|this, _ev, _w, cx| {
+                                    this.close_gdrive_login_modal(cx);
+                                }),
+                            )),
                     ),
             )
             .into_any_element(),

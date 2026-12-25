@@ -9,8 +9,8 @@ use scriba_core::{
 
 use crate::format::{format_modified, format_size, format_unix_mode};
 use crate::icons::{
-    ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GITHUB_SVG, ICON_STAR_FILLED_SVG,
-    ICON_STAR_SVG, render_entry_icon, render_mono_svg,
+    ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GDRIVE_SVG, ICON_GITHUB_SVG,
+    ICON_STAR_FILLED_SVG, ICON_STAR_SVG, render_entry_icon, render_mono_svg,
 };
 use crate::state::{GridZoomMetrics, InputMode, PaneId, ViewMode};
 use crate::theme::{HEADER_HEIGHT_PX, PATH_BAR_HEIGHT_PX, ROW_HEIGHT_PX};
@@ -37,6 +37,7 @@ pub fn render_pane(
     let is_trash = tab.uri.scheme() == "trash";
     let is_github = tab.uri.scheme() == "github";
     let is_github_root = is_github && tab.uri.display_path().trim_end_matches('/') == "github:/";
+    let is_gdrive = tab.uri.scheme() == "gdrive";
 
     let path_bar = view
         .split_enabled
@@ -102,7 +103,52 @@ pub fn render_pane(
                 .child("Mode"),
         );
 
-    let list_body: AnyElement = if is_github
+    let list_body: AnyElement = if is_gdrive && view.gdrive_status == CloudAccountStatus::SignedOut {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_6()
+            .child(render_mono_svg(ICON_GDRIVE_SVG, 42.0, t.text_muted))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_primary)
+                    .child("Google Drive"),
+            )
+            .child(
+                div()
+                    .max_w(px(360.0))
+                    .text_center()
+                    .text_xs()
+                    .text_color(t.text_secondary)
+                    .child("Browse, preview, upload, and manage your Google Drive files directly inside Scriba."),
+            )
+            .child(
+                div()
+                    .id("gdrive-empty-signin")
+                    .mt_1()
+                    .px_4()
+                    .py_1p5()
+                    .rounded(px(6.0))
+                    .bg(t.accent)
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.on_accent)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.open_gdrive_login_modal(cx);
+                    }))
+                    .child("Sign in to Google Drive"),
+            )
+            .into_any_element()
+    } else if is_github
         && is_github_root
         && view.github_status == CloudAccountStatus::SignedOut
     {
@@ -197,6 +243,8 @@ pub fn render_pane(
         Some(render_trash_bar(view, pane_id, cx))
     } else if is_github {
         Some(render_github_bar(view, pane_id, cx))
+    } else if is_gdrive {
+        Some(render_gdrive_bar(view, pane_id, cx))
     } else {
         None
     };
@@ -285,6 +333,13 @@ pub fn render_pane(
         )
         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
             let dest = this.pane_state(pane_id).tab().uri.clone();
+            if dest.scheme() == "gdrive" {
+                let sources: Vec<std::path::PathBuf> = paths.paths().to_vec();
+                if !sources.is_empty() {
+                    this.upload_local_paths_to_gdrive(pane_id, sources, dest, cx);
+                }
+                return;
+            }
             if !dest.is_local_file() {
                 return;
             }
@@ -1158,6 +1213,189 @@ fn render_github_bar(
         })
         .child(left_info)
         .child(right_actions)
+        .into_any_element()
+}
+
+fn render_gdrive_bar(
+    view: &WorkspaceView,
+    pane_id: PaneId,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let t = view.theme;
+    let active_uri = view.pane_state(pane_id).tab().uri.clone();
+    let active_str = active_uri.as_str();
+    let in_shared = active_str.starts_with("gdrive://shared");
+    let in_starred = active_str.starts_with("gdrive://starred");
+    let in_my_drive = !in_shared && !in_starred;
+
+    let section_pill = |id: &'static str,
+                        label: &'static str,
+                        target: &'static str,
+                        active: bool,
+                        cx: &mut Context<WorkspaceView>| {
+        div()
+            .id(id)
+            .px_2()
+            .py_0p5()
+            .rounded(px(4.0))
+            .bg(if active { t.bg_selected } else { t.bg_input })
+            .text_color(if active { t.accent } else { t.text_secondary })
+            .font_weight(if active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                if let Ok(uri) = ScribaUri::parse(target) {
+                    this.navigate_pane(pane_id, uri, true, cx);
+                }
+            }))
+            .child(label)
+    };
+
+    let left = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .min_w_0()
+        .child(render_mono_svg(ICON_GDRIVE_SVG, 13.0, t.text_primary))
+        .child(section_pill(
+            "gd-sec-mydrive",
+            "My Drive",
+            "gdrive://my-drive",
+            in_my_drive,
+            cx,
+        ))
+        .child(section_pill(
+            "gd-sec-shared",
+            "Shared with me",
+            "gdrive://shared",
+            in_shared,
+            cx,
+        ))
+        .child(section_pill(
+            "gd-sec-starred",
+            "Starred",
+            "gdrive://starred",
+            in_starred,
+            cx,
+        ));
+
+    let quota_badge = view.gdrive_quota.as_ref().map(|q| {
+        let used = format_size(q.usage_bytes, false);
+        let text = match q.limit_bytes {
+            Some(lim) if lim > 0 => format!("{used} / {}", format_size(lim, false)),
+            _ => used,
+        };
+        div()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(4.0))
+            .bg(t.bg_badge)
+            .text_size(px(10.0))
+            .text_color(t.text_muted)
+            .child(text)
+    });
+
+    let mut right = div().flex().items_center().gap_1p5().flex_shrink_0();
+    if let Some(badge) = quota_badge {
+        right = right.child(badge);
+    }
+    right = right
+        .child(
+            div()
+                .id("gd-bar-open-web")
+                .px_2()
+                .py_0p5()
+                .rounded(px(4.0))
+                .bg(t.bg_badge)
+                .text_color(t.text_primary)
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_selected))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.open_gdrive_in_browser(cx);
+                }))
+                .child(render_mono_svg(
+                    ICON_EXTERNAL_LINK_SVG,
+                    11.0,
+                    t.text_secondary,
+                ))
+                .child("Open in Drive"),
+        )
+        .child(
+            div()
+                .id("gd-bar-refresh")
+                .px_2()
+                .py_0p5()
+                .rounded(px(4.0))
+                .bg(t.bg_badge)
+                .text_color(t.text_primary)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_selected))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.refresh_pane(pane_id, cx);
+                    this.refresh_gdrive_quota(cx);
+                }))
+                .child("Refresh"),
+        );
+
+    if view.gdrive_status.is_signed_in() {
+        right = right.child(
+            div()
+                .id("gd-bar-signout")
+                .px_2()
+                .py_0p5()
+                .rounded(px(4.0))
+                .bg(t.bg_badge)
+                .text_color(t.text_secondary)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.bg_selected).text_color(t.text_primary))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.gdrive_sign_out(cx);
+                }))
+                .child("Sign Out"),
+        );
+    } else {
+        right = right.child(
+            div()
+                .id("gd-bar-signin")
+                .px_2p5()
+                .py_0p5()
+                .rounded(px(4.0))
+                .bg(t.accent)
+                .text_color(t.on_accent)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.open_gdrive_login_modal(cx);
+                }))
+                .child("Sign In…"),
+        );
+    }
+
+    div()
+        .h(px(32.0))
+        .flex_shrink_0()
+        .w_full()
+        .px_2p5()
+        .bg(t.bg_input)
+        .border_b_1()
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .child(left)
+        .child(right)
         .into_any_element()
 }
 
