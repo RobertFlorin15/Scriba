@@ -31,10 +31,11 @@ smol = "2.0"
 notify = "9.0"
 rustix = { version = "1.1", features = ["fs"] }
 
-# GLib / GIO (headless, zero GTK)
+# GLib / GIO & D-Bus (headless, zero GTK)
 gio = "0.22"
 gio-unix = "0.22"
 glib = "0.22"
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 
 # Thumbnails & Archives
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }

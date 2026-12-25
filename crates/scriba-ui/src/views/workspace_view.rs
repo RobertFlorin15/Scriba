@@ -9,9 +9,10 @@ use gpui::{
     Styled, Task, WeakEntity, Window, div, prelude::FluentBuilder, px,
 };
 use scriba_core::{
-    Bookmark, ClipboardAction, ConflictRequest, ConflictResolution, DesktopApp,
-    FileClipboardPayload, FileOperation, OpId, OpProgress, OpState, ScribaUri, SortField,
-    ThumbnailSize, UserDirs, VfsEntry, compute_visible_indices,
+    AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction, ConflictRequest,
+    ConflictResolution, DesktopApp, FileClipboardPayload, FileManagerCommand, FileOperation, OpId,
+    OpProgress, OpState, PortalThemePreference, ScribaUri, SortField, ThumbnailSize, UserDirs,
+    VfsEntry, VolumeInfo, compute_visible_indices,
 };
 
 use crate::AppServices;
@@ -25,7 +26,9 @@ use crate::keymap::{
 };
 use crate::state::{InputMode, PaneId, PaneState, TabState, ViewMode};
 use crate::theme::{TAB_BAR_HEIGHT_PX, Theme};
-use crate::views::ops_ui::{render_conflict_modal, render_open_with_modal, render_ops_drawer};
+use crate::views::ops_ui::{
+    render_auth_modal, render_conflict_modal, render_open_with_modal, render_ops_drawer,
+};
 use crate::views::pane_view::render_pane;
 use crate::views::sidebar::render_sidebar;
 use crate::views::status_bar::render_status_bar;
@@ -39,8 +42,25 @@ pub struct OpenWithState {
     pub apps: Vec<DesktopApp>,
 }
 
+/// Target behind an active credential / LUKS passphrase prompt.
+pub enum AuthModalKind {
+    Gvfs(AuthRequest),
+    Luks { volume_id: String },
+}
+
+/// State for the authentication / LUKS unlock modal.
+pub struct AuthModalState {
+    pub title: String,
+    pub message: String,
+    pub needs_username: bool,
+    pub editing_username: bool,
+    pub username_buf: String,
+    pub password_buf: String,
+    pub kind: AuthModalKind,
+}
+
 /// Root GPUI view coordinating sidebar, multi-tab dual-pane browser, async VFS
-/// streams, live directory watchers, ops queue, clipboard, thumbnails, and modals.
+/// streams, live directory watchers, ops queue, clipboard, thumbnails, volumes, and modals.
 pub struct WorkspaceView {
     pub services: AppServices,
     pub theme: Theme,
@@ -52,6 +72,7 @@ pub struct WorkspaceView {
     pub right_pane: PaneState,
     pub user_dirs: UserDirs,
     pub bookmarks: Vec<Bookmark>,
+    pub volumes: Vec<VolumeInfo>,
     pub input_mode: InputMode,
     pub status_message: Option<String>,
     pub cut_uris: HashSet<ScribaUri>,
@@ -61,9 +82,14 @@ pub struct WorkspaceView {
     pub op_progress: BTreeMap<OpId, OpProgress>,
     pub active_conflict: Option<ConflictRequest>,
     pub open_with_modal: Option<OpenWithState>,
+    pub auth_modal: Option<AuthModalState>,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
     _op_conflict_task: Task<()>,
+    _volumes_watch_task: Task<()>,
+    _auth_watch_task: Task<()>,
+    _fm1_watch_task: Task<()>,
+    _theme_watch_task: Task<()>,
 }
 
 impl Focusable for WorkspaceView {
@@ -130,6 +156,102 @@ impl WorkspaceView {
                 }
             });
 
+        let volumes_svc = services.volumes.clone();
+        let volume_events = services.volumes.subscribe_events();
+        let volumes_watch_task =
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                if let Ok(initial) = volumes_svc.list_volumes().await {
+                    let _ = this.update(cx, |view, cx| {
+                        view.volumes = initial;
+                        cx.notify();
+                    });
+                }
+                while let Ok(_ev) = volume_events.recv().await {
+                    if let Ok(updated) = volumes_svc.list_volumes().await {
+                        let ok = this.update(cx, |view, cx| {
+                            view.volumes = updated;
+                            cx.notify();
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+        let auth_rx = services.auth_requests.clone();
+        let auth_watch_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while let Ok(req) = auth_rx.recv().await {
+                let ok = this.update(cx, |view, cx| {
+                    let needs_username =
+                        req.prompt.kind == AuthPromptKind::UsernameAndPassword;
+                    view.auth_modal = Some(AuthModalState {
+                        title: req.prompt.title.clone(),
+                        message: req.prompt.message.clone(),
+                        needs_username,
+                        editing_username: needs_username && req.prompt.default_user.is_none(),
+                        username_buf: req.prompt.default_user.clone().unwrap_or_default(),
+                        password_buf: String::new(),
+                        kind: AuthModalKind::Gvfs(req),
+                    });
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let fm1_rx = services.file_manager_commands.clone();
+        let fm1_watch_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while let Ok(cmd) = fm1_rx.recv().await {
+                let ok = this.update(cx, |view, cx| {
+                    let pane = view.active_pane;
+                    match cmd {
+                        FileManagerCommand::ShowFolders { uris, .. } => {
+                            if let Some(u) = uris.first() {
+                                view.navigate_pane(pane, u.clone(), true, cx);
+                            }
+                        }
+                        FileManagerCommand::ShowItems { uris, .. }
+                        | FileManagerCommand::ShowItemProperties { uris, .. } => {
+                            if let Some(u) = uris.first()
+                                && let Some(parent) = u.parent()
+                            {
+                                view.navigate_pane(pane, parent, true, cx);
+                                view.status_message = Some(format!(
+                                    "Requested: {}",
+                                    u.file_name().unwrap_or_else(|| u.display_path())
+                                ));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let theme_rx = services.theme_events.clone();
+        let theme_watch_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while let Ok(pref) = theme_rx.recv().await {
+                let ok = this.update(cx, |view, cx| {
+                    match pref {
+                        PortalThemePreference::PreferLight => view.theme = Theme::zed_light(),
+                        PortalThemePreference::PreferDark | PortalThemePreference::Default => {
+                            view.theme = Theme::zed_dark();
+                        }
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
         let mut view = Self {
             services,
             theme: Theme::zed_dark(),
@@ -141,6 +263,7 @@ impl WorkspaceView {
             right_pane: PaneState::new(PaneId::Right, initial_uri.clone()),
             user_dirs,
             bookmarks,
+            volumes: Vec::new(),
             input_mode: InputMode::None,
             status_message: None,
             cut_uris: HashSet::new(),
@@ -150,9 +273,14 @@ impl WorkspaceView {
             op_progress: BTreeMap::new(),
             active_conflict: None,
             open_with_modal: None,
+            auth_modal: None,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
             _op_conflict_task: op_conflict_task,
+            _volumes_watch_task: volumes_watch_task,
+            _auth_watch_task: auth_watch_task,
+            _fm1_watch_task: fm1_watch_task,
+            _theme_watch_task: theme_watch_task,
         };
 
         view.navigate_pane(PaneId::Left, initial_uri, false, cx);
@@ -175,6 +303,111 @@ impl WorkspaceView {
 
     pub fn active_pane_state(&self) -> &PaneState {
         self.pane_state(self.active_pane)
+    }
+
+    pub fn refresh_volumes(&mut self, cx: &mut Context<Self>) {
+        let volumes_svc = self.services.volumes.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok(list) = volumes_svc.list_volumes().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.volumes = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn mount_and_open_volume(&mut self, vol_id: String, cx: &mut Context<Self>) {
+        let volumes_svc = self.services.volumes.clone();
+        let pane = self.active_pane;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = volumes_svc.mount(&vol_id).await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(uri) => {
+                        view.refresh_volumes(cx);
+                        view.navigate_pane(pane, uri, true, cx);
+                    }
+                    Err(err) => {
+                        view.status_message = Some(format!("Mount failed: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn eject_volume(&mut self, vol_id: String, cx: &mut Context<Self>) {
+        let volumes_svc = self.services.volumes.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = volumes_svc.eject(&vol_id).await;
+            let _ = this.update(cx, |view, cx| {
+                view.status_message = match res {
+                    Ok(()) => Some("Safely ejected drive".into()),
+                    Err(err) => Some(format!("Eject failed: {err}")),
+                };
+                view.refresh_volumes(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn prompt_luks_unlock(&mut self, vol_id: String, label: String, cx: &mut Context<Self>) {
+        self.auth_modal = Some(AuthModalState {
+            title: format!("Unlock {label}"),
+            message: "Enter passphrase for encrypted LUKS volume:".into(),
+            needs_username: false,
+            editing_username: false,
+            username_buf: String::new(),
+            password_buf: String::new(),
+            kind: AuthModalKind::Luks { volume_id: vol_id },
+        });
+        cx.notify();
+    }
+
+    pub fn submit_auth_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.auth_modal.take() else {
+            return;
+        };
+        match modal.kind {
+            AuthModalKind::Gvfs(req) => {
+                let _ = req.reply.try_send(AuthResponse::Credentials {
+                    username: (!modal.username_buf.is_empty()).then_some(modal.username_buf),
+                    domain: None,
+                    password: modal.password_buf,
+                    save_in_keyring: false,
+                });
+                cx.notify();
+            }
+            AuthModalKind::Luks { volume_id } => {
+                let volumes_svc = self.services.volumes.clone();
+                let pass = modal.password_buf;
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let res = volumes_svc.unlock_luks(&volume_id, &pass).await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.status_message = match res {
+                            Ok(()) => Some("LUKS volume unlocked".into()),
+                            Err(err) => Some(format!("Unlock failed: {err}")),
+                        };
+                        view.refresh_volumes(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub fn cancel_auth_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.auth_modal.take()
+            && let AuthModalKind::Gvfs(req) = modal.kind
+        {
+            let _ = req.reply.try_send(AuthResponse::Cancelled);
+        }
+        cx.notify();
     }
 
     pub fn refresh_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
@@ -636,6 +869,48 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.auth_modal.is_some() {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => self.cancel_auth_modal(cx),
+                "enter" => self.submit_auth_modal(cx),
+                "tab" => {
+                    if let Some(modal) = &mut self.auth_modal
+                        && modal.needs_username
+                    {
+                        modal.editing_username = !modal.editing_username;
+                        cx.notify();
+                    }
+                }
+                "backspace" => {
+                    if let Some(modal) = &mut self.auth_modal {
+                        if modal.editing_username {
+                            modal.username_buf.pop();
+                        } else {
+                            modal.password_buf.pop();
+                        }
+                        cx.notify();
+                    }
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && let Some(modal) = &mut self.auth_modal
+                    {
+                        if modal.editing_username {
+                            modal.username_buf.push_str(ch);
+                        } else {
+                            modal.password_buf.push_str(ch);
+                        }
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !self.input_mode.is_active() {
             return;
         }
@@ -1255,7 +1530,7 @@ fn toolbar_btn(
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let inner_context = if self.input_mode.is_active() {
+        let inner_context = if self.input_mode.is_active() || self.auth_modal.is_some() {
             "ScribaInput"
         } else {
             "FilePane"
@@ -1275,6 +1550,7 @@ impl Render for WorkspaceView {
         let ops_drawer = render_ops_drawer(self, cx);
         let conflict_modal = render_conflict_modal(self, cx);
         let open_with_modal = render_open_with_modal(self, cx);
+        let auth_modal = render_auth_modal(self, cx);
 
         div()
             .id("scriba-workspace")
@@ -1345,5 +1621,6 @@ impl Render for WorkspaceView {
             .child(render_status_bar(self))
             .when_some(conflict_modal, |el, m| el.child(m))
             .when_some(open_with_modal, |el, m| el.child(m))
+            .when_some(auth_modal, |el, m| el.child(m))
     }
 }

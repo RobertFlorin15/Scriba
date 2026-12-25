@@ -9,6 +9,8 @@ description = "Virtual filesystem providers (local fast-path, GVfs worker) and a
 [dependencies]
 async-channel.workspace = true
 flate2.workspace = true
+gio.workspace = true
+glib.workspace = true
 notify.workspace = true
 rustix.workspace = true
 scriba-core.workspace = true

@@ -11,7 +11,10 @@ pub mod views;
 
 use std::sync::Arc;
 
-use scriba_core::{DesktopInterop, FileOperationQueue, VfsProvider, VolumeManager};
+use scriba_core::{
+    AuthRequest, DesktopInterop, FileManagerCommand, FileOperationQueue, PortalThemePreference,
+    VfsProvider, VolumeManager,
+};
 
 pub use views::workspace_view::WorkspaceView;
 
@@ -22,4 +25,7 @@ pub struct AppServices {
     pub interop: Arc<dyn DesktopInterop>,
     pub volumes: Arc<dyn VolumeManager>,
     pub ops: Arc<dyn FileOperationQueue>,
+    pub auth_requests: async_channel::Receiver<AuthRequest>,
+    pub file_manager_commands: async_channel::Receiver<FileManagerCommand>,
+    pub theme_events: async_channel::Receiver<PortalThemePreference>,
 }

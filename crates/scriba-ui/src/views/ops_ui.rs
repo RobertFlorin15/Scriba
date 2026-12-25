@@ -390,3 +390,121 @@ fn conflict_btn(
         .on_click(on_click)
         .child(label)
 }
+
+/// Renders the credential / LUKS passphrase modal dialog.
+pub fn render_auth_modal(
+    view: &WorkspaceView,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let auth = view.auth_modal.as_ref()?;
+    let t = view.theme;
+    let masked = "•".repeat(auth.password_buf.chars().count());
+    let need_user = auth.needs_username;
+
+    Some(
+        div()
+            .id("auth-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000099))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(420.0))
+                    .p_4()
+                    .rounded(px(6.0))
+                    .bg(t.bg_panel)
+                    .border_1()
+                    .border_color(t.border_focused)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
+                            .child(auth.title.clone()),
+                    )
+                    .child(div().text_color(t.text_secondary).child(auth.message.clone()))
+                    .when(need_user, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_color(t.text_muted).child("Username"))
+                                .child(
+                                    div()
+                                        .h(px(26.0))
+                                        .px_2()
+                                        .rounded(px(3.0))
+                                        .bg(t.bg_input)
+                                        .border_1()
+                                        .border_color(if auth.editing_username {
+                                            t.border_focused
+                                        } else {
+                                            t.border
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .font_family("monospace")
+                                        .text_color(t.text_primary)
+                                        .child(auth.username_buf.clone()),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_color(t.text_muted).child("Passphrase / Password"))
+                            .child(
+                                div()
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .rounded(px(3.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(if !auth.editing_username {
+                                        t.border_focused
+                                    } else {
+                                        t.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .font_family("monospace")
+                                    .text_color(t.text_primary)
+                                    .child(format!("{masked}▏")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(conflict_btn(
+                                "auth-cancel",
+                                "Cancel",
+                                t,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.cancel_auth_modal(cx);
+                                }),
+                            ))
+                            .child(conflict_btn(
+                                "auth-submit",
+                                "Unlock / Connect",
+                                t,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.submit_auth_modal(cx);
+                                }),
+                            )),
+                    ),
+            )
+            .into_any_element(),
+    )
+}

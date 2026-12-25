@@ -1,18 +1,24 @@
 //! Ubuntu / GNOME desktop integration layer for Scriba.
 
 pub mod clipboard;
+pub mod dbus_service;
+pub mod portal;
 pub mod thumbnails;
+pub mod volumes;
 pub mod xdg;
 
 use std::path::PathBuf;
 
 use scriba_core::{
     Bookmark, BoxFuture, DesktopApp, DesktopInterop, FileClipboardPayload, InteropError,
-    ScribaUri, ThumbnailSize, UserDirs, VolumeEvent, VolumeInfo, VolumeManager,
+    ScribaUri, ThumbnailSize, UserDirs,
 };
 
 pub use clipboard::LinuxClipboard;
+pub use dbus_service::start_file_manager1_service;
+pub use portal::watch_portal_color_scheme;
 pub use thumbnails::ThumbnailService;
+pub use volumes::LinuxVolumeManager;
 pub use xdg::trash::TrashVfsProvider;
 
 /// Real Linux/GNOME implementation of [`DesktopInterop`].
@@ -140,62 +146,5 @@ impl DesktopInterop for LinuxDesktopInterop {
         Box::pin(async move {
             smol::unblock(move || thumbnails.fetch_or_generate(&uri, mtime, size, epoch)).await
         })
-    }
-}
-
-/// Phase 3 placeholder for the hybrid `UDisks2` + `gio::VolumeMonitor` manager.
-#[derive(Clone, Default)]
-pub struct StubVolumeManager;
-
-impl StubVolumeManager {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl VolumeManager for StubVolumeManager {
-    fn list_volumes(&self) -> BoxFuture<'_, Result<Vec<VolumeInfo>, InteropError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn mount(&self, _volume_id: &str) -> BoxFuture<'_, Result<ScribaUri, InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "UDisks2/GVfs volume mounting lands in Phase 3".into(),
-            ))
-        })
-    }
-
-    fn unmount(&self, _volume_id: &str) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "UDisks2/GVfs volume unmounting lands in Phase 3".into(),
-            ))
-        })
-    }
-
-    fn eject(&self, _volume_id: &str) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "UDisks2/GVfs eject lands in Phase 3".into(),
-            ))
-        })
-    }
-
-    fn unlock_luks(
-        &self,
-        _volume_id: &str,
-        _passphrase: &str,
-    ) -> BoxFuture<'_, Result<(), InteropError>> {
-        Box::pin(async {
-            Err(InteropError::Unsupported(
-                "LUKS unlock via UDisks2 lands in Phase 3".into(),
-            ))
-        })
-    }
-
-    fn subscribe_events(&self) -> async_channel::Receiver<VolumeEvent> {
-        let (_tx, rx) = async_channel::bounded(1);
-        rx
     }
 }

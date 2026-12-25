@@ -1,8 +1,9 @@
 use gpui::{Hsla, rgb};
 
-/// Zed-style dense dark theme palette and layout tokens.
+/// Zed-style dense theme palette (Dark & Light) and layout tokens.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
+    pub is_dark: bool,
     pub bg_canvas: Hsla,
     pub bg_panel: Hsla,
     pub bg_toolbar: Hsla,
@@ -28,6 +29,7 @@ pub struct Theme {
 impl Theme {
     pub fn zed_dark() -> Self {
         Self {
+            is_dark: true,
             bg_canvas: rgb(0x1e2026).into(),
             bg_panel: rgb(0x181a1f).into(),
             bg_toolbar: rgb(0x181a1f).into(),
@@ -50,6 +52,32 @@ impl Theme {
             warning: rgb(0xe5c07b).into(),
         }
     }
+
+    pub fn zed_light() -> Self {
+        Self {
+            is_dark: false,
+            bg_canvas: rgb(0xfafafa).into(),
+            bg_panel: rgb(0xf0f1f4).into(),
+            bg_toolbar: rgb(0xf0f1f4).into(),
+            bg_hover: rgb(0xe6e8ed).into(),
+            bg_selected: rgb(0xd4e2f7).into(),
+            bg_selected_inactive: rgb(0xe3e6ec).into(),
+            bg_input: rgb(0xffffff).into(),
+            bg_badge: rgb(0xe4e6eb).into(),
+            border: rgb(0xd4d7dd).into(),
+            border_subtle: rgb(0xe6e8ec).into(),
+            border_focused: rgb(0x3a6fe2).into(),
+            text_primary: rgb(0x24292f).into(),
+            text_secondary: rgb(0x57606a).into(),
+            text_muted: rgb(0x8c959f).into(),
+            accent: rgb(0x2b6cb0).into(),
+            accent_dir: rgb(0x2b6cb0).into(),
+            accent_symlink: rgb(0x0b7285).into(),
+            accent_exec: rgb(0x2f855a).into(),
+            danger: rgb(0xc53030).into(),
+            warning: rgb(0xb7791f).into(),
+        }
+    }
 }
 
 pub const ROW_HEIGHT_PX: f32 = 26.0;
@@ -57,4 +85,5 @@ pub const HEADER_HEIGHT_PX: f32 = 26.0;
 pub const TAB_BAR_HEIGHT_PX: f32 = 32.0;
 pub const PATH_BAR_HEIGHT_PX: f32 = 30.0;
 pub const STATUS_BAR_HEIGHT_PX: f32 = 24.0;
-pub const SIDEBAR_WIDTH_PX: f32 = 212.0;
+pub const SIDEBAR_WIDTH_PX: f32 = 224.0;
+pub const PREVIEW_WIDTH_PX: f32 = 290.0;

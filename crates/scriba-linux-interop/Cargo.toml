@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Ubuntu/GNOME desktop integration: XDG, GTK bookmarks, Trash, MIME, thumbnails, clipboard"
+description = "Ubuntu/GNOME desktop integration: XDG, GTK bookmarks, Trash, MIME, thumbnails, clipboard, UDisks2, D-Bus"
 
 [features]
 default = []
@@ -26,6 +26,7 @@ scriba-core.workspace = true
 smol.workspace = true
 tracing.workspace = true
 x11rb = { workspace = true, optional = true }
+zbus.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
