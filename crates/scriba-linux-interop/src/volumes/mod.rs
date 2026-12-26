@@ -1,13 +1,15 @@
 pub mod gio_volumes;
 pub mod udisks2;
 
+use std::sync::{Arc, Mutex};
+
 use scriba_core::{BoxFuture, InteropError, ScribaUri, VolumeEvent, VolumeInfo, VolumeManager};
 
 /// Hybrid volume manager combining `org.freedesktop.UDisks2` (drives, partitions,
 /// removable media, LUKS) with `gio::VolumeMonitor` (GVfs network, MTP, cloud).
 #[derive(Clone)]
 pub struct LinuxVolumeManager {
-    events_rx: async_channel::Receiver<VolumeEvent>,
+    subscribers: Arc<Mutex<Vec<async_channel::Sender<VolumeEvent>>>>,
 }
 
 impl Default for LinuxVolumeManager {
@@ -18,9 +20,24 @@ impl Default for LinuxVolumeManager {
 
 impl LinuxVolumeManager {
     pub fn new() -> Self {
-        let (tx, rx) = async_channel::bounded(64);
-        udisks2::spawn_udisks2_watcher(tx);
-        Self { events_rx: rx }
+        let (raw_tx, raw_rx) = async_channel::bounded(64);
+        let subscribers: Arc<Mutex<Vec<async_channel::Sender<VolumeEvent>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let subs_fanout = subscribers.clone();
+        udisks2::spawn_udisks2_watcher(raw_tx);
+        let _ = std::thread::Builder::new()
+            .name("scriba-vol-fanout".into())
+            .spawn(move || {
+                while let Ok(ev) = raw_rx.recv_blocking() {
+                    if let Ok(mut subs) = subs_fanout.lock() {
+                        subs.retain(|s| !s.is_closed());
+                        for tx in subs.iter() {
+                            let _ = tx.try_send(ev.clone());
+                        }
+                    }
+                }
+            });
+        Self { subscribers }
     }
 }
 
@@ -92,6 +109,11 @@ impl VolumeManager for LinuxVolumeManager {
     }
 
     fn subscribe_events(&self) -> async_channel::Receiver<VolumeEvent> {
-        self.events_rx.clone()
+        let (tx, rx) = async_channel::bounded(64);
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|s| !s.is_closed());
+            subs.push(tx);
+        }
+        rx
     }
 }

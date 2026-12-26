@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, AsyncApp, BoxShadow, Context, Corners, CursorStyle, Decorations, FocusHandle,
-    Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, Render, ResizeEdge, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Task, WeakEntity, Window, WindowControlArea,
-    div, img,
-    prelude::FluentBuilder, px, transparent_black,
+    AnyElement, App, AppContext, AsyncApp, Bounds, BoxShadow, Context, Corners, CursorStyle,
+    Decorations, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, ResizeEdge,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, TaskExt,
+    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowDecorations, WindowOptions, div, img,
+    prelude::FluentBuilder, px, size, transparent_black,
 };
 use scriba_core::{
     ArchiveFormat, AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction,
@@ -33,7 +34,7 @@ use crate::keymap::{
     CancelMode, CloseTab, CompressTarGz, CompressZip, CopySelected, CutSelected, DeletePermanent,
     ExtractSelected, FocusNextPane, FocusPathBar, GoBack, GoForward, GoParent, GridZoomIn,
     GridZoomOut, GridZoomReset, JumpBottom, JumpTop, MoveDown, MoveLeft, MoveRight, MoveUp,
-    NewFile, NewFolder, NewTab, NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenInTerminal,
+    NewFile, NewFolder, NewTab, NewWindow, NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenInTerminal,
     OpenProperties, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere, PinBookmark, PrevTab,
     Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
     SetViewGraph, SetViewGrid, SetViewList, SortByKind, SortByModified, SortByName, SortBySize,
@@ -230,8 +231,57 @@ impl Focusable for WorkspaceView {
     }
 }
 
+/// Launch overrides used when opening an initial or secondary Scriba window.
+#[derive(Clone, Debug, Default)]
+pub struct WindowLaunchOptions {
+    pub initial_appearance: Option<PortalAppearance>,
+    pub initial_view_mode: Option<ViewMode>,
+    pub initial_sort: Option<SortSpec>,
+    pub initial_show_hidden: Option<bool>,
+}
+
+/// Opens a new top-level Scriba workspace window sharing the injected backend services.
+pub fn open_workspace_window(
+    services: AppServices,
+    initial_uri: ScribaUri,
+    options: WindowLaunchOptions,
+    cx: &mut App,
+) {
+    let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Scriba".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            window_decorations: Some(WindowDecorations::Client),
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("io.github.scriba.Scriba".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let view =
+                cx.new(|cx| WorkspaceView::new_with_options(services, initial_uri, options, cx));
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+            view
+        },
+    )
+    .detach_and_log_err(cx);
+}
+
 impl WorkspaceView {
     pub fn new(services: AppServices, initial_uri: ScribaUri, cx: &mut Context<Self>) -> Self {
+        Self::new_with_options(services, initial_uri, WindowLaunchOptions::default(), cx)
+    }
+
+    pub fn new_with_options(
+        services: AppServices,
+        initial_uri: ScribaUri,
+        options: WindowLaunchOptions,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let user_dirs = services.interop.user_dirs();
         let bookmarks = services.interop.read_bookmarks().unwrap_or_default();
         let bookmarks_rx = services.interop.watch_bookmarks();
@@ -412,7 +462,7 @@ impl WorkspaceView {
             }
         });
 
-        let mut portal_appearance = PortalAppearance::default();
+        let mut portal_appearance = options.initial_appearance.unwrap_or_default();
         while let Ok(initial) = services.theme_events.try_recv() {
             portal_appearance = initial;
         }
@@ -435,14 +485,17 @@ impl WorkspaceView {
 
         let cfg = ScribaConfig::load();
         let initial_theme = resolve_theme(cfg.theme_mode, portal_appearance);
-        let initial_sort = cfg.sort_spec();
-        let initial_view: ViewMode = cfg.default_view.into();
+        let initial_sort = options.initial_sort.unwrap_or_else(|| cfg.sort_spec());
+        let initial_view: ViewMode = options
+            .initial_view_mode
+            .unwrap_or_else(|| cfg.default_view.into());
+        let initial_show_hidden = options.initial_show_hidden.unwrap_or(cfg.show_hidden);
         let mut left_pane = PaneState::new(PaneId::Left, initial_uri.clone());
-        left_pane.tab_mut().model.filter.show_hidden = cfg.show_hidden;
+        left_pane.tab_mut().model.filter.show_hidden = initial_show_hidden;
         left_pane.tab_mut().model.sort = initial_sort;
         left_pane.tab_mut().view_mode = initial_view;
         let mut right_pane = PaneState::new(PaneId::Right, initial_uri.clone());
-        right_pane.tab_mut().model.filter.show_hidden = cfg.show_hidden;
+        right_pane.tab_mut().model.filter.show_hidden = initial_show_hidden;
         right_pane.tab_mut().model.sort = initial_sort;
         right_pane.tab_mut().view_mode = initial_view;
 
@@ -842,6 +895,7 @@ impl WorkspaceView {
             PaletteCommandId::GridZoomIn => self.adjust_grid_zoom(1, cx),
             PaletteCommandId::GridZoomOut => self.adjust_grid_zoom(-1, cx),
             PaletteCommandId::GridZoomReset => self.reset_grid_zoom(cx),
+            PaletteCommandId::NewWindow => self.on_new_window(&NewWindow, w, cx),
             PaletteCommandId::NewTab => self.on_new_tab(&NewTab, w, cx),
             PaletteCommandId::CloseTab => self.on_close_tab(&CloseTab, w, cx),
             PaletteCommandId::NewFolder => self.on_new_folder(&NewFolder, w, cx),
@@ -4752,6 +4806,28 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn on_new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = false;
+        self.sort_menu_open = false;
+        let services = self.services.clone();
+        let (uri, options) = {
+            let tab = self.active_pane_state().tab();
+            (
+                tab.uri.clone(),
+                WindowLaunchOptions {
+                    initial_appearance: Some(self.portal_appearance),
+                    initial_view_mode: Some(tab.view_mode),
+                    initial_sort: Some(tab.model.sort),
+                    initial_show_hidden: Some(tab.model.filter.show_hidden),
+                },
+            )
+        };
+        cx.defer(move |cx| {
+            open_workspace_window(services, uri, options, cx);
+        });
+        cx.notify();
+    }
+
     fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
         let (uri, sort, show_hidden, view_mode) = {
@@ -6422,6 +6498,18 @@ impl WorkspaceView {
             )
             .child(divider())
             .child(menu_row(
+                "menu-new-window",
+                "New Window",
+                "Ctrl+N",
+                false,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.menu_open = false;
+                    this.on_new_window(&NewWindow, w, cx);
+                }),
+            ))
+            .child(menu_row(
                 "menu-new-tab",
                 "New Tab",
                 "Ctrl+T",
@@ -7534,6 +7622,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_open_fuzzy_finder))
             .on_action(cx.listener(Self::on_open_command_palette))
             .on_action(cx.listener(Self::on_focus_path_bar))
+            .on_action(cx.listener(Self::on_new_window))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))

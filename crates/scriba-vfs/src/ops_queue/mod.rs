@@ -18,28 +18,53 @@ use crate::ops_queue::transfer::{
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(50);
 
+/// Broadcasts operation progress events to every open workspace window.
+#[derive(Clone)]
+struct ProgressBroadcaster(Arc<Mutex<Vec<async_channel::Sender<OpProgress>>>>);
+
+impl ProgressBroadcaster {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    fn subscribe(&self) -> async_channel::Receiver<OpProgress> {
+        let (tx, rx) = async_channel::bounded(256);
+        if let Ok(mut subs) = self.0.lock() {
+            subs.retain(|s| !s.is_closed());
+            subs.push(tx);
+        }
+        rx
+    }
+
+    fn try_send(&self, prog: OpProgress) {
+        if let Ok(mut subs) = self.0.lock() {
+            subs.retain(|s| !s.is_closed());
+            for tx in subs.iter() {
+                let _ = tx.try_send(prog.clone());
+            }
+        }
+    }
+}
+
 /// Bounded worker-pool implementation of [`FileOperationQueue`].
 #[derive(Clone)]
 pub struct OpQueueEngine {
     next_id: Arc<AtomicU64>,
     controls: Arc<Mutex<HashMap<OpId, Arc<OpControl>>>>,
     interop: Arc<dyn DesktopInterop>,
-    progress_tx: async_channel::Sender<OpProgress>,
-    progress_rx: async_channel::Receiver<OpProgress>,
+    progress_tx: ProgressBroadcaster,
     conflict_tx: async_channel::Sender<ConflictRequest>,
     conflict_rx: async_channel::Receiver<ConflictRequest>,
 }
 
 impl OpQueueEngine {
     pub fn new(interop: Arc<dyn DesktopInterop>) -> Self {
-        let (progress_tx, progress_rx) = async_channel::bounded(256);
         let (conflict_tx, conflict_rx) = async_channel::bounded(16);
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
             controls: Arc::new(Mutex::new(HashMap::new())),
             interop,
-            progress_tx,
-            progress_rx,
+            progress_tx: ProgressBroadcaster::new(),
             conflict_tx,
             conflict_rx,
         }
@@ -55,7 +80,7 @@ impl FileOperationQueue for OpQueueEngine {
         }
 
         let label = operation_label(&op);
-        let _ = self.progress_tx.try_send(OpProgress {
+        self.progress_tx.try_send(OpProgress {
             op_id,
             label: label.clone(),
             state: OpState::Queued,
@@ -90,7 +115,7 @@ impl FileOperationQueue for OpQueueEngine {
                     Err(VfsError::Cancelled) => (OpState::Cancelled, None),
                     Err(err) => (OpState::Failed(err.to_string()), None),
                 };
-                let _ = progress_tx.try_send(OpProgress {
+                progress_tx.try_send(OpProgress {
                     op_id,
                     label,
                     state: final_state,
@@ -135,7 +160,7 @@ impl FileOperationQueue for OpQueueEngine {
     }
 
     fn subscribe_progress(&self) -> async_channel::Receiver<OpProgress> {
-        self.progress_rx.clone()
+        self.progress_tx.subscribe()
     }
 
     fn subscribe_conflicts(&self) -> async_channel::Receiver<ConflictRequest> {
@@ -174,7 +199,7 @@ fn resolve_conflict(
     dst: &Path,
     state: &mut ConflictState,
     conflict_tx: &async_channel::Sender<ConflictRequest>,
-    progress_tx: &async_channel::Sender<OpProgress>,
+    progress_tx: &ProgressBroadcaster,
     label: &str,
 ) -> Result<ConflictResolution, VfsError> {
     if let Some(cached) = &state.apply_all {
@@ -185,7 +210,7 @@ fn resolve_conflict(
     let dest_size = fs::symlink_metadata(dst).map(|m| m.len()).unwrap_or(0);
     let (reply_tx, reply_rx) = async_channel::bounded(1);
 
-    let _ = progress_tx.try_send(OpProgress {
+    progress_tx.try_send(OpProgress {
         op_id,
         label: label.to_string(),
         state: OpState::WaitingForConflict,
@@ -226,7 +251,7 @@ fn execute_op(
     label: &str,
     control: &OpControl,
     interop: &Arc<dyn DesktopInterop>,
-    progress_tx: &async_channel::Sender<OpProgress>,
+    progress_tx: &ProgressBroadcaster,
     conflict_tx: &async_channel::Sender<ConflictRequest>,
 ) -> Result<Option<ScribaUri>, VfsError> {
     let start = Instant::now();
@@ -387,7 +412,7 @@ fn execute_op(
                 if now.duration_since(last_emit) >= PROGRESS_THROTTLE {
                     last_emit = now;
                     let secs = now.duration_since(start).as_secs_f64().max(0.001);
-                    let _ = progress_tx.try_send(OpProgress {
+                    progress_tx.try_send(OpProgress {
                         op_id,
                         label: label.to_string(),
                         state: OpState::Running,
@@ -421,7 +446,7 @@ fn execute_op(
                 if now.duration_since(last_emit) >= PROGRESS_THROTTLE {
                     last_emit = now;
                     let secs = now.duration_since(start).as_secs_f64().max(0.001);
-                    let _ = progress_tx.try_send(OpProgress {
+                    progress_tx.try_send(OpProgress {
                         op_id,
                         label: label.to_string(),
                         state: OpState::Running,
@@ -449,7 +474,7 @@ fn copy_entry_recursive(
     control: &OpControl,
     conflict_state: &mut ConflictState,
     conflict_tx: &async_channel::Sender<ConflictRequest>,
-    progress_tx: &async_channel::Sender<OpProgress>,
+    progress_tx: &ProgressBroadcaster,
     bytes_done: &mut u64,
     bytes_total: u64,
     items_done: &mut usize,
@@ -522,7 +547,7 @@ fn copy_entry_recursive(
         if now.duration_since(*last_emit) >= PROGRESS_THROTTLE {
             *last_emit = now;
             let secs = now.duration_since(start).as_secs_f64().max(0.001);
-            let _ = progress_tx.try_send(OpProgress {
+            progress_tx.try_send(OpProgress {
                 op_id,
                 label: label.to_string(),
                 state: OpState::Running,
@@ -860,5 +885,31 @@ mod tests {
             completed_uri,
             Some(ScribaUri::from_local_path(&out_dir.join("sample (2).tar.gz")))
         );
+    }
+
+    #[test]
+    fn progress_broadcaster_delivers_to_multiple_subscribers_and_prunes_closed() {
+        let broadcaster = ProgressBroadcaster::new();
+        let rx1 = broadcaster.subscribe();
+        let rx2 = broadcaster.subscribe();
+        let rx_dropped = broadcaster.subscribe();
+        drop(rx_dropped);
+
+        broadcaster.try_send(OpProgress {
+            op_id: OpId(42),
+            label: "Test".into(),
+            state: OpState::Completed,
+            bytes_done: 10,
+            bytes_total: Some(10),
+            items_done: 1,
+            items_total: Some(1),
+            current_item: None,
+            bytes_per_sec: 0,
+            result_uri: None,
+        });
+
+        assert_eq!(rx1.recv_blocking().unwrap().op_id, OpId(42));
+        assert_eq!(rx2.recv_blocking().unwrap().op_id, OpId(42));
+        assert_eq!(broadcaster.0.lock().unwrap().len(), 2);
     }
 }

@@ -198,7 +198,7 @@ preview_visible = false
 | Dual-Pane Split / Switch Pane | `Ctrl+\` or `F3`, `Tab` |
 | Toggle Hidden / Refresh | `Ctrl+H`, `F5` or `Ctrl+R` |
 | Path Bar / Pin Bookmark | `Ctrl+L`, `Ctrl+Shift+D` |
-| Tabs | `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab` |
+| New Window / Tabs | `Ctrl+N`, `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab` |
 | Copy / Cut / Paste | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` |
 | New Folder / Rename / Extract | `Ctrl+Shift+N`, `F2`, `Ctrl+E` |
 | Trash / Permanent Delete | `Delete`, `Shift+Delete` |

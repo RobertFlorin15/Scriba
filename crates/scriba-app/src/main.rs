@@ -1,10 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{
-    App, AppContext, Bounds, Focusable, QuitMode, TaskExt, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, px, size,
-};
+use gpui::{App, QuitMode};
 use gpui_platform::application;
 use scriba_core::{DesktopInterop, ScribaUri};
 use scriba_integrations::{GitHubProvider, GoogleDriveProvider, LocalGitProvider};
@@ -12,7 +9,7 @@ use scriba_linux_interop::{
     LinuxDesktopInterop, LinuxVolumeManager, TrashVfsProvider, start_file_manager1_service,
     watch_portal_appearance,
 };
-use scriba_ui::{AppServices, WorkspaceView, keymap};
+use scriba_ui::{AppServices, WindowLaunchOptions, keymap, open_workspace_window};
 use scriba_vfs::{CompositeVfsRouter, GvfsProvider, LocalFsProvider, OpQueueEngine};
 
 fn main() {
@@ -95,31 +92,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             keymap::register_keybindings(cx);
-
-            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-            let services_for_win = services.clone();
-            let uri_for_win = initial_uri.clone();
-
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Scriba".into()),
-                        appears_transparent: true,
-                        traffic_light_position: None,
-                    }),
-                    window_decorations: Some(WindowDecorations::Client),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    app_id: Some("io.github.scriba.Scriba".into()),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    let view = cx.new(|cx| WorkspaceView::new(services_for_win, uri_for_win, cx));
-                    window.focus(&view.read(cx).focus_handle(cx), cx);
-                    view
-                },
-            )
-            .detach_and_log_err(cx);
+            open_workspace_window(services, initial_uri, WindowLaunchOptions::default(), cx);
         });
 }
 

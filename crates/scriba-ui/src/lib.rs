@@ -15,7 +15,7 @@ use scriba_core::{
 };
 
 pub use config::{ScribaConfig, ThemeMode};
-pub use views::workspace_view::WorkspaceView;
+pub use views::workspace_view::{WindowLaunchOptions, WorkspaceView, open_workspace_window};
 
 /// Injected backend services passed from `scriba-app` into `WorkspaceView`.
 #[derive(Clone)]
