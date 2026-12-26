@@ -493,11 +493,11 @@ mod tests {
         let entries = vec![
             make_entry("repro.txt", FileKind::File, 10, false, 1),
             make_entry("Default Project", FileKind::Directory, 0, false, 2),
-            make_entry("MatLab - projects", FileKind::Directory, 0, false, 3),
-            make_entry("proiectpula.zip", FileKind::File, 20, false, 4),
-            make_entry("prompt_spalatorie.md", FileKind::File, 30, false, 5),
-            make_entry("Programare", FileKind::Directory, 0, false, 6),
-            make_entry("proiectpula", FileKind::Directory, 0, false, 7),
+            make_entry("Sample - projects", FileKind::Directory, 0, false, 3),
+            make_entry("project_notes.zip", FileKind::File, 20, false, 4),
+            make_entry("prompt_draft.md", FileKind::File, 30, false, 5),
+            make_entry("Profiles", FileKind::Directory, 0, false, 6),
+            make_entry("Projects", FileKind::Directory, 0, false, 7),
             make_entry("pro", FileKind::Directory, 0, false, 8),
             make_entry(".gitignore", FileKind::File, 5, true, 9),
         ];
@@ -521,12 +521,12 @@ mod tests {
             names,
             vec![
                 "pro",
-                "Programare",
-                "proiectpula",
-                "proiectpula.zip",
-                "prompt_spalatorie.md",
+                "Profiles",
+                "Projects",
+                "project_notes.zip",
+                "prompt_draft.md",
                 "Default Project",
-                "MatLab - projects",
+                "Sample - projects",
                 "repro.txt",
             ]
         );
@@ -536,11 +536,11 @@ mod tests {
             &name_sort,
             &FilterSpec {
                 show_hidden: false,
-                query: "mat pro".into(),
+                query: "sam pro".into(),
             },
         );
         let multi_names: Vec<&str> = multi.iter().map(|&i| entries[i].name.as_str()).collect();
-        assert_eq!(multi_names, vec!["MatLab - projects"]);
+        assert_eq!(multi_names, vec!["Sample - projects"]);
 
         let hidden = compute_visible_indices(
             &entries,
@@ -583,9 +583,9 @@ mod tests {
         ];
         let recursive = vec![
             make_at("file:///home/user/Downloads/pro.pdf", "pro.pdf", FileKind::File),
-            make_at("file:///home/user/Downloads/provocare.pdf", "provocare.pdf", FileKind::File),
+            make_at("file:///home/user/Downloads/proposal.pdf", "proposal.pdf", FileKind::File),
             make_at("file:///home/user/a/b/c/interprocess", "interprocess", FileKind::Directory),
-            make_at("file:///home/user/Documents/provocare2.pdf", "provocare2.pdf", FileKind::File),
+            make_at("file:///home/user/Documents/proposal2.pdf", "proposal2.pdf", FileKind::File),
             make_at("file:///home/user/Documents/deep/pro_sub.txt", "pro_sub.txt", FileKind::File),
         ];
 
@@ -615,8 +615,8 @@ mod tests {
             vec![
                 "Default Project",
                 "pro.pdf",
-                "provocare.pdf",
-                "provocare2.pdf",
+                "proposal.pdf",
+                "proposal2.pdf",
                 "pro_sub.txt",
                 "interprocess",
             ]

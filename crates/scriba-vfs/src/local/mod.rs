@@ -780,8 +780,8 @@ mod tests {
             let root = tmp.path();
             fs::write(root.join("project_root.txt"), b"root").unwrap();
             fs::create_dir_all(root.join("docs/sub")).unwrap();
-            fs::write(root.join("docs/provocare.pdf"), b"pdf").unwrap();
-            fs::write(root.join("docs/sub/Proiect.txt"), b"nested").unwrap();
+            fs::write(root.join("docs/proposal.pdf"), b"pdf").unwrap();
+            fs::write(root.join("docs/sub/Project.txt"), b"nested").unwrap();
             fs::create_dir_all(root.join(".hidden")).unwrap();
             fs::write(root.join(".hidden/pro_secret.txt"), b"secret").unwrap();
             fs::create_dir_all(root.join("node_modules/pro_pkg")).unwrap();
@@ -797,8 +797,8 @@ mod tests {
             }
             let names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
             assert!(!names.contains(&"project_root.txt"));
-            assert!(names.contains(&"provocare.pdf"));
-            assert!(names.contains(&"Proiect.txt"));
+            assert!(names.contains(&"proposal.pdf"));
+            assert!(names.contains(&"Project.txt"));
             assert!(!names.contains(&"pro_secret.txt"));
             assert!(!names.contains(&"index.js"));
             assert!(!names.contains(&"pro_pkg"));

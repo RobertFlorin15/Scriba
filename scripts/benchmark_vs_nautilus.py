@@ -14,9 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-SCRATCH_DEFAULT = Path(
-    "/home/robert/.gemini/antigravity/brain/89afe203-ff47-4c00-add6-988f813c802c/scratch/bench_results.json"
-)
+SCRATCH_DEFAULT = Path(tempfile.gettempdir()) / "scriba-bench-results.json"
 BENCH_ROOT = Path("/tmp/scriba-nautilus-bench")
 EXTS = ["rs", "md", "txt", "png", "zip"]
 
@@ -112,7 +110,7 @@ def make_isolated_xdg_config() -> Path:
     scriba_dir = cfg_root / "scriba"
     scriba_dir.mkdir(parents=True)
     (scriba_dir / "config.toml").write_text(
-        'theme_mode = "delta-dark"\n'
+        'theme_mode = "carbon-dark"\n'
         "show_hidden = false\n"
         "directories_first = true\n"
         'default_view = "grid"\n'
