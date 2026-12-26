@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use scriba_core::{SortDirection, SortField, SortSpec};
 use serde::{Deserialize, Serialize};
 
 use crate::state::ViewMode;
@@ -39,6 +40,69 @@ impl From<ConfigViewMode> for ViewMode {
     }
 }
 
+/// Sort field serialized in TOML config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigSortField {
+    Name,
+    Size,
+    #[default]
+    Modified,
+    #[serde(alias = "kind")]
+    Type,
+}
+
+impl From<ConfigSortField> for SortField {
+    fn from(value: ConfigSortField) -> Self {
+        match value {
+            ConfigSortField::Name => Self::Name,
+            ConfigSortField::Size => Self::Size,
+            ConfigSortField::Modified => Self::Modified,
+            ConfigSortField::Type => Self::Kind,
+        }
+    }
+}
+
+impl From<SortField> for ConfigSortField {
+    fn from(value: SortField) -> Self {
+        match value {
+            SortField::Name => Self::Name,
+            SortField::Size => Self::Size,
+            SortField::Modified => Self::Modified,
+            SortField::Kind => Self::Type,
+        }
+    }
+}
+
+/// Sort direction serialized in TOML config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigSortDirection {
+    #[serde(alias = "ascending")]
+    Asc,
+    #[default]
+    #[serde(alias = "descending")]
+    Desc,
+}
+
+impl From<ConfigSortDirection> for SortDirection {
+    fn from(value: ConfigSortDirection) -> Self {
+        match value {
+            ConfigSortDirection::Asc => Self::Ascending,
+            ConfigSortDirection::Desc => Self::Descending,
+        }
+    }
+}
+
+impl From<SortDirection> for ConfigSortDirection {
+    fn from(value: SortDirection) -> Self {
+        match value {
+            SortDirection::Ascending => Self::Asc,
+            SortDirection::Descending => Self::Desc,
+        }
+    }
+}
+
 /// User-facing Scriba configuration (`~/.config/scriba/config.toml`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,6 +110,8 @@ pub struct ScribaConfig {
     pub theme_mode: ThemeMode,
     pub show_hidden: bool,
     pub directories_first: bool,
+    pub sort_field: ConfigSortField,
+    pub sort_direction: ConfigSortDirection,
     pub default_view: ConfigViewMode,
     pub sidebar_visible: bool,
     pub preview_visible: bool,
@@ -57,6 +123,8 @@ impl Default for ScribaConfig {
             theme_mode: ThemeMode::Auto,
             show_hidden: false,
             directories_first: true,
+            sort_field: ConfigSortField::Modified,
+            sort_direction: ConfigSortDirection::Desc,
             default_view: ConfigViewMode::Grid,
             sidebar_visible: true,
             preview_visible: false,
@@ -65,6 +133,20 @@ impl Default for ScribaConfig {
 }
 
 impl ScribaConfig {
+    pub fn sort_spec(&self) -> SortSpec {
+        SortSpec {
+            field: self.sort_field.into(),
+            direction: self.sort_direction.into(),
+            directories_first: self.directories_first,
+        }
+    }
+
+    pub fn set_sort_spec(&mut self, spec: SortSpec) {
+        self.sort_field = spec.field.into();
+        self.sort_direction = spec.direction.into();
+        self.directories_first = spec.directories_first;
+    }
+
     pub fn config_path() -> PathBuf {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -138,5 +220,40 @@ default_view = "list"
         let g: ScribaConfig = toml::from_str("default_view = \"graph\"\n").unwrap();
         assert_eq!(g.default_view, ConfigViewMode::Graph);
         assert_eq!(ViewMode::from(g.default_view), ViewMode::Graph);
+
+        // Sort defaults and backward-compatible partial TOML without sort keys.
+        assert_eq!(defaults.sort_field, ConfigSortField::Modified);
+        assert_eq!(defaults.sort_direction, ConfigSortDirection::Desc);
+        assert_eq!(
+            defaults.sort_spec(),
+            SortSpec {
+                field: SortField::Modified,
+                direction: SortDirection::Descending,
+                directories_first: true,
+            }
+        );
+        assert_eq!(cfg.sort_spec(), defaults.sort_spec());
+
+        let aliased: ScribaConfig = toml::from_str(
+            r#"
+sort_field = "kind"
+sort_direction = "ascending"
+directories_first = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            aliased.sort_spec(),
+            SortSpec {
+                field: SortField::Kind,
+                direction: SortDirection::Ascending,
+                directories_first: false,
+            }
+        );
+
+        let desc_alias: ScribaConfig =
+            toml::from_str("sort_field = \"type\"\nsort_direction = \"descending\"\n").unwrap();
+        assert_eq!(desc_alias.sort_field, ConfigSortField::Type);
+        assert_eq!(desc_alias.sort_direction, ConfigSortDirection::Desc);
     }
 }

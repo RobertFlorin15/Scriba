@@ -224,6 +224,31 @@ impl DirModel {
             };
         }
     }
+
+    /// Sets an explicit sort field and direction (e.g. A–Z, Z–A, Last/First Modified).
+    pub fn set_sort_spec(&mut self, field: SortField, direction: SortDirection) {
+        self.sort.field = field;
+        self.sort.direction = direction;
+    }
+
+    /// Toggles whether folders are grouped before files.
+    pub fn toggle_directories_first(&mut self) {
+        self.sort.directories_first = !self.sort.directories_first;
+    }
+}
+
+/// Short human-readable label for the active sort specification.
+pub fn sort_spec_label(sort: SortSpec) -> &'static str {
+    match (sort.field, sort.direction) {
+        (SortField::Name, SortDirection::Ascending) => "A–Z",
+        (SortField::Name, SortDirection::Descending) => "Z–A",
+        (SortField::Modified, SortDirection::Descending) => "Last Modified",
+        (SortField::Modified, SortDirection::Ascending) => "First Modified",
+        (SortField::Size, SortDirection::Descending) => "Size ↓",
+        (SortField::Size, SortDirection::Ascending) => "Size ↑",
+        (SortField::Kind, SortDirection::Ascending) => "Type",
+        (SortField::Kind, SortDirection::Descending) => "Type ↓",
+    }
 }
 
 #[cfg(test)]
@@ -315,5 +340,39 @@ mod tests {
         assert!(model.selected_row.is_none());
         assert!(model.selected_rows.is_empty());
         assert!(!model.selected_uris().contains(&u2));
+    }
+
+    #[test]
+    fn default_sort_and_helpers() {
+        use scriba_core::{SortDirection, SortField, SortSpec};
+
+        let mut model = DirModel::default();
+        assert_eq!(
+            model.sort,
+            SortSpec {
+                field: SortField::Modified,
+                direction: SortDirection::Descending,
+                directories_first: true,
+            }
+        );
+        assert_eq!(super::sort_spec_label(model.sort), "Last Modified");
+
+        model.set_sort_field(SortField::Modified);
+        assert_eq!(model.sort.direction, SortDirection::Ascending);
+        assert_eq!(super::sort_spec_label(model.sort), "First Modified");
+
+        model.set_sort_spec(SortField::Name, SortDirection::Ascending);
+        assert_eq!(super::sort_spec_label(model.sort), "A–Z");
+
+        model.set_sort_spec(SortField::Name, SortDirection::Descending);
+        assert_eq!(super::sort_spec_label(model.sort), "Z–A");
+
+        model.set_sort_field(SortField::Kind);
+        assert_eq!(super::sort_spec_label(model.sort), "Type");
+
+        model.toggle_directories_first();
+        assert!(!model.sort.directories_first);
+        model.toggle_directories_first();
+        assert!(model.sort.directories_first);
     }
 }

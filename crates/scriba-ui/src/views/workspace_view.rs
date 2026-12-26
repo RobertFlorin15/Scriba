@@ -16,18 +16,18 @@ use scriba_core::{
     CloudAccountStatus, ConflictRequest, ConflictResolution, DesktopApp, DriveStorageQuota,
     FileClipboardPayload, FileKind, FileManagerCommand, FileOperation, GitHubRepoSummary,
     GitRepoSnapshot, OpId, OpProgress, OpState, PortalAppearance, PortalThemePreference, ScribaUri,
-    SortField, ThumbnailSize, UserDirs, VfsEntry, VolumeInfo, compute_search_indices,
-    is_archive_filename,
+    SortDirection, SortField, SortSpec, ThumbnailSize, UserDirs, VfsEntry, VolumeInfo,
+    compute_search_indices, is_archive_filename,
 };
 
 use crate::AppServices;
 use crate::config::{ScribaConfig, ThemeMode};
 use crate::icons::{
-    ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG,
-    ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG, ICON_GRAPH_SVG, ICON_GRID_SVG, ICON_LIST_SVG,
-    ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG,
-    ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG,
-    render_mono_svg, render_scriba_logo,
+    ICON_CHEVRON_DOWN_SVG, ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG,
+    ICON_EXTERNAL_LINK_SVG, ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG, ICON_GRAPH_SVG, ICON_GRID_SVG,
+    ICON_LIST_SVG, ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG,
+    ICON_STAR_FILLED_SVG, ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG,
+    ICON_WIN_RESTORE_SVG, render_mono_svg, render_scriba_logo,
 };
 use crate::keymap::{
     CancelMode, CloseTab, CompressTarGz, CompressZip, CopySelected, CutSelected, DeletePermanent,
@@ -36,13 +36,13 @@ use crate::keymap::{
     NewFile, NewFolder, NewTab, NextTab, OpenCommandPalette, OpenFuzzyFinder, OpenInTerminal,
     OpenProperties, OpenSelected, OpenWithModal, PageDown, PageUp, PasteHere, PinBookmark, PrevTab,
     Quit, Refresh, RenameSelected, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
-    SetViewGraph, SetViewGrid, SetViewList, SortByModified, SortByName, SortBySize, StartFilter,
-    ToggleGitPanel, ToggleHidden, TogglePreview, ToggleSelect, ToggleSidebar, ToggleSplitPane,
-    TrashSelected,
+    SetViewGraph, SetViewGrid, SetViewList, SortByKind, SortByModified, SortByName, SortBySize,
+    StartFilter, ToggleFoldersFirst, ToggleGitPanel, ToggleHidden, TogglePreview, ToggleSelect,
+    ToggleSidebar, ToggleSplitPane, TrashSelected,
 };
 use crate::state::{
     DEFAULT_GRID_ZOOM_LEVEL, GRID_ZOOM_LEVELS, GridZoomMetrics, InputMode, PaneId, PaneState,
-    TabState, ViewMode,
+    TabState, ViewMode, sort_spec_label,
 };
 use crate::theme::{HEADER_BAR_HEIGHT_PX, SIDEBAR_WIDTH_PX, TAB_BAR_HEIGHT_PX, Theme};
 use crate::views::command_palette::{
@@ -191,6 +191,7 @@ pub struct WorkspaceView {
     pub last_grid_cols: usize,
     pub grid_zoom_level: usize,
     pub menu_open: bool,
+    pub sort_menu_open: bool,
     pub marquee: Option<MarqueeSelection>,
     pub toast: Option<ToastState>,
     pub toast_gen: u64,
@@ -434,10 +435,16 @@ impl WorkspaceView {
 
         let cfg = ScribaConfig::load();
         let initial_theme = resolve_theme(cfg.theme_mode, portal_appearance);
+        let initial_sort = cfg.sort_spec();
+        let initial_view: ViewMode = cfg.default_view.into();
         let mut left_pane = PaneState::new(PaneId::Left, initial_uri.clone());
         left_pane.tab_mut().model.filter.show_hidden = cfg.show_hidden;
-        left_pane.tab_mut().model.sort.directories_first = cfg.directories_first;
-        left_pane.tab_mut().view_mode = cfg.default_view.into();
+        left_pane.tab_mut().model.sort = initial_sort;
+        left_pane.tab_mut().view_mode = initial_view;
+        let mut right_pane = PaneState::new(PaneId::Right, initial_uri.clone());
+        right_pane.tab_mut().model.filter.show_hidden = cfg.show_hidden;
+        right_pane.tab_mut().model.sort = initial_sort;
+        right_pane.tab_mut().view_mode = initial_view;
 
         let mut view = Self {
             services,
@@ -452,7 +459,7 @@ impl WorkspaceView {
             theme_mode: cfg.theme_mode,
             active_pane: PaneId::Left,
             left_pane,
-            right_pane: PaneState::new(PaneId::Right, initial_uri.clone()),
+            right_pane,
             user_dirs,
             bookmarks,
             volumes: Vec::new(),
@@ -471,6 +478,7 @@ impl WorkspaceView {
             last_grid_cols: 6,
             grid_zoom_level: DEFAULT_GRID_ZOOM_LEVEL,
             menu_open: false,
+            sort_menu_open: false,
             marquee: None,
             toast: None,
             toast_gen: 0,
@@ -860,9 +868,29 @@ impl WorkspaceView {
             PaletteCommandId::GitHubSignIn => self.open_github_login_modal(cx),
             PaletteCommandId::OpenGoogleDrive => self.open_gdrive(cx),
             PaletteCommandId::GoogleDriveSignIn => self.open_gdrive_login_modal(cx),
-            PaletteCommandId::SortName => self.on_sort_by_name(&SortByName, w, cx),
+            PaletteCommandId::SortNameAsc => {
+                self.set_sort_spec(self.active_pane, SortField::Name, SortDirection::Ascending, cx)
+            }
+            PaletteCommandId::SortNameDesc => {
+                self.set_sort_spec(self.active_pane, SortField::Name, SortDirection::Descending, cx)
+            }
+            PaletteCommandId::SortModifiedDesc => self.set_sort_spec(
+                self.active_pane,
+                SortField::Modified,
+                SortDirection::Descending,
+                cx,
+            ),
+            PaletteCommandId::SortModifiedAsc => self.set_sort_spec(
+                self.active_pane,
+                SortField::Modified,
+                SortDirection::Ascending,
+                cx,
+            ),
             PaletteCommandId::SortSize => self.on_sort_by_size(&SortBySize, w, cx),
-            PaletteCommandId::SortModified => self.on_sort_by_modified(&SortByModified, w, cx),
+            PaletteCommandId::SortType => self.on_sort_by_kind(&SortByKind, w, cx),
+            PaletteCommandId::ToggleFoldersFirst => {
+                self.on_toggle_folders_first(&ToggleFoldersFirst, w, cx)
+            }
             PaletteCommandId::Refresh => self.on_refresh(&Refresh, w, cx),
         }
     }
@@ -957,6 +985,10 @@ impl WorkspaceView {
         }
         if self.menu_open {
             self.menu_open = false;
+            changed = true;
+        }
+        if self.sort_menu_open {
+            self.sort_menu_open = false;
             changed = true;
         }
         if self.github_account_menu_open {
@@ -2673,11 +2705,45 @@ impl WorkspaceView {
         self.pane_state_mut(pane_id).sort_task = Some(task);
     }
 
+    fn persist_sort_spec(&self, spec: SortSpec) {
+        let mut cfg = ScribaConfig::load();
+        cfg.set_sort_spec(spec);
+        let _ = cfg.save();
+    }
+
     pub fn set_sort_field(&mut self, pane_id: PaneId, field: SortField, cx: &mut Context<Self>) {
-        self.pane_state_mut(pane_id)
-            .tab_mut()
-            .model
-            .set_sort_field(field);
+        let spec = {
+            let model = &mut self.pane_state_mut(pane_id).tab_mut().model;
+            model.set_sort_field(field);
+            model.sort
+        };
+        self.persist_sort_spec(spec);
+        self.schedule_sort(pane_id, None, cx);
+    }
+
+    pub fn set_sort_spec(
+        &mut self,
+        pane_id: PaneId,
+        field: SortField,
+        direction: SortDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = {
+            let model = &mut self.pane_state_mut(pane_id).tab_mut().model;
+            model.set_sort_spec(field, direction);
+            model.sort
+        };
+        self.persist_sort_spec(spec);
+        self.schedule_sort(pane_id, None, cx);
+    }
+
+    pub fn toggle_directories_first(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let spec = {
+            let model = &mut self.pane_state_mut(pane_id).tab_mut().model;
+            model.toggle_directories_first();
+            model.sort
+        };
+        self.persist_sort_spec(spec);
         self.schedule_sort(pane_id, None, cx);
     }
 
@@ -4318,7 +4384,11 @@ impl WorkspaceView {
             return;
         }
         if !self.input_mode.is_active() {
-            if !self.menu_open && self.open_with_modal.is_none() && self.active_conflict.is_none() {
+            if !self.menu_open
+                && !self.sort_menu_open
+                && self.open_with_modal.is_none()
+                && self.active_conflict.is_none()
+            {
                 let key = ev.keystroke.key.as_str();
                 let mods = ev.keystroke.modifiers;
                 if !mods.control
@@ -4342,8 +4412,9 @@ impl WorkspaceView {
 
         match key {
             "escape" => {
-                if self.menu_open {
+                if self.menu_open || self.sort_menu_open {
                     self.menu_open = false;
+                    self.sort_menu_open = false;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -4655,6 +4726,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.menu_open = false;
+        self.sort_menu_open = false;
         self.command_palette = None;
         self.fuzzy_finder = Some(FuzzyFinderState::default());
         self.update_fuzzy_results(cx);
@@ -4668,6 +4740,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.menu_open = false;
+        self.sort_menu_open = false;
         self.fuzzy_finder = None;
         self.command_palette = Some(CommandPaletteState::default());
         cx.notify();
@@ -4681,9 +4754,21 @@ impl WorkspaceView {
 
     fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let uri = self.pane_state(pane_id).tab().uri.clone();
+        let (uri, sort, show_hidden, view_mode) = {
+            let tab = self.pane_state(pane_id).tab();
+            (
+                tab.uri.clone(),
+                tab.model.sort,
+                tab.model.filter.show_hidden,
+                tab.view_mode,
+            )
+        };
         let pane = self.pane_state_mut(pane_id);
-        pane.tabs.push(TabState::new(uri.clone()));
+        let mut tab = TabState::new(uri.clone());
+        tab.model.sort = sort;
+        tab.model.filter.show_hidden = show_hidden;
+        tab.view_mode = view_mode;
+        pane.tabs.push(tab);
         pane.active_tab = pane.tabs.len() - 1;
         self.navigate_pane(pane_id, uri, false, cx);
     }
@@ -4795,6 +4880,9 @@ impl WorkspaceView {
         if self.menu_open {
             self.menu_open = false;
             cx.notify();
+        } else if self.sort_menu_open {
+            self.sort_menu_open = false;
+            cx.notify();
         } else if self.fuzzy_finder.is_some() {
             self.fuzzy_finder = None;
             cx.notify();
@@ -4855,6 +4943,19 @@ impl WorkspaceView {
 
     fn on_sort_by_modified(&mut self, _: &SortByModified, _: &mut Window, cx: &mut Context<Self>) {
         self.set_sort_field(self.active_pane, SortField::Modified, cx);
+    }
+
+    fn on_sort_by_kind(&mut self, _: &SortByKind, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_sort_field(self.active_pane, SortField::Kind, cx);
+    }
+
+    fn on_toggle_folders_first(
+        &mut self,
+        _: &ToggleFoldersFirst,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_directories_first(self.active_pane, cx);
     }
 
     fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
@@ -5618,6 +5719,8 @@ impl WorkspaceView {
                     true,
                     t,
                     cx.listener(|this, _ev, _w, cx| {
+                        this.sort_menu_open = false;
+                        this.github_account_menu_open = false;
                         this.menu_open = !this.menu_open;
                         cx.notify();
                     }),
@@ -5671,6 +5774,8 @@ impl WorkspaceView {
                             true,
                             t,
                             cx.listener(|this, _ev, _w, cx| {
+                                this.sort_menu_open = false;
+                                this.github_account_menu_open = false;
                                 this.menu_open = !this.menu_open;
                                 cx.notify();
                             }),
@@ -5919,7 +6024,43 @@ impl WorkspaceView {
                                             t.text_secondary
                                         },
                                     )),
-                            ),
+                            )
+                            .child(div().w(px(1.0)).h(px(14.0)).mx(px(1.0)).bg(t.border))
+                            .child({
+                                let sort_open = self.sort_menu_open;
+                                let tip = format!(
+                                    "Sort & View Options — {}",
+                                    sort_spec_label(tab.model.sort)
+                                );
+                                div()
+                                    .id("btn-sort-menu")
+                                    .w(px(22.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .tooltip(simple_tooltip(tip, t))
+                                    .when(sort_open, |el| el.bg(t.bg_selected))
+                                    .when(!sort_open, |el| el.hover(|s| s.bg(t.bg_hover)))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.menu_open = false;
+                                        this.github_account_menu_open = false;
+                                        this.context_menu = None;
+                                        this.sort_menu_open = !this.sort_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child(render_mono_svg(
+                                        ICON_CHEVRON_DOWN_SVG,
+                                        12.0,
+                                        if sort_open {
+                                            t.text_primary
+                                        } else {
+                                            t.text_secondary
+                                        },
+                                    ))
+                            }),
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(t.border))
                     .child({
@@ -5991,6 +6132,7 @@ impl WorkspaceView {
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 if this.github_status.is_signed_in() {
                                     this.menu_open = false;
+                                    this.sort_menu_open = false;
                                     this.github_account_menu_open = !this.github_account_menu_open;
                                     cx.notify();
                                 } else {
@@ -6441,6 +6583,191 @@ impl WorkspaceView {
                     }),
                 )
                 .child(menu_panel)
+                .into_any_element(),
+        )
+    }
+
+    fn render_sort_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.sort_menu_open {
+            return None;
+        }
+        let t = self.theme;
+        let mono = self.services.mono_font.clone();
+        let pane_id = self.active_pane;
+        let model = &self.pane_state(pane_id).tab().model;
+        let sort = model.sort;
+        let show_hidden = model.filter.show_hidden;
+
+        let divider = || div().my_1().mx_1().h(px(1.0)).bg(t.border);
+        let size_hint = if sort.field == SortField::Size {
+            if sort.direction == SortDirection::Descending {
+                "↓"
+            } else {
+                "↑"
+            }
+        } else {
+            ""
+        };
+        let type_hint = if sort.field == SortField::Kind {
+            if sort.direction == SortDirection::Ascending {
+                "↑"
+            } else {
+                "↓"
+            }
+        } else {
+            ""
+        };
+
+        let card = div()
+            .id("sort-menu-popover")
+            .mt(px(HEADER_BAR_HEIGHT_PX + 2.0))
+            .mr(px(140.0))
+            .w(px(228.0))
+            .p_1p5()
+            .rounded(px(8.0))
+            .bg(t.bg_panel)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child("Sort"),
+            )
+            .child(menu_row(
+                "sort-opt-az",
+                "A–Z",
+                "",
+                sort.field == SortField::Name && sort.direction == SortDirection::Ascending,
+                mono.clone(),
+                t,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.sort_menu_open = false;
+                    this.set_sort_spec(pane_id, SortField::Name, SortDirection::Ascending, cx);
+                }),
+            ))
+            .child(menu_row(
+                "sort-opt-za",
+                "Z–A",
+                "",
+                sort.field == SortField::Name && sort.direction == SortDirection::Descending,
+                mono.clone(),
+                t,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.sort_menu_open = false;
+                    this.set_sort_spec(pane_id, SortField::Name, SortDirection::Descending, cx);
+                }),
+            ))
+            .child(menu_row(
+                "sort-opt-last-mod",
+                "Last Modified",
+                "",
+                sort.field == SortField::Modified && sort.direction == SortDirection::Descending,
+                mono.clone(),
+                t,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.sort_menu_open = false;
+                    this.set_sort_spec(pane_id, SortField::Modified, SortDirection::Descending, cx);
+                }),
+            ))
+            .child(menu_row(
+                "sort-opt-first-mod",
+                "First Modified",
+                "",
+                sort.field == SortField::Modified && sort.direction == SortDirection::Ascending,
+                mono.clone(),
+                t,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.sort_menu_open = false;
+                    this.set_sort_spec(pane_id, SortField::Modified, SortDirection::Ascending, cx);
+                }),
+            ))
+            .child(menu_row(
+                "sort-opt-size",
+                "Size",
+                size_hint,
+                sort.field == SortField::Size,
+                mono.clone(),
+                t,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.sort_menu_open = false;
+                    this.set_sort_field(pane_id, SortField::Size, cx);
+                }),
+            ))
+            .child(menu_row(
+                "sort-opt-type",
+                "Type",
+                type_hint,
+                sort.field == SortField::Kind,
+                mono.clone(),
+                t,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.sort_menu_open = false;
+                    this.set_sort_field(pane_id, SortField::Kind, cx);
+                }),
+            ))
+            .child(divider())
+            .child(menu_row(
+                "sort-opt-folders-first",
+                "Folders Before Files",
+                "",
+                sort.directories_first,
+                mono.clone(),
+                t,
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.toggle_directories_first(pane_id, cx);
+                }),
+            ))
+            .child(menu_row(
+                "sort-opt-hidden",
+                "Show Hidden Files",
+                "Ctrl+H",
+                show_hidden,
+                mono.clone(),
+                t,
+                cx.listener(|this, _ev, _w, cx| {
+                    this.toggle_hidden_active(cx);
+                }),
+            ))
+            .child(divider())
+            .child(menu_row(
+                "sort-opt-reload",
+                "Reload",
+                "F5",
+                false,
+                mono,
+                t,
+                cx.listener(|this, _ev, w, cx| {
+                    this.sort_menu_open = false;
+                    this.on_refresh(&Refresh, w, cx);
+                }),
+            ));
+
+        Some(
+            div()
+                .id("sort-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_start()
+                .justify_end()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev, _w, cx| {
+                        this.sort_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -7079,6 +7406,7 @@ impl Render for WorkspaceView {
         let fuzzy_overlay = render_fuzzy_finder(self, cx);
         let palette_overlay = render_command_palette(self, cx);
         let app_menu_overlay = self.render_app_menu(cx);
+        let sort_menu_overlay = self.render_sort_menu(cx);
         let github_account_menu = self.render_github_account_menu(cx);
 
         let workspace = div()
@@ -7170,6 +7498,7 @@ impl Render for WorkspaceView {
             .when_some(fuzzy_overlay, |el, m| el.child(m))
             .when_some(palette_overlay, |el, m| el.child(m))
             .when_some(app_menu_overlay, |el, m| el.child(m))
+            .when_some(sort_menu_overlay, |el, m| el.child(m))
             .when_some(github_account_menu, |el, m| el.child(m))
             .when_some(context_menu_overlay, |el, m| el.child(m));
 
@@ -7223,6 +7552,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_sort_by_name))
             .on_action(cx.listener(Self::on_sort_by_size))
             .on_action(cx.listener(Self::on_sort_by_modified))
+            .on_action(cx.listener(Self::on_sort_by_kind))
+            .on_action(cx.listener(Self::on_toggle_folders_first))
             .on_action(cx.listener(Self::on_pin_bookmark))
             .on_action(cx.listener(Self::on_set_view_list))
             .on_action(cx.listener(Self::on_set_view_grid))

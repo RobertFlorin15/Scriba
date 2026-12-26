@@ -4,8 +4,8 @@ use gpui::{
     px,
 };
 use scriba_core::{
-    ArchiveFormat, ConflictResolution, DirStats, FileOperation, OpState, ScribaUri, VfsEntry,
-    is_archive_filename,
+    ArchiveFormat, ConflictResolution, DirStats, FileOperation, OpState, ScribaUri, SortDirection,
+    SortField, VfsEntry, is_archive_filename,
 };
 
 use crate::format::{format_modified, format_size, format_unix_mode};
@@ -2220,7 +2220,9 @@ pub fn render_context_menu(
             let pane_id = *pane_id;
             let dir_uri = dir_uri.clone();
             let is_local = dir_uri.is_local_file();
-            let show_hidden = view.pane_state(pane_id).tab().model.filter.show_hidden;
+            let model = &view.pane_state(pane_id).tab().model;
+            let show_hidden = model.filter.show_hidden;
+            let sort = model.sort;
 
             rows.push(ctx_menu_row(
                 "ctx-bg-new-folder",
@@ -2309,6 +2311,134 @@ pub fn render_context_menu(
                     this.toggle_hidden_active(cx);
                 }),
             ));
+            rows.push(ctx_sep(t));
+            rows.push(
+                div()
+                    .px_2p5()
+                    .pt_0p5()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(t.text_muted)
+                    .child("Sort By")
+                    .into_any_element(),
+            );
+            let sort_chip = |id: &'static str,
+                             label: &'static str,
+                             active: bool,
+                             field: SortField,
+                             dir: Option<SortDirection>,
+                             cx: &mut Context<WorkspaceView>|
+             -> AnyElement {
+                div()
+                    .id(id)
+                    .h(px(24.0))
+                    .px_2()
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |el| el.bg(t.bg_selected).text_color(t.text_primary))
+                    .when(!active, |el| {
+                        el.text_color(t.text_secondary)
+                            .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                    })
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.context_menu = None;
+                        if let Some(d) = dir {
+                            this.set_sort_spec(pane_id, field, d, cx);
+                        } else {
+                            this.set_sort_field(pane_id, field, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(5.0))
+                            .h(px(5.0))
+                            .flex_shrink_0()
+                            .rounded(px(2.5))
+                            .when(active, |el| el.bg(t.accent)),
+                    )
+                    .child(div().truncate().child(label))
+                    .into_any_element()
+            };
+            rows.push(
+                div()
+                    .grid()
+                    .grid_cols(2)
+                    .gap_0p5()
+                    .px_1()
+                    .pb_1()
+                    .child(sort_chip(
+                        "ctx-sort-az",
+                        "A–Z",
+                        sort.field == SortField::Name && sort.direction == SortDirection::Ascending,
+                        SortField::Name,
+                        Some(SortDirection::Ascending),
+                        cx,
+                    ))
+                    .child(sort_chip(
+                        "ctx-sort-za",
+                        "Z–A",
+                        sort.field == SortField::Name
+                            && sort.direction == SortDirection::Descending,
+                        SortField::Name,
+                        Some(SortDirection::Descending),
+                        cx,
+                    ))
+                    .child(sort_chip(
+                        "ctx-sort-last-mod",
+                        "Last Mod",
+                        sort.field == SortField::Modified
+                            && sort.direction == SortDirection::Descending,
+                        SortField::Modified,
+                        Some(SortDirection::Descending),
+                        cx,
+                    ))
+                    .child(sort_chip(
+                        "ctx-sort-first-mod",
+                        "First Mod",
+                        sort.field == SortField::Modified
+                            && sort.direction == SortDirection::Ascending,
+                        SortField::Modified,
+                        Some(SortDirection::Ascending),
+                        cx,
+                    ))
+                    .child(sort_chip(
+                        "ctx-sort-size",
+                        "Size",
+                        sort.field == SortField::Size,
+                        SortField::Size,
+                        None,
+                        cx,
+                    ))
+                    .child(sort_chip(
+                        "ctx-sort-type",
+                        "Type",
+                        sort.field == SortField::Kind,
+                        SortField::Kind,
+                        None,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+            rows.push(ctx_menu_row(
+                "ctx-sort-folders-first",
+                "Folders Before Files",
+                if sort.directories_first { "✓" } else { "" },
+                false,
+                t,
+                mono.clone(),
+                cx.listener(move |this, _ev, _w, cx| {
+                    this.context_menu = None;
+                    this.toggle_directories_first(pane_id, cx);
+                }),
+            ));
+            rows.push(ctx_sep(t));
             rows.push(ctx_menu_row(
                 "ctx-bg-refresh",
                 "Refresh",
@@ -2338,7 +2468,12 @@ pub fn render_context_menu(
         }
     }
 
-    let est_h = (rows.len() as f32 * 26.0 + 18.0).min(460.0);
+    let extra_h = if matches!(menu.target, ContextMenuTarget::Background { .. }) {
+        96.0
+    } else {
+        0.0
+    };
+    let est_h = (rows.len() as f32 * 26.0 + 18.0 + extra_h).min(540.0);
     let menu_w = 232.0;
     let (mx, my) = clamp_menu_origin(
         (f32::from(menu.position.x), f32::from(menu.position.y)),

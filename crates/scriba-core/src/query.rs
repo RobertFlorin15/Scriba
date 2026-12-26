@@ -40,8 +40,8 @@ pub struct SortSpec {
 impl Default for SortSpec {
     fn default() -> Self {
         Self {
-            field: SortField::Name,
-            direction: SortDirection::Ascending,
+            field: SortField::Modified,
+            direction: SortDirection::Descending,
             directories_first: true,
         }
     }
@@ -155,10 +155,10 @@ pub fn compute_visible_indices(
         }
 
         let primary = match sort.field {
-            SortField::Name => compare_ascii_ci(&a.name, &b.name),
+            SortField::Name => compare_natural_ci(&a.name, &b.name),
             SortField::Size => a.size.cmp(&b.size),
             SortField::Modified => a.modified.cmp(&b.modified),
-            SortField::Kind => a.kind.short_label().cmp(b.kind.short_label()),
+            SortField::Kind => compare_entry_kind(a, b),
         };
 
         let ordered = match sort.direction {
@@ -166,7 +166,7 @@ pub fn compute_visible_indices(
             SortDirection::Descending => primary.reverse(),
         };
 
-        ordered.then_with(|| compare_ascii_ci(&a.name, &b.name))
+        ordered.then_with(|| compare_natural_ci(&a.name, &b.name))
     };
 
     if !has_query {
@@ -214,6 +214,77 @@ fn compare_ascii_ci(a: &str, b: &str) -> Ordering {
         }
     }
     a_bytes.len().cmp(&b_bytes.len()).then_with(|| a.cmp(b))
+}
+
+/// Case-insensitive natural collation (e.g. `file2.txt` before `file10.txt`).
+/// Maintains a strict weak ordering by deferring leading-zero/case tie-breaks
+/// until the very end of the comparison.
+fn compare_natural_ci(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut ia = 0;
+    let mut ib = 0;
+
+    while ia < ab.len() && ib < bb.len() {
+        let ac = ab[ia];
+        let bc = bb[ib];
+        if ac.is_ascii_digit() && bc.is_ascii_digit() {
+            let ea = ia + ab[ia..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let eb = ib + bb[ib..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let ta = &ab[ia..ea];
+            let tb = &bb[ib..eb];
+            let za = ta.iter().position(|&c| c != b'0').unwrap_or(ta.len());
+            let zb = tb.iter().position(|&c| c != b'0').unwrap_or(tb.len());
+            let na = &ta[za..];
+            let nb = &tb[zb..];
+            match na.len().cmp(&nb.len()).then_with(|| na.cmp(nb)) {
+                Ordering::Equal => {
+                    ia = ea;
+                    ib = eb;
+                }
+                other => return other,
+            }
+        } else {
+            match ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase()) {
+                Ordering::Equal => {
+                    ia += 1;
+                    ib += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    (ab.len() - ia)
+        .cmp(&(bb.len() - ib))
+        .then_with(|| a.cmp(b))
+}
+
+fn entry_kind_rank(entry: &VfsEntry) -> u8 {
+    if entry.is_dir_like() {
+        0
+    } else if matches!(entry.kind, crate::FileKind::File) {
+        1
+    } else if matches!(entry.kind, crate::FileKind::Symlink { .. }) {
+        2
+    } else {
+        3
+    }
+}
+
+fn compare_entry_kind(a: &VfsEntry, b: &VfsEntry) -> Ordering {
+    let ra = entry_kind_rank(a);
+    let rb = entry_kind_rank(b);
+    ra.cmp(&rb).then_with(|| {
+        let key_a = a.extension().or(a.mime_type.as_deref()).unwrap_or("");
+        let key_b = b.extension().or(b.mime_type.as_deref()).unwrap_or("");
+        let by_key = compare_ascii_ci(key_a, key_b);
+        if ra == 3 {
+            by_key.then_with(|| a.kind.short_label().cmp(b.kind.short_label()))
+        } else {
+            by_key
+        }
+    })
 }
 
 /// Pinned sidebar folder synchronized with `~/.config/gtk-3.0/bookmarks`.
@@ -316,7 +387,9 @@ pub fn compute_search_indices(
                 }
                 Ordering::Equal
             })
-            .then_with(|| compare_ascii_ci(&recursive_entries[ia].name, &recursive_entries[ib].name))
+            .then_with(|| {
+                compare_natural_ci(&recursive_entries[ia].name, &recursive_entries[ib].name)
+            })
     });
 
     let offset = local_entries.len();
@@ -374,7 +447,19 @@ mod tests {
 
         let idx = compute_visible_indices(&entries, &SortSpec::default(), &FilterSpec::default());
         let names: Vec<&str> = idx.iter().map(|&i| entries[i].name.as_str()).collect();
-        assert_eq!(names, vec!["alpha", "Beta.rs", "zebra.txt"]);
+        assert_eq!(names, vec!["alpha", "zebra.txt", "Beta.rs"]);
+
+        let idx_name = compute_visible_indices(
+            &entries,
+            &SortSpec {
+                field: SortField::Name,
+                direction: SortDirection::Ascending,
+                directories_first: true,
+            },
+            &FilterSpec::default(),
+        );
+        let names_alpha: Vec<&str> = idx_name.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(names_alpha, vec!["alpha", "Beta.rs", "zebra.txt"]);
 
         let idx_hidden = compute_visible_indices(
             &entries,
@@ -417,9 +502,15 @@ mod tests {
             make_entry(".gitignore", FileKind::File, 5, true, 9),
         ];
 
+        let name_sort = SortSpec {
+            field: SortField::Name,
+            direction: SortDirection::Ascending,
+            directories_first: true,
+        };
+
         let idx = compute_visible_indices(
             &entries,
-            &SortSpec::default(),
+            &name_sort,
             &FilterSpec {
                 show_hidden: false,
                 query: "pro".into(),
@@ -442,7 +533,7 @@ mod tests {
 
         let multi = compute_visible_indices(
             &entries,
-            &SortSpec::default(),
+            &name_sort,
             &FilterSpec {
                 show_hidden: false,
                 query: "mat pro".into(),
@@ -453,7 +544,7 @@ mod tests {
 
         let hidden = compute_visible_indices(
             &entries,
-            &SortSpec::default(),
+            &name_sort,
             &FilterSpec {
                 show_hidden: false,
                 query: ".git".into(),
@@ -529,6 +620,140 @@ mod tests {
                 "pro_sub.txt",
                 "interprocess",
             ]
+        );
+    }
+
+    #[test]
+    fn default_sort_is_last_modified_dirs_first() {
+        let def = SortSpec::default();
+        assert_eq!(def.field, SortField::Modified);
+        assert_eq!(def.direction, SortDirection::Descending);
+        assert!(def.directories_first);
+    }
+
+    #[test]
+    fn sort_name_natural_and_reverse() {
+        let entries = vec![
+            make_entry("file10.txt", FileKind::File, 10, false, 1),
+            make_entry("file2.txt", FileKind::File, 10, false, 2),
+            make_entry("file01.txt", FileKind::File, 10, false, 3),
+            make_entry("file1.txt", FileKind::File, 10, false, 4),
+            make_entry("alpha.txt", FileKind::File, 10, false, 5),
+        ];
+
+        let asc = compute_visible_indices(
+            &entries,
+            &SortSpec {
+                field: SortField::Name,
+                direction: SortDirection::Ascending,
+                directories_first: true,
+            },
+            &FilterSpec::default(),
+        );
+        let asc_names: Vec<&str> = asc.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(
+            asc_names,
+            vec!["alpha.txt", "file01.txt", "file1.txt", "file2.txt", "file10.txt"]
+        );
+
+        let desc = compute_visible_indices(
+            &entries,
+            &SortSpec {
+                field: SortField::Name,
+                direction: SortDirection::Descending,
+                directories_first: true,
+            },
+            &FilterSpec::default(),
+        );
+        let desc_names: Vec<&str> = desc.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(
+            desc_names,
+            vec!["file10.txt", "file2.txt", "file1.txt", "file01.txt", "alpha.txt"]
+        );
+    }
+
+    #[test]
+    fn sort_first_and_last_modified_with_none() {
+        let mut no_time = make_entry("no_time.txt", FileKind::File, 10, false, 0);
+        no_time.modified = None;
+        let entries = vec![
+            make_entry("mid.txt", FileKind::File, 10, false, 100),
+            no_time,
+            make_entry("new.txt", FileKind::File, 10, false, 300),
+            make_entry("old.txt", FileKind::File, 10, false, 20),
+        ];
+
+        let last_mod = compute_visible_indices(&entries, &SortSpec::default(), &FilterSpec::default());
+        let last_names: Vec<&str> = last_mod.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(last_names, vec!["new.txt", "mid.txt", "old.txt", "no_time.txt"]);
+
+        let first_mod = compute_visible_indices(
+            &entries,
+            &SortSpec {
+                field: SortField::Modified,
+                direction: SortDirection::Ascending,
+                directories_first: true,
+            },
+            &FilterSpec::default(),
+        );
+        let first_names: Vec<&str> = first_mod.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(first_names, vec!["no_time.txt", "old.txt", "mid.txt", "new.txt"]);
+    }
+
+    #[test]
+    fn sort_by_type_groups_extensions_and_mimes() {
+        let mut doc = make_entry("readme", FileKind::File, 10, false, 1);
+        doc.mime_type = Some("text/plain".into());
+        let mut bin = make_entry("runner", FileKind::File, 10, false, 1);
+        bin.mime_type = Some("application/x-executable".into());
+
+        let entries = vec![
+            make_entry("z.zip", FileKind::File, 10, false, 1),
+            make_entry("b.md", FileKind::File, 10, false, 1),
+            make_entry("a.md", FileKind::File, 10, false, 1),
+            doc,
+            bin,
+            make_entry("folder", FileKind::Directory, 0, false, 1),
+        ];
+
+        let idx = compute_visible_indices(
+            &entries,
+            &SortSpec {
+                field: SortField::Kind,
+                direction: SortDirection::Ascending,
+                directories_first: true,
+            },
+            &FilterSpec::default(),
+        );
+        let names: Vec<&str> = idx.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["folder", "runner", "a.md", "b.md", "readme", "z.zip"]
+        );
+    }
+
+    #[test]
+    fn sort_directories_first_false_mixes_entries() {
+        let entries = vec![
+            make_entry("older_dir", FileKind::Directory, 0, false, 10),
+            make_entry("newest.txt", FileKind::File, 10, false, 500),
+            make_entry("mid_dir", FileKind::Directory, 0, false, 200),
+            make_entry("oldest.txt", FileKind::File, 10, false, 1),
+        ];
+
+        let idx = compute_visible_indices(
+            &entries,
+            &SortSpec {
+                field: SortField::Modified,
+                direction: SortDirection::Descending,
+                directories_first: false,
+            },
+            &FilterSpec::default(),
+        );
+        let names: Vec<&str> = idx.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["newest.txt", "mid_dir", "older_dir", "oldest.txt"]
         );
     }
 }

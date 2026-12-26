@@ -41,6 +41,8 @@ actions!(
         SortByName,
         SortBySize,
         SortByModified,
+        SortByKind,
+        ToggleFoldersFirst,
         NewFolder,
         NewFile,
         OpenInTerminal,

@@ -1,7 +1,7 @@
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, prelude::FluentBuilder, px};
 
 use crate::format::{format_size, format_unix_mode};
-use crate::state::ViewMode;
+use crate::state::{ViewMode, sort_spec_label};
 use crate::theme::STATUS_BAR_HEIGHT_PX;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -110,6 +110,15 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
                         .flex_shrink_0()
                         .child(count_text),
                 )
+                .when(!is_graph, |el| {
+                    el.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_color(t.text_muted)
+                            .flex_shrink_0()
+                            .child(sort_spec_label(tab.model.sort)),
+                    )
+                })
                 .child(
                     div()
                         .truncate()

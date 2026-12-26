@@ -46,9 +46,13 @@ pub enum PaletteCommandId {
     Paste,
     Trash,
     Extract,
-    SortName,
+    SortNameAsc,
+    SortNameDesc,
+    SortModifiedDesc,
+    SortModifiedAsc,
     SortSize,
-    SortModified,
+    SortType,
+    ToggleFoldersFirst,
     FuzzyFinder,
 }
 
@@ -98,9 +102,13 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: PaletteCommandId::GitHubSignIn, label: "GitHub: Sign In / Account", shortcut: "" },
     PaletteCommand { id: PaletteCommandId::OpenGoogleDrive, label: "Open Google Drive", shortcut: "" },
     PaletteCommand { id: PaletteCommandId::GoogleDriveSignIn, label: "Google Drive: Sign In / Account", shortcut: "" },
-    PaletteCommand { id: PaletteCommandId::SortName, label: "Sort by Name", shortcut: "" },
-    PaletteCommand { id: PaletteCommandId::SortSize, label: "Sort by Size", shortcut: "" },
-    PaletteCommand { id: PaletteCommandId::SortModified, label: "Sort by Modified Date", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortNameAsc, label: "Sort: A–Z (Name)", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortNameDesc, label: "Sort: Z–A (Name)", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortModifiedDesc, label: "Sort: Last Modified", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortModifiedAsc, label: "Sort: First Modified", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortSize, label: "Sort: Size", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::SortType, label: "Sort: Type", shortcut: "" },
+    PaletteCommand { id: PaletteCommandId::ToggleFoldersFirst, label: "Sort: Toggle Folders Before Files", shortcut: "" },
     PaletteCommand { id: PaletteCommandId::Refresh, label: "Refresh Directory", shortcut: "F5 / Ctrl+R" },
 ];
 
