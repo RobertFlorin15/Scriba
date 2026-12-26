@@ -1631,7 +1631,7 @@ fn render_path_bar(
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             this.active_pane = pane_id;
             let buf = this.pane_state(pane_id).tab().uri.display_path();
-            this.input_mode = InputMode::PathEdit { buffer: buf };
+            this.input_mode = InputMode::path_edit(buf);
             cx.notify();
         }));
 

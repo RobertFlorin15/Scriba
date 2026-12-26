@@ -13,7 +13,7 @@ use crate::icons::{
     ICON_CLOSE_SM_SVG, ICON_EXTERNAL_LINK_SVG, ICON_GDRIVE_SVG, ICON_GITHUB_SVG,
     render_entry_icon, render_mono_svg,
 };
-use crate::state::{InputMode, PaneId};
+use crate::state::{InputMode, PaneId, TextEditState};
 use crate::theme::Theme;
 use crate::views::workspace_view::{CloneScope, GDriveLoginField, WorkspaceView};
 
@@ -533,38 +533,143 @@ pub fn render_auth_modal(
     )
 }
 
+/// Renders a single-line editable text line with sliding window, selection highlight, and caret.
+pub fn render_text_edit_line(
+    edit: &TextEditState,
+    max_chars: usize,
+    caret_h: f32,
+    t: Theme,
+) -> AnyElement {
+    let char_bounds: Vec<usize> = edit
+        .text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(edit.text.len()))
+        .collect();
+    let total_chars = char_bounds.len() - 1;
+    let byte_to_char = |b: usize| -> usize {
+        char_bounds
+            .binary_search(&b.min(edit.text.len()))
+            .unwrap_or_else(|i| i.min(total_chars))
+    };
+
+    let cursor_ch = byte_to_char(edit.cursor);
+    let max_chars = max_chars.max(4);
+    let (start_ch, end_ch) = if total_chars <= max_chars {
+        (0, total_chars)
+    } else {
+        let mut s = cursor_ch.saturating_sub(max_chars / 2);
+        if s + max_chars > total_chars {
+            s = total_chars - max_chars;
+        }
+        (s, s + max_chars)
+    };
+
+    let (lo_b, hi_b) = edit.selection_range().unwrap_or((edit.cursor, edit.cursor));
+    let lo_ch = byte_to_char(lo_b).clamp(start_ch, end_ch);
+    let hi_ch = byte_to_char(hi_b).clamp(start_ch, end_ch);
+    let cursor_clamped = cursor_ch.clamp(start_ch, end_ch);
+
+    let vis_before = &edit.text[char_bounds[start_ch]..char_bounds[lo_ch]];
+    let vis_selected = &edit.text[char_bounds[lo_ch]..char_bounds[hi_ch]];
+    let vis_after = &edit.text[char_bounds[hi_ch]..char_bounds[end_ch]];
+
+    let sel_bg = gpui::Hsla {
+        a: if t.is_dark { 0.36 } else { 0.28 },
+        ..t.accent
+    };
+    let caret = || {
+        div()
+            .w(px(1.5))
+            .h(px(caret_h))
+            .bg(t.text_primary)
+            .flex_shrink_0()
+    };
+
+    let mut row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .overflow_hidden();
+
+    if !vis_before.is_empty() {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(t.text_primary)
+                .child(vis_before.to_string()),
+        );
+    }
+
+    if edit.selection_range().is_some() {
+        if cursor_clamped == lo_ch {
+            row = row.child(caret());
+        }
+        if !vis_selected.is_empty() {
+            row = row.child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .rounded(px(2.0))
+                    .bg(sel_bg)
+                    .text_color(t.text_primary)
+                    .child(vis_selected.to_string()),
+            );
+        }
+        if cursor_clamped == hi_ch {
+            row = row.child(caret());
+        }
+    } else {
+        row = row.child(caret());
+    }
+
+    if !vis_after.is_empty() {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(t.text_primary)
+                .child(vis_after.to_string()),
+        );
+    }
+
+    row.into_any_element()
+}
+
 /// Renders a clean GNOME-style popup dialog for New Folder, New File, and Rename.
 pub fn render_name_dialog(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
 ) -> Option<AnyElement> {
-    let (title, field_label, confirm_label, buffer, current_name) = match &view.input_mode {
-        InputMode::NewFolder { buffer } => (
+    let (title, field_label, confirm_label, edit, current_name) = match &view.input_mode {
+        InputMode::NewFolder(edit) => (
             "New Folder",
             "Folder Name",
             "Create",
-            buffer.as_str(),
+            edit,
             None,
         ),
-        InputMode::NewFile { buffer } => (
+        InputMode::NewFile(edit) => (
             "New File",
             "File Name",
             "Create",
-            buffer.as_str(),
+            edit,
             None,
         ),
-        InputMode::Rename { target, buffer } => (
+        InputMode::Rename { target, edit } => (
             "Rename",
             "Name",
             "Rename",
-            buffer.as_str(),
+            edit,
             target.file_name(),
         ),
         _ => return None,
     };
 
     let t = view.theme;
-    let trimmed = buffer.trim();
+    let trimmed = edit.text.trim();
     let entries = &view.active_pane_state().tab().model.entries;
     let validation_error: Option<&'static str> = if trimmed.contains('/') {
         Some("Name cannot contain \u{201C}/\u{201D}")
@@ -656,25 +761,9 @@ pub fn render_name_dialog(
                                             .w_full()
                                             .flex()
                                             .items_center()
+                                            .text_sm()
                                             .overflow_hidden()
-                                            .when(!buffer.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .text_color(t.text_primary)
-                                                        .child(buffer.to_string()),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .w(px(1.5))
-                                                    .h(px(16.0))
-                                                    .when(!buffer.is_empty(), |el| el.ml(px(1.0)))
-                                                    .bg(t.text_primary)
-                                                    .flex_shrink_0(),
-                                            ),
+                                            .child(render_text_edit_line(edit, 36, 16.0, t)),
                                     ),
                             )
                             .when_some(validation_error, |el, msg| {
@@ -2099,10 +2188,8 @@ pub fn render_context_menu(
                     mono.clone(),
                     cx.listener(move |this, _ev, _w, cx| {
                         this.context_menu = None;
-                        this.input_mode = InputMode::Rename {
-                            target: ren_uri.clone(),
-                            buffer: ren_name.clone(),
-                        };
+                        this.input_mode =
+                            InputMode::rename(ren_uri.clone(), ren_name.clone(), is_dir);
                         cx.notify();
                     }),
                 ));
@@ -2233,9 +2320,7 @@ pub fn render_context_menu(
                 mono.clone(),
                 cx.listener(|this, _ev, _w, cx| {
                     this.context_menu = None;
-                    this.input_mode = InputMode::NewFolder {
-                        buffer: String::new(),
-                    };
+                    this.input_mode = InputMode::new_folder();
                     cx.notify();
                 }),
             ));
@@ -2248,9 +2333,7 @@ pub fn render_context_menu(
                 mono.clone(),
                 cx.listener(|this, _ev, _w, cx| {
                     this.context_menu = None;
-                    this.input_mode = InputMode::NewFile {
-                        buffer: String::new(),
-                    };
+                    this.input_mode = InputMode::new_file();
                     cx.notify();
                 }),
             ));

@@ -56,7 +56,7 @@ use crate::views::ops_ui::{
     ContextMenuState, ContextMenuTarget, PropertiesModalState, render_auth_modal,
     render_clone_modal, render_conflict_modal, render_context_menu, render_gdrive_login_modal,
     render_github_login_modal, render_name_dialog, render_open_with_modal, render_ops_drawer,
-    render_properties_modal, render_toast, toggle_permission_bit,
+    render_properties_modal, render_text_edit_line, render_toast, toggle_permission_bit,
 };
 use crate::views::pane_view::{
     DraggedEntries, compute_marquee_hits, render_pane, validate_internal_drop,
@@ -3865,8 +3865,8 @@ impl WorkspaceView {
         // Validate modal name dialogs before consuming input_mode so Enter on an invalid name
         // keeps the dialog open with its inline error message.
         match &self.input_mode {
-            InputMode::NewFolder { buffer } => {
-                let name = buffer.trim();
+            InputMode::NewFolder(edit) => {
+                let name = edit.text.trim();
                 let duplicate = self
                     .active_pane_state()
                     .tab()
@@ -3879,8 +3879,8 @@ impl WorkspaceView {
                     return;
                 }
             }
-            InputMode::NewFile { buffer } => {
-                let name = buffer.trim();
+            InputMode::NewFile(edit) => {
+                let name = edit.text.trim();
                 let duplicate = self
                     .active_pane_state()
                     .tab()
@@ -3893,8 +3893,8 @@ impl WorkspaceView {
                     return;
                 }
             }
-            InputMode::Rename { target, buffer } => {
-                let name = buffer.trim();
+            InputMode::Rename { target, edit } => {
+                let name = edit.text.trim();
                 let unchanged = target.file_name().as_deref() == Some(name);
                 let duplicate = !unchanged
                     && self
@@ -3917,15 +3917,15 @@ impl WorkspaceView {
         match mode {
             InputMode::None => {}
             InputMode::Filter { .. } => cx.notify(),
-            InputMode::PathEdit { buffer } => match ScribaUri::parse(&buffer) {
+            InputMode::PathEdit(edit) => match ScribaUri::parse(&edit.text) {
                 Ok(uri) => self.navigate_pane(pane_id, uri, true, cx),
                 Err(err) => {
                     self.status_message = Some(format!("Invalid path: {err}"));
                     cx.notify();
                 }
             },
-            InputMode::NewFolder { buffer } => {
-                let name = buffer.trim().to_string();
+            InputMode::NewFolder(edit) => {
+                let name = edit.text.trim().to_string();
                 if name.is_empty() {
                     cx.notify();
                     return;
@@ -3951,8 +3951,8 @@ impl WorkspaceView {
                 })
                 .detach();
             }
-            InputMode::NewFile { buffer } => {
-                let name = buffer.trim().to_string();
+            InputMode::NewFile(edit) => {
+                let name = edit.text.trim().to_string();
                 if name.is_empty() {
                     cx.notify();
                     return;
@@ -3978,8 +3978,8 @@ impl WorkspaceView {
                 })
                 .detach();
             }
-            InputMode::Rename { target, buffer } => {
-                let name = buffer.trim().to_string();
+            InputMode::Rename { target, edit } => {
+                let name = edit.text.trim().to_string();
                 if name.is_empty() {
                     cx.notify();
                     return;
@@ -3995,6 +3995,8 @@ impl WorkspaceView {
                     let _ = this.update(cx, |view, cx| {
                         match res {
                             Ok(()) => {
+                                view.pane_state_mut(pane_id).pending_highlight_uri =
+                                    Some(dest.clone());
                                 view.status_message = Some(format!("Renamed to '{name}'"));
                                 view.refresh_pane(pane_id, cx);
                             }
@@ -4464,22 +4466,97 @@ impl WorkspaceView {
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
 
-        match key {
-            "escape" => {
-                if self.menu_open || self.sort_menu_open {
-                    self.menu_open = false;
-                    self.sort_menu_open = false;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if matches!(self.input_mode, InputMode::Filter { .. }) {
-                    self.update_filter_query(self.active_pane, String::new(), cx);
-                }
-                self.input_mode = InputMode::None;
+        if key == "escape" {
+            if self.menu_open || self.sort_menu_open {
+                self.menu_open = false;
+                self.sort_menu_open = false;
                 cx.notify();
                 cx.stop_propagation();
+                return;
             }
+            if matches!(self.input_mode, InputMode::Filter { .. }) {
+                self.update_filter_query(self.active_pane, String::new(), cx);
+            }
+            self.input_mode = InputMode::None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if let Some(edit) = self.input_mode.text_edit_mut() {
+            match key {
+                "enter" => self.commit_input(cx),
+                "left" => {
+                    edit.move_left(mods.shift, mods.control);
+                    cx.notify();
+                }
+                "right" => {
+                    edit.move_right(mods.shift, mods.control);
+                    cx.notify();
+                }
+                "home" => {
+                    edit.move_home(mods.shift);
+                    cx.notify();
+                }
+                "end" => {
+                    edit.move_end(mods.shift);
+                    cx.notify();
+                }
+                "backspace" => {
+                    edit.backspace(mods.control);
+                    cx.notify();
+                }
+                "delete" => {
+                    edit.delete_forward(mods.control);
+                    cx.notify();
+                }
+                "a" if mods.control => {
+                    edit.select_all();
+                    cx.notify();
+                }
+                "c" if mods.control => {
+                    if let Some(sel) = edit.selected_text().map(str::to_string) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
+                    }
+                }
+                "x" if mods.control => {
+                    if let Some(sel) = edit.cut_selection() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
+                        cx.notify();
+                    }
+                }
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                        if !clean.is_empty()
+                            && let Some(edit) = self.input_mode.text_edit_mut()
+                        {
+                            edit.insert_str(&clean);
+                            cx.notify();
+                        }
+                    }
+                }
+                "u" if mods.control => {
+                    edit.clear();
+                    cx.notify();
+                }
+                "up" | "down" => {}
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                    {
+                        edit.insert_str(ch);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        match key {
             "down" if matches!(self.input_mode, InputMode::Filter { .. }) => {
                 self.move_vertical(1, false, cx);
                 cx.stop_propagation();
@@ -4802,7 +4879,7 @@ impl WorkspaceView {
 
     fn on_focus_path_bar(&mut self, _: &FocusPathBar, _: &mut Window, cx: &mut Context<Self>) {
         let buf = self.active_pane_state().tab().uri.display_path();
-        self.input_mode = InputMode::PathEdit { buffer: buf };
+        self.input_mode = InputMode::path_edit(buf);
         cx.notify();
     }
 
@@ -5035,16 +5112,12 @@ impl WorkspaceView {
     }
 
     fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
-        self.input_mode = InputMode::NewFolder {
-            buffer: String::new(),
-        };
+        self.input_mode = InputMode::new_folder();
         cx.notify();
     }
 
     fn on_new_file(&mut self, _: &NewFile, _: &mut Window, cx: &mut Context<Self>) {
-        self.input_mode = InputMode::NewFile {
-            buffer: String::new(),
-        };
+        self.input_mode = InputMode::new_file();
         cx.notify();
     }
 
@@ -5079,10 +5152,8 @@ impl WorkspaceView {
             .selected_entry()
             .cloned();
         if let Some(entry) = entry {
-            self.input_mode = InputMode::Rename {
-                target: entry.uri,
-                buffer: entry.name,
-            };
+            let is_dir = entry.is_dir_like();
+            self.input_mode = InputMode::rename(entry.uri, entry.name, is_dir);
             cx.notify();
         }
     }
@@ -5636,16 +5707,16 @@ impl WorkspaceView {
         let filtering = matches!(self.input_mode, InputMode::Filter { .. });
         let match_count = tab.model.visible_indices.len();
 
-        let path_pill_content: AnyElement = if let InputMode::PathEdit { buffer } = &self.input_mode
-        {
+        let path_pill_content: AnyElement = if let InputMode::PathEdit(edit) = &self.input_mode {
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
                 .text_xs()
                 .font_family(mono)
-                .text_color(t.text_primary)
-                .child(format!("{buffer}▏"))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(render_text_edit_line(edit, 56, 14.0, t))
                 .into_any_element()
         } else if let InputMode::Filter { buffer } = &self.input_mode {
             div()
@@ -5910,7 +5981,7 @@ impl WorkspaceView {
                             InputMode::PathEdit { .. } | InputMode::Filter { .. }
                         ) {
                             let buf = this.active_pane_state().tab().uri.display_path();
-                            this.input_mode = InputMode::PathEdit { buffer: buf };
+                            this.input_mode = InputMode::path_edit(buf);
                             cx.notify();
                         }
                     }))
