@@ -820,12 +820,26 @@ impl WorkspaceView {
         state.search_gen = state.search_gen.wrapping_add(1);
         let gen_id = state.search_gen;
         let query = state.query.clone();
-        let entries = self.active_pane_state().tab().model.entries.clone();
+        let tab = self.active_pane_state().tab();
+        let entries = tab.model.entries.clone();
+        let show_hidden = tab.model.filter.show_hidden;
         let bg = cx.background_executor().clone();
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let matches = bg
-                .spawn(async move { rank_entries(&entries, &query, 50) })
+                .spawn(async move {
+                    let include_hidden = show_hidden || query.trim().starts_with('.');
+                    if include_hidden {
+                        rank_entries(&entries, &query, 50)
+                    } else {
+                        let visible: Vec<VfsEntry> = entries
+                            .iter()
+                            .filter(|e| !e.is_hidden)
+                            .cloned()
+                            .collect();
+                        rank_entries(&visible, &query, 50)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(st) = &mut view.fuzzy_finder
@@ -843,7 +857,18 @@ impl WorkspaceView {
     pub fn accept_fuzzy_match(&mut self, uri: ScribaUri, is_dir: bool, cx: &mut Context<Self>) {
         self.fuzzy_finder = None;
         let pane = self.active_pane;
-        if is_dir {
+        let found = {
+            let model = &self.pane_state(pane).tab().model;
+            model
+                .entries
+                .iter()
+                .chain(model.search_entries.iter())
+                .find(|e| e.uri == uri)
+                .cloned()
+        };
+        if let Some(entry) = found {
+            self.open_entry(pane, entry, cx);
+        } else if is_dir {
             self.navigate_pane(pane, uri, true, cx);
         } else {
             self.pane_state_mut(pane).tab_mut().model.select_uri(&uri);
@@ -4260,6 +4285,24 @@ impl WorkspaceView {
                         self.update_fuzzy_results(cx);
                     }
                 }
+                "u" if mods.control => {
+                    if let Some(st) = &mut self.fuzzy_finder {
+                        st.query.clear();
+                        self.update_fuzzy_results(cx);
+                    }
+                }
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean: String =
+                            text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                        if !clean.is_empty()
+                            && let Some(st) = &mut self.fuzzy_finder
+                        {
+                            st.query.push_str(&clean);
+                            self.update_fuzzy_results(cx);
+                        }
+                    }
+                }
                 _ if !mods.control && !mods.alt && !mods.platform => {
                     if let Some(ch) = &ev.keystroke.key_char
                         && !ch.is_empty()
@@ -4613,6 +4656,21 @@ impl WorkspaceView {
                 }
                 cx.stop_propagation();
             }
+            "v" if mods.control && matches!(self.input_mode, InputMode::Filter { .. }) => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let clean: String =
+                        text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    if !clean.is_empty()
+                        && let InputMode::Filter { buffer } = &mut self.input_mode
+                    {
+                        buffer.push_str(&clean);
+                        let q = buffer.clone();
+                        self.update_filter_query(self.active_pane, q, cx);
+                        cx.notify();
+                    }
+                }
+                cx.stop_propagation();
+            }
             _ => {
                 if !mods.control
                     && !mods.alt
@@ -4853,11 +4911,15 @@ impl WorkspaceView {
     fn on_open_fuzzy_finder(
         &mut self,
         _: &OpenFuzzyFinder,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.focus(&self.focus_handle, cx);
         self.menu_open = false;
         self.sort_menu_open = false;
+        self.github_account_menu_open = false;
+        self.context_menu = None;
+        self.input_mode = InputMode::None;
         self.command_palette = None;
         self.fuzzy_finder = Some(FuzzyFinderState::default());
         self.update_fuzzy_results(cx);
@@ -4980,10 +5042,53 @@ impl WorkspaceView {
         self.refresh_pane(self.active_pane, cx);
     }
 
-    fn on_start_filter(&mut self, _: &StartFilter, _: &mut Window, cx: &mut Context<Self>) {
-        let cur = self.active_pane_state().tab().model.filter.query.clone();
+    pub fn toggle_live_search(
+        &mut self,
+        toggle_off_if_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let blocking_modal = self.auth_modal.is_some()
+            || self.open_with_modal.is_some()
+            || self.active_conflict.is_some()
+            || self.properties_modal.is_some()
+            || self.github_login_modal.is_some()
+            || self.github_clone_modal.is_some()
+            || self.gdrive_login_modal.is_some()
+            || matches!(
+                self.input_mode,
+                InputMode::NewFolder(_) | InputMode::NewFile(_) | InputMode::Rename { .. }
+            );
+        if blocking_modal {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        self.menu_open = false;
+        self.sort_menu_open = false;
+        self.github_account_menu_open = false;
+        self.context_menu = None;
+        self.fuzzy_finder = None;
+        self.command_palette = None;
+
+        if matches!(self.input_mode, InputMode::Filter { .. }) {
+            if toggle_off_if_active {
+                self.input_mode = InputMode::None;
+                self.update_filter_query(self.active_pane, String::new(), cx);
+            }
+            return;
+        }
+
+        let pane_id = self.active_pane;
+        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
+            self.pane_state_mut(pane_id).tab_mut().view_mode = ViewMode::Grid;
+        }
+        let cur = self.pane_state(pane_id).tab().model.filter.query.clone();
         self.input_mode = InputMode::Filter { buffer: cur };
         cx.notify();
+    }
+
+    fn on_start_filter(&mut self, _: &StartFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_live_search(false, window, cx);
     }
 
     fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
@@ -5732,8 +5837,16 @@ impl WorkspaceView {
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .text_color(t.text_primary)
-                        .child(format!("{buffer}▏")),
+                        .text_color(if buffer.is_empty() {
+                            t.text_muted
+                        } else {
+                            t.text_primary
+                        })
+                        .child(if buffer.is_empty() {
+                            "▏Search files and folders…".to_string()
+                        } else {
+                            format!("{buffer}▏")
+                        }),
                 )
                 .child(
                     div()
@@ -5836,11 +5949,11 @@ impl WorkspaceView {
                     "hdr-search",
                     ICON_SEARCH_SVG,
                     15.0,
-                    false,
+                    filtering,
                     true,
                     t,
                     cx.listener(|this, _ev, w, cx| {
-                        this.on_open_fuzzy_finder(&OpenFuzzyFinder, w, cx);
+                        this.toggle_live_search(true, w, cx);
                     }),
                 ))
                 .child(
@@ -5925,6 +6038,17 @@ impl WorkspaceView {
                                 this.github_account_menu_open = false;
                                 this.menu_open = !this.menu_open;
                                 cx.notify();
+                            }),
+                        ))
+                        .child(header_icon_btn(
+                            "hdr-search-collapsed",
+                            ICON_SEARCH_SVG,
+                            15.0,
+                            filtering,
+                            true,
+                            t,
+                            cx.listener(|this, _ev, w, cx| {
+                                this.toggle_live_search(true, w, cx);
                             }),
                         ))
                     })
@@ -7634,7 +7758,6 @@ impl Render for WorkspaceView {
                     .on_action(cx.listener(Self::on_open_with_modal))
                     .on_action(cx.listener(Self::on_open_properties))
                     .on_action(cx.listener(Self::on_go_parent))
-                    .on_action(cx.listener(Self::on_start_filter))
                     .on_action(cx.listener(Self::on_focus_next_pane))
                     .on_action(cx.listener(Self::on_copy_selected))
                     .on_action(cx.listener(Self::on_cut_selected))
@@ -7692,6 +7815,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(Self::on_toggle_git_panel))
             .on_action(cx.listener(Self::on_open_fuzzy_finder))
             .on_action(cx.listener(Self::on_open_command_palette))
+            .on_action(cx.listener(Self::on_start_filter))
             .on_action(cx.listener(Self::on_focus_path_bar))
             .on_action(cx.listener(Self::on_new_window))
             .on_action(cx.listener(Self::on_new_tab))
