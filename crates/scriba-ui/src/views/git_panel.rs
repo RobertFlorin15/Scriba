@@ -40,6 +40,10 @@ pub struct GitPanelState {
     pub branches: Vec<GitBranchInfo>,
     pub branches_loading: bool,
     pub branch_query: String,
+    pub branch_selected: usize,
+    pub diff_gen: u64,
+    pub history_gen: u64,
+    pub branches_gen: u64,
 }
 
 impl Default for GitPanelState {
@@ -60,8 +64,47 @@ impl Default for GitPanelState {
             branches: Vec::new(),
             branches_loading: false,
             branch_query: String::new(),
+            branch_selected: 0,
+            diff_gen: 0,
+            history_gen: 0,
+            branches_gen: 0,
         }
     }
+}
+
+/// Ordered selectable entries shown inside the Git branch picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BranchPickerItem {
+    Branch(String),
+    Create(String),
+}
+
+/// Computes the canonical branch picker order: local branches, remote branches, then create action.
+pub(crate) fn branch_picker_items(
+    branches: &[GitBranchInfo],
+    raw_query: &str,
+) -> Vec<BranchPickerItem> {
+    let raw_query = raw_query.trim();
+    let needle = raw_query.to_lowercase();
+    let exact_match = !raw_query.is_empty() && branches.iter().any(|b| b.name == raw_query);
+    let can_create =
+        !raw_query.is_empty() && !raw_query.contains(char::is_whitespace) && !exact_match;
+
+    let matching: Vec<&GitBranchInfo> = branches
+        .iter()
+        .filter(|b| needle.is_empty() || b.name.to_lowercase().contains(&needle))
+        .collect();
+    let mut items = Vec::with_capacity(matching.len() + usize::from(can_create));
+    for b in matching.iter().filter(|b| !b.is_remote) {
+        items.push(BranchPickerItem::Branch(b.name.clone()));
+    }
+    for b in matching.iter().filter(|b| b.is_remote) {
+        items.push(BranchPickerItem::Branch(b.name.clone()));
+    }
+    if can_create {
+        items.push(BranchPickerItem::Create(raw_query.to_string()));
+    }
+    items
 }
 
 struct SimpleTooltip {
@@ -264,6 +307,9 @@ pub fn render_git_panel(
                         this.git_panel.editing_commit = false;
                         this.git_panel.branch_picker_open = false;
                         this.git_panel.branch_query.clear();
+                        this.git_panel.branch_selected = 0;
+                        this.git_panel.diff_loading = false;
+                        this.git_panel.diff_gen = this.git_panel.diff_gen.wrapping_add(1);
                         cx.notify();
                     }),
                 )),
@@ -321,8 +367,11 @@ pub fn render_git_panel(
                 this.git_panel.active_tab = GitPanelTab::Changes;
                 this.git_panel.selected_commit = None;
                 this.git_panel.diff = None;
+                this.git_panel.diff_loading = false;
+                this.git_panel.diff_gen = this.git_panel.diff_gen.wrapping_add(1);
                 this.git_panel.branch_picker_open = false;
                 this.git_panel.branch_query.clear();
+                this.git_panel.branch_selected = 0;
                 cx.notify();
             }),
         ))
@@ -336,8 +385,11 @@ pub fn render_git_panel(
                 this.git_panel.editing_commit = false;
                 this.git_panel.branch_picker_open = false;
                 this.git_panel.branch_query.clear();
+                this.git_panel.branch_selected = 0;
                 this.git_panel.selected_change = None;
                 this.git_panel.diff = None;
+                this.git_panel.diff_loading = false;
+                this.git_panel.diff_gen = this.git_panel.diff_gen.wrapping_add(1);
                 this.git_load_history(cx);
                 cx.notify();
             }),
@@ -392,6 +444,14 @@ fn render_branch_picker(
         .collect();
     let local: Vec<&GitBranchInfo> = matching.iter().copied().filter(|b| !b.is_remote).collect();
     let remote: Vec<&GitBranchInfo> = matching.iter().copied().filter(|b| b.is_remote).collect();
+    let local_len = local.len();
+    let remote_len = remote.len();
+    let total_items = local_len + remote_len + usize::from(can_create);
+    let selected_ix = if total_items == 0 {
+        None
+    } else {
+        Some(panel.branch_selected.min(total_items - 1))
+    };
     let busy = panel.busy_action.is_some();
 
     let mut list = div()
@@ -424,6 +484,7 @@ fn render_branch_picker(
         for (ix, b) in local.into_iter().enumerate() {
             let name = b.name.clone();
             let is_cur = b.is_current || b.name == current_branch;
+            let is_hl = selected_ix == Some(ix);
             list = list.child(
                 div()
                     .id(SharedString::from(format!("git-branch-local-{ix}")))
@@ -435,12 +496,19 @@ fn render_branch_picker(
                     .justify_between()
                     .gap_2()
                     .text_xs()
-                    .when(is_cur, |el| el.bg(t.bg_selected))
+                    .when(is_hl || is_cur, |el| el.bg(t.bg_selected))
                     .when(!busy, |el| {
                         el.cursor_pointer()
-                            .when(!is_cur, |el| el.hover(|s| s.bg(t.bg_hover)))
+                            .when(!is_hl && !is_cur, |el| el.hover(|s| s.bg(t.bg_hover)))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.git_checkout_branch(name.clone(), cx);
+                                if is_cur {
+                                    this.git_panel.branch_picker_open = false;
+                                    this.git_panel.branch_query.clear();
+                                    this.git_panel.branch_selected = 0;
+                                    cx.notify();
+                                } else {
+                                    this.git_checkout_branch(name.clone(), cx);
+                                }
                             }))
                     })
                     .child(
@@ -496,6 +564,7 @@ fn render_branch_picker(
             );
             for (ix, b) in remote.into_iter().enumerate() {
                 let name = b.name.clone();
+                let is_hl = selected_ix == Some(local_len + ix);
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("git-branch-remote-{ix}")))
@@ -507,9 +576,10 @@ fn render_branch_picker(
                         .justify_between()
                         .gap_2()
                         .text_xs()
+                        .when(is_hl, |el| el.bg(t.bg_selected))
                         .when(!busy, |el| {
                             el.cursor_pointer()
-                                .hover(|s| s.bg(t.bg_hover))
+                                .when(!is_hl, |el| el.hover(|s| s.bg(t.bg_hover)))
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.git_checkout_branch(name.clone(), cx);
                                 }))
@@ -534,6 +604,7 @@ fn render_branch_picker(
         }
     }
 
+    let create_selected = can_create && selected_ix == Some(local_len + remote_len);
     let create_name = raw_query.clone();
     div()
         .w_full()
@@ -581,6 +652,7 @@ fn render_branch_picker(
                     .child(div().w(px(1.5)).h(px(13.0)).ml_0p5().bg(t.accent))
                 }),
         )
+        .child(list)
         .when(can_create, |el| {
             el.child(
                 div()
@@ -593,9 +665,10 @@ fn render_branch_picker(
                     .gap_1p5()
                     .text_xs()
                     .text_color(t.accent)
+                    .when(create_selected, |el| el.bg(t.bg_selected))
                     .when(!busy, |el| {
                         el.cursor_pointer()
-                            .hover(|s| s.bg(t.bg_hover))
+                            .when(!create_selected, |el| el.hover(|s| s.bg(t.bg_hover)))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.git_create_branch(create_name.clone(), cx);
                             }))
@@ -609,7 +682,6 @@ fn render_branch_picker(
                     ),
             )
         })
-        .child(list)
         .into_any_element()
 }
 
@@ -625,6 +697,7 @@ fn render_changes_tab(
     let staged: Vec<&GitFileChange> = changes.iter().filter(|c| c.staged.is_some()).collect();
     let unstaged: Vec<&GitFileChange> = changes.iter().filter(|c| c.unstaged.is_some()).collect();
 
+    let busy = panel.busy_action.is_some();
     let mut list_content = div().flex().flex_col().gap_1().py_1p5();
     if changes.is_empty() {
         list_content = list_content.child(
@@ -643,6 +716,7 @@ fn render_changes_tab(
                 "git-unstage-all",
                 format!("STAGED ({})", staged.len()),
                 "Unstage All",
+                !busy,
                 t,
                 cx.listener(|this, _ev, _w, cx| this.git_unstage_all(cx)),
             ));
@@ -662,6 +736,7 @@ fn render_changes_tab(
                     "−",
                     "Unstage file",
                     is_sel,
+                    !busy,
                     mono.clone(),
                     t,
                     cx.listener(move |this, _ev, _w, cx| {
@@ -679,6 +754,7 @@ fn render_changes_tab(
                 "git-stage-all",
                 format!("CHANGES ({})", unstaged.len()),
                 "Stage All",
+                !busy,
                 t,
                 cx.listener(|this, _ev, _w, cx| this.git_stage_all(cx)),
             ));
@@ -699,6 +775,7 @@ fn render_changes_tab(
                     "+",
                     "Stage file",
                     is_sel,
+                    !busy,
                     mono.clone(),
                     t,
                     cx.listener(move |this, _ev, _w, cx| {
@@ -744,6 +821,9 @@ fn render_changes_tab(
                 .overflow_hidden()
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.input_mode = crate::state::InputMode::None;
+                    this.git_panel.branch_picker_open = false;
+                    this.git_panel.branch_query.clear();
+                    this.git_panel.branch_selected = 0;
                     this.git_panel.editing_commit = true;
                     cx.notify();
                 }))
@@ -752,10 +832,16 @@ fn render_changes_tab(
                         div()
                             .flex()
                             .items_center()
-                            .child(div().text_color(t.text_muted).child("Commit message…"))
+                            .child(
+                                div()
+                                    .text_color(t.text_muted)
+                                    .child("Commit message… (Ctrl+Enter)"),
+                            )
                             .child(div().text_color(t.text_primary).child("▏"))
                     } else {
-                        div().text_color(t.text_muted).child("Commit message…")
+                        div()
+                            .text_color(t.text_muted)
+                            .child("Commit message… (Ctrl+Enter)")
                     }
                 } else {
                     div()
@@ -1007,7 +1093,13 @@ fn render_diff_section(
                 .child("No textual diff")
                 .into_any_element()
         } else {
-            let mut col = div().flex().flex_col().py_1().font_family(mono).text_size(px(10.5));
+            let mut col = div()
+                .min_w_full()
+                .flex()
+                .flex_col()
+                .py_1()
+                .font_family(mono)
+                .text_size(px(10.5));
             for line in &diff.lines {
                 let (bg, fg) = match line.kind {
                     GitDiffLineKind::Added => (Some(added_bg), t.accent_exec),
@@ -1018,11 +1110,11 @@ fn render_diff_section(
                 };
                 col = col.child(
                     div()
-                        .w_full()
+                        .min_w_full()
                         .px_2()
                         .when_some(bg, |el, c| el.bg(c))
                         .text_color(fg)
-                        .truncate()
+                        .whitespace_nowrap()
                         .child(line.text.clone()),
                 );
             }
@@ -1081,6 +1173,8 @@ fn render_diff_section(
                         t,
                         cx.listener(|this, _ev, _w, cx| {
                             this.git_panel.diff = None;
+                            this.git_panel.diff_loading = false;
+                            this.git_panel.diff_gen = this.git_panel.diff_gen.wrapping_add(1);
                             this.git_panel.selected_change = None;
                             this.git_panel.selected_commit = None;
                             cx.notify();
@@ -1093,7 +1187,7 @@ fn render_diff_section(
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .child(lines_el),
             )
             .into_any_element(),
@@ -1104,6 +1198,7 @@ fn section_header(
     btn_id: &'static str,
     label: String,
     action_label: &'static str,
+    enabled: bool,
     t: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
@@ -1124,10 +1219,13 @@ fn section_header(
                 .px_1p5()
                 .py_0p5()
                 .rounded(px(4.0))
-                .cursor_pointer()
                 .text_color(t.text_secondary)
-                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                .on_click(on_click)
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                        .on_click(on_click)
+                })
+                .when(!enabled, |el| el.opacity(0.4))
                 .child(action_label),
         )
 }
@@ -1141,6 +1239,7 @@ fn change_row(
     action_glyph: &'static str,
     action_tooltip: &'static str,
     selected: bool,
+    action_enabled: bool,
     mono: SharedString,
     t: Theme,
     on_select: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
@@ -1199,12 +1298,16 @@ fn change_row(
                 .items_center()
                 .justify_center()
                 .text_color(t.text_secondary)
-                .hover(|s| s.bg(t.bg_badge).text_color(t.text_primary))
                 .tooltip(simple_tooltip(action_tooltip, t))
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                     cx.stop_propagation();
                 })
-                .on_click(on_action)
+                .when(action_enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(t.bg_badge).text_color(t.text_primary))
+                        .on_click(on_action)
+                })
+                .when(!action_enabled, |el| el.opacity(0.4))
                 .child(action_glyph),
         )
 }

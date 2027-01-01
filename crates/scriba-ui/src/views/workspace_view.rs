@@ -1448,6 +1448,13 @@ impl WorkspaceView {
             self.git_panel.editing_commit = false;
             self.git_panel.branch_picker_open = false;
             self.git_panel.branch_query.clear();
+            self.git_panel.branch_selected = 0;
+            self.git_panel.diff_loading = false;
+            self.git_panel.history_loading = false;
+            self.git_panel.branches_loading = false;
+            self.git_panel.diff_gen = self.git_panel.diff_gen.wrapping_add(1);
+            self.git_panel.history_gen = self.git_panel.history_gen.wrapping_add(1);
+            self.git_panel.branches_gen = self.git_panel.branches_gen.wrapping_add(1);
             return;
         };
         let git = self.services.git.clone();
@@ -1465,13 +1472,20 @@ impl WorkspaceView {
                 view.git_snapshot = snap;
                 if changed_root {
                     view.git_panel.history.clear();
+                    view.git_panel.history_loading = false;
+                    view.git_panel.history_gen = view.git_panel.history_gen.wrapping_add(1);
                     view.git_panel.branches.clear();
+                    view.git_panel.branches_loading = false;
+                    view.git_panel.branches_gen = view.git_panel.branches_gen.wrapping_add(1);
                     view.git_panel.editing_commit = false;
                     view.git_panel.branch_picker_open = false;
                     view.git_panel.branch_query.clear();
+                    view.git_panel.branch_selected = 0;
                     view.git_panel.selected_change = None;
                     view.git_panel.selected_commit = None;
                     view.git_panel.diff = None;
+                    view.git_panel.diff_loading = false;
+                    view.git_panel.diff_gen = view.git_panel.diff_gen.wrapping_add(1);
                 }
                 if view.git_snapshot.is_some()
                     && view.git_panel_visible
@@ -1490,11 +1504,21 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        self.git_panel.history_gen = self.git_panel.history_gen.wrapping_add(1);
+        let gen_id = self.git_panel.history_gen;
         self.git_panel.history_loading = true;
         let git = self.services.git.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.history(&root, 200).await;
             let _ = this.update(cx, |view, cx| {
+                if view.git_panel.history_gen != gen_id
+                    || !view
+                        .git_snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.repo_root == root)
+                {
+                    return;
+                }
                 view.git_panel.history_loading = false;
                 match res {
                     Ok(commits) => view.git_panel.history = commits,
@@ -1524,6 +1548,8 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        self.git_panel.diff_gen = self.git_panel.diff_gen.wrapping_add(1);
+        let gen_id = self.git_panel.diff_gen;
         self.git_panel.selected_change = Some((rel_path.clone(), staged));
         self.git_panel.selected_commit = None;
         self.git_panel.diff_loading = true;
@@ -1533,6 +1559,14 @@ impl WorkspaceView {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.working_diff(&root, &rel_path, staged, untracked).await;
             let _ = this.update(cx, |view, cx| {
+                if view.git_panel.diff_gen != gen_id
+                    || !view
+                        .git_snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.repo_root == root)
+                {
+                    return;
+                }
                 view.git_panel.diff_loading = false;
                 match res {
                     Ok(diff) => view.git_panel.diff = Some(diff),
@@ -1556,6 +1590,8 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        self.git_panel.diff_gen = self.git_panel.diff_gen.wrapping_add(1);
+        let gen_id = self.git_panel.diff_gen;
         self.git_panel.selected_commit = Some(sha.clone());
         self.git_panel.selected_change = None;
         self.git_panel.diff_loading = true;
@@ -1565,6 +1601,14 @@ impl WorkspaceView {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.commit_diff(&root, &sha).await;
             let _ = this.update(cx, |view, cx| {
+                if view.git_panel.diff_gen != gen_id
+                    || !view
+                        .git_snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.repo_root == root)
+                {
+                    return;
+                }
                 view.git_panel.diff_loading = false;
                 match res {
                     Ok(diff) => view.git_panel.diff = Some(diff),
@@ -1588,13 +1632,28 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
         let git = self.services.git.clone();
+        let cleared_rel = rel_path.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.stage(&root, &[rel_path]).await;
             let _ = this.update(cx, |view, cx| {
                 if let Err(err) = res {
                     view.show_toast(format!("Stage failed: {err}"), true, None, Duration::from_secs(4), cx);
                 } else {
+                    if view
+                        .git_panel
+                        .selected_change
+                        .as_ref()
+                        .is_some_and(|(p, staged)| !*staged && p == &cleared_rel)
+                    {
+                        view.git_panel.selected_change = None;
+                        view.git_panel.diff = None;
+                        view.git_panel.diff_loading = false;
+                        view.git_panel.diff_gen = view.git_panel.diff_gen.wrapping_add(1);
+                    }
                     view.refresh_git_state(cx);
                 }
             });
@@ -1606,6 +1665,9 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
         let git = self.services.git.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.stage_all(&root).await;
@@ -1613,6 +1675,10 @@ impl WorkspaceView {
                 if let Err(err) = res {
                     view.show_toast(format!("Stage all failed: {err}"), true, None, Duration::from_secs(4), cx);
                 } else {
+                    view.git_panel.selected_change = None;
+                    view.git_panel.diff = None;
+                    view.git_panel.diff_loading = false;
+                    view.git_panel.diff_gen = view.git_panel.diff_gen.wrapping_add(1);
                     view.refresh_git_state(cx);
                 }
             });
@@ -1624,13 +1690,28 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
         let git = self.services.git.clone();
+        let cleared_rel = rel_path.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.unstage(&root, &[rel_path]).await;
             let _ = this.update(cx, |view, cx| {
                 if let Err(err) = res {
                     view.show_toast(format!("Unstage failed: {err}"), true, None, Duration::from_secs(4), cx);
                 } else {
+                    if view
+                        .git_panel
+                        .selected_change
+                        .as_ref()
+                        .is_some_and(|(p, staged)| *staged && p == &cleared_rel)
+                    {
+                        view.git_panel.selected_change = None;
+                        view.git_panel.diff = None;
+                        view.git_panel.diff_loading = false;
+                        view.git_panel.diff_gen = view.git_panel.diff_gen.wrapping_add(1);
+                    }
                     view.refresh_git_state(cx);
                 }
             });
@@ -1642,6 +1723,9 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        if self.git_panel.busy_action.is_some() {
+            return;
+        }
         let git = self.services.git.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.unstage_all(&root).await;
@@ -1649,6 +1733,10 @@ impl WorkspaceView {
                 if let Err(err) = res {
                     view.show_toast(format!("Unstage all failed: {err}"), true, None, Duration::from_secs(4), cx);
                 } else {
+                    view.git_panel.selected_change = None;
+                    view.git_panel.diff = None;
+                    view.git_panel.diff_loading = false;
+                    view.git_panel.diff_gen = view.git_panel.diff_gen.wrapping_add(1);
                     view.refresh_git_state(cx);
                 }
             });
@@ -1657,11 +1745,25 @@ impl WorkspaceView {
     }
 
     pub fn git_commit(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
+        let Some((root, staged_count)) = self
+            .git_snapshot
+            .as_ref()
+            .map(|s| (s.repo_root.clone(), s.staged_count()))
+        else {
             return;
         };
         let msg = self.git_panel.commit_message.trim().to_string();
         if msg.is_empty() || self.git_panel.busy_action.is_some() {
+            return;
+        }
+        if staged_count == 0 {
+            self.show_toast(
+                "Stage changes before committing",
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
             return;
         }
         self.git_panel.busy_action = Some("commit");
@@ -1756,11 +1858,13 @@ impl WorkspaceView {
         let git_panel_active = self.git_panel_visible && self.git_snapshot.is_some();
         if git_panel_active && self.git_panel.branch_picker_open {
             self.git_panel.branch_query.clear();
+            self.git_panel.branch_selected = 0;
             self.git_panel.editing_commit = false;
             self.input_mode = InputMode::None;
             self.git_load_branches(cx);
         } else {
             self.git_panel.branch_query.clear();
+            self.git_panel.branch_selected = 0;
         }
         cx.notify();
     }
@@ -1769,14 +1873,27 @@ impl WorkspaceView {
         let Some(root) = self.git_snapshot.as_ref().map(|s| s.repo_root.clone()) else {
             return;
         };
+        self.git_panel.branches_gen = self.git_panel.branches_gen.wrapping_add(1);
+        let gen_id = self.git_panel.branches_gen;
         self.git_panel.branches_loading = true;
         let git = self.services.git.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = git.list_branches(&root).await;
             let _ = this.update(cx, |view, cx| {
+                if view.git_panel.branches_gen != gen_id
+                    || !view
+                        .git_snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.repo_root == root)
+                {
+                    return;
+                }
                 view.git_panel.branches_loading = false;
                 match res {
-                    Ok(branches) => view.git_panel.branches = branches,
+                    Ok(branches) => {
+                        view.git_panel.branches = branches;
+                        view.git_panel.branch_selected = 0;
+                    }
                     Err(err) => {
                         view.show_toast(
                             format!("Failed to list branches: {err}"),
@@ -1894,35 +2011,38 @@ impl WorkspaceView {
     }
 
     fn git_confirm_branch_query(&mut self, cx: &mut Context<Self>) {
-        let query = self.git_panel.branch_query.trim().to_string();
-        if query.is_empty() {
+        let items = crate::views::git_panel::branch_picker_items(
+            &self.git_panel.branches,
+            &self.git_panel.branch_query,
+        );
+        let Some(selected) = items
+            .get(self.git_panel.branch_selected.min(items.len().saturating_sub(1)))
+            .cloned()
+        else {
             self.git_panel.branch_picker_open = false;
+            self.git_panel.branch_query.clear();
+            self.git_panel.branch_selected = 0;
             cx.notify();
             return;
-        }
-        if let Some(exact) = self
-            .git_panel
-            .branches
-            .iter()
-            .find(|b| b.name == query)
-            .map(|b| b.name.clone())
-        {
-            self.git_checkout_branch(exact, cx);
-            return;
-        }
-        let needle = query.to_lowercase();
-        if let Some(first) = self
-            .git_panel
-            .branches
-            .iter()
-            .find(|b| b.name.to_lowercase().contains(&needle))
-            .map(|b| b.name.clone())
-        {
-            self.git_checkout_branch(first, cx);
-            return;
-        }
-        if !query.contains(char::is_whitespace) {
-            self.git_create_branch(query, cx);
+        };
+        match selected {
+            crate::views::git_panel::BranchPickerItem::Branch(name) => {
+                if self
+                    .git_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.branch == name)
+                {
+                    self.git_panel.branch_picker_open = false;
+                    self.git_panel.branch_query.clear();
+                    self.git_panel.branch_selected = 0;
+                    cx.notify();
+                } else {
+                    self.git_checkout_branch(name, cx);
+                }
+            }
+            crate::views::git_panel::BranchPickerItem::Create(name) => {
+                self.git_create_branch(name, cx);
+            }
         }
     }
 
@@ -4867,18 +4987,55 @@ impl WorkspaceView {
                 "escape" => {
                     self.git_panel.branch_picker_open = false;
                     self.git_panel.branch_query.clear();
+                    self.git_panel.branch_selected = 0;
                     cx.notify();
                 }
                 "enter" => {
                     self.git_confirm_branch_query(cx);
                 }
+                "up" => {
+                    let count = crate::views::git_panel::branch_picker_items(
+                        &self.git_panel.branches,
+                        &self.git_panel.branch_query,
+                    )
+                    .len();
+                    if count > 0 {
+                        let cur = self.git_panel.branch_selected.min(count - 1);
+                        self.git_panel.branch_selected = cur.saturating_sub(1);
+                        cx.notify();
+                    }
+                }
+                "down" => {
+                    let count = crate::views::git_panel::branch_picker_items(
+                        &self.git_panel.branches,
+                        &self.git_panel.branch_query,
+                    )
+                    .len();
+                    if count > 0 {
+                        let cur = self.git_panel.branch_selected.min(count - 1);
+                        self.git_panel.branch_selected = (cur + 1).min(count - 1);
+                        cx.notify();
+                    }
+                }
                 "backspace" => {
                     self.git_panel.branch_query.pop();
+                    self.git_panel.branch_selected = 0;
                     cx.notify();
                 }
                 "u" if mods.control => {
                     self.git_panel.branch_query.clear();
+                    self.git_panel.branch_selected = 0;
                     cx.notify();
+                }
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean = text.replace(['\r', '\n'], "");
+                        if !clean.is_empty() {
+                            self.git_panel.branch_query.push_str(&clean);
+                            self.git_panel.branch_selected = 0;
+                            cx.notify();
+                        }
+                    }
                 }
                 _ if !mods.control && !mods.alt && !mods.platform => {
                     if let Some(ch) = &ev.keystroke.key_char
@@ -4886,6 +5043,7 @@ impl WorkspaceView {
                         && !ch.chars().all(|c| c.is_control())
                     {
                         self.git_panel.branch_query.push_str(ch);
+                        self.git_panel.branch_selected = 0;
                         cx.notify();
                     }
                 }
@@ -4912,6 +5070,15 @@ impl WorkspaceView {
                 "u" if mods.control => {
                     self.git_panel.commit_message.clear();
                     cx.notify();
+                }
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                        if !clean.is_empty() {
+                            self.git_panel.commit_message.push_str(&clean);
+                            cx.notify();
+                        }
+                    }
                 }
                 _ if !mods.control && !mods.alt && !mods.platform => {
                     if let Some(ch) = &ev.keystroke.key_char
@@ -5337,6 +5504,9 @@ impl WorkspaceView {
             self.git_panel.editing_commit = false;
             self.git_panel.branch_picker_open = false;
             self.git_panel.branch_query.clear();
+            self.git_panel.branch_selected = 0;
+            self.git_panel.diff_loading = false;
+            self.git_panel.diff_gen = self.git_panel.diff_gen.wrapping_add(1);
         }
         cx.notify();
     }
