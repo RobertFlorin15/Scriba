@@ -10,7 +10,7 @@ use crate::gvfs::auth::create_mount_operation;
 
 const STD_ATTRS: &str = "standard::name,standard::display-name,standard::type,standard::size,\
 standard::is-hidden,standard::is-symlink,standard::content-type,standard::icon,\
-standard::symlink-target,time::modified,time::access,time::created,\
+standard::symlink-target,standard::target-uri,time::modified,time::access,time::created,\
 access::can-read,access::can-write,unix::mode";
 
 const FIRST_BATCH: usize = 128;
@@ -302,12 +302,28 @@ async fn stream_read_dir(
 }
 
 fn info_to_entry(file: &gio::File, info: &gio::FileInfo) -> VfsEntry {
-    let name = info.name().to_string_lossy().into_owned();
-    let display_name = Some(info.display_name().to_string());
+    let raw_name = info.name().to_string_lossy().into_owned();
+    let display_name_str = info.display_name().to_string();
+    let display_name = (!display_name_str.is_empty()).then_some(display_name_str.clone());
     let raw_uri = file.uri().to_string();
-    let uri = ScribaUri::parse(&raw_uri).unwrap_or_else(|_| ScribaUri::parse("file:///").unwrap());
-    let is_symlink =
-        info.has_attribute("standard::is-symlink") && info.is_symlink();
+    let is_virtual_listing =
+        raw_uri.starts_with("recent://") || raw_uri.starts_with("network://");
+    let target_uri = info
+        .has_attribute("standard::target-uri")
+        .then(|| info.attribute_string("standard::target-uri"))
+        .flatten()
+        .map(|g| g.to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| ScribaUri::parse(&s).ok());
+    let uri = target_uri
+        .or_else(|| ScribaUri::parse(&raw_uri).ok())
+        .unwrap_or_else(|| ScribaUri::parse("file:///").unwrap());
+    let name = if is_virtual_listing && !display_name_str.is_empty() {
+        display_name_str
+    } else {
+        raw_name.clone()
+    };
+    let is_symlink = info.has_attribute("standard::is-symlink") && info.is_symlink();
 
     let kind = if is_symlink {
         FileKind::Symlink {
@@ -318,13 +334,15 @@ fn info_to_entry(file: &gio::File, info: &gio::FileInfo) -> VfsEntry {
         match info.file_type() {
             gio::FileType::Directory => FileKind::Directory,
             gio::FileType::Regular => FileKind::File,
-            gio::FileType::Mountable => FileKind::MountPoint,
+            gio::FileType::Mountable | gio::FileType::Shortcut => FileKind::MountPoint,
             gio::FileType::Special => FileKind::Other,
             _ => FileKind::Other,
         }
     };
 
-    let modified = Some(info.modification_time());
+    let modified = info
+        .has_attribute("time::modified")
+        .then(|| info.modification_time());
     let accessed = info
         .attribute_uint64("time::access")
         .checked_mul(1)
@@ -336,7 +354,9 @@ fn info_to_entry(file: &gio::File, info: &gio::FileInfo) -> VfsEntry {
         .filter(|&s| s > 0)
         .map(|s| UNIX_EPOCH + Duration::from_secs(s));
 
-    let mode = info.has_attribute("unix::mode").then(|| info.attribute_uint32("unix::mode"));
+    let mode = info
+        .has_attribute("unix::mode")
+        .then(|| info.attribute_uint32("unix::mode"));
     let symlink_target = info
         .has_attribute("standard::symlink-target")
         .then(|| info.symlink_target())
@@ -347,10 +367,15 @@ fn info_to_entry(file: &gio::File, info: &gio::FileInfo) -> VfsEntry {
         .icon()
         .and_then(|ic| IconExt::to_string(&ic))
         .map(|g| g.to_string());
+    let is_readable = if info.has_attribute("access::can-read") {
+        info.boolean("access::can-read")
+    } else {
+        true
+    };
 
     VfsEntry {
         uri,
-        name: name.clone(),
+        name,
         display_name,
         kind,
         size: if kind == FileKind::Directory {
@@ -363,8 +388,8 @@ fn info_to_entry(file: &gio::File, info: &gio::FileInfo) -> VfsEntry {
         created,
         mime_type,
         icon_name,
-        is_hidden: info.is_hidden() || name.starts_with('.'),
-        is_readable: info.boolean("access::can-read"),
+        is_hidden: info.is_hidden() || raw_name.starts_with('.'),
+        is_readable,
         is_writable: info.boolean("access::can-write"),
         unix_mode: mode,
         symlink_target,
