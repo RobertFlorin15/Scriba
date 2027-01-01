@@ -316,6 +316,17 @@ pub fn render_entry_icon(
         return render_folder_svg(16.0, false, color);
     }
 
+    if matches!(entry.kind, FileKind::Symlink { broken: true, .. }) {
+        let size = if is_grid { grid_icon_px * 0.75 } else { 15.0 };
+        return svg()
+            .data(FALLBACK_FILE_SVG)
+            .w(px(size))
+            .h(px(size))
+            .flex_shrink_0()
+            .text_color(t.danger)
+            .into_any_element();
+    }
+
     if let Some(path) = thumb_path {
         if is_grid {
             return div()

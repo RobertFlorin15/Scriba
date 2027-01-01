@@ -54,12 +54,16 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
             } else {
                 node.entry.name.clone()
             };
-            format!(
-                "{}  {}  {}",
+            let mut text = format!(
+                "{}  {}",
                 display_name,
                 format_size(node.entry.size, node.is_dir),
-                format_unix_mode(node.entry.unix_mode)
-            )
+            );
+            if node.entry.unix_mode.is_some() {
+                text.push_str("  ");
+                text.push_str(&format_unix_mode(node.entry.unix_mode));
+            }
+            text
         } else {
             format!("{}%", (tab.graph.zoom * 100.0).round() as i32)
         }
@@ -75,12 +79,16 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
         } else {
             entry.name.clone()
         };
-        format!(
-            "{}  {}  {}",
+        let mut text = format!(
+            "{}  {}",
             display_name,
             format_size(entry.size, entry.is_dir_like()),
-            format_unix_mode(entry.unix_mode)
-        )
+        );
+        if entry.unix_mode.is_some() {
+            text.push_str("  ");
+            text.push_str(&format_unix_mode(entry.unix_mode));
+        }
+        text
     } else {
         tab.uri.scheme().to_string()
     };
@@ -96,6 +104,8 @@ pub fn render_status_bar(view: &WorkspaceView) -> AnyElement {
         .flex()
         .items_center()
         .justify_between()
+        .gap_3()
+        .overflow_hidden()
         .text_xs()
         .child(
             div()

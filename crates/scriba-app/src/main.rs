@@ -9,7 +9,7 @@ use scriba_linux_interop::{
     LinuxDesktopInterop, LinuxVolumeManager, TrashVfsProvider, start_file_manager1_service,
     watch_portal_appearance,
 };
-use scriba_ui::{AppServices, WindowLaunchOptions, keymap, open_workspace_window};
+use scriba_ui::{AppServices, ThemeBroadcaster, WindowLaunchOptions, keymap, open_workspace_window};
 use scriba_vfs::{CompositeVfsRouter, GvfsProvider, LocalFsProvider, OpQueueEngine};
 
 fn main() {
@@ -47,7 +47,7 @@ fn main() {
     let gvfs = Arc::new(GvfsProvider::new());
     let auth_requests = gvfs.subscribe_auth_requests();
     let file_manager_commands = start_file_manager1_service();
-    let theme_events = watch_portal_appearance();
+    let theme_events = ThemeBroadcaster::new(watch_portal_appearance());
 
     let mut router = CompositeVfsRouter::new(Arc::new(LocalFsProvider::new()));
     let github = Arc::new(GitHubProvider::new());

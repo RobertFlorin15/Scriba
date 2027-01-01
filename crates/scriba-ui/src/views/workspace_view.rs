@@ -1,7 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
+
+static NEXT_THUMBNAIL_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_thumbnail_epoch() -> u64 {
+    NEXT_THUMBNAIL_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
 
 use gpui::{
     AnyElement, App, AppContext, AsyncApp, Bounds, BoxShadow, Context, Corners, CursorStyle,
@@ -474,12 +481,9 @@ impl WorkspaceView {
             }
         });
 
-        let mut portal_appearance = options.initial_appearance.unwrap_or_default();
-        while let Ok(initial) = services.theme_events.try_recv() {
-            portal_appearance = initial;
-        }
+        let (latest_appearance, theme_rx) = services.theme_events.subscribe();
+        let portal_appearance = options.initial_appearance.unwrap_or(latest_appearance);
 
-        let theme_rx = services.theme_events.clone();
         let theme_watch_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             while let Ok(appearance) = theme_rx.recv().await {
                 let ok = this.update(cx, |view, cx| {
@@ -534,7 +538,7 @@ impl WorkspaceView {
             thumbnail_cache: HashMap::new(),
             thumbnail_inflight: HashSet::new(),
             thumbnail_missing: HashSet::new(),
-            thumbnail_epoch: 1,
+            thumbnail_epoch: next_thumbnail_epoch(),
             op_progress: BTreeMap::new(),
             active_conflict: None,
             open_with_modal: None,
@@ -1012,6 +1016,7 @@ impl WorkspaceView {
                     self.set_theme(ThemeMode::CarbonDark, cx);
                 }
             }
+            PaletteCommandId::ThemeAuto => self.set_theme(ThemeMode::Auto, cx),
             PaletteCommandId::ThemeCarbonDark => self.set_theme(ThemeMode::CarbonDark, cx),
             PaletteCommandId::ThemeSlateDark => self.set_theme(ThemeMode::SlateDark, cx),
             PaletteCommandId::ThemePureLight => self.set_theme(ThemeMode::PureLight, cx),
@@ -2646,7 +2651,7 @@ impl WorkspaceView {
             self.dismiss_transient_inputs();
             self.input_mode = InputMode::None;
         }
-        self.thumbnail_epoch = self.thumbnail_epoch.wrapping_add(1);
+        self.thumbnail_epoch = next_thumbnail_epoch();
         if dir_changed {
             self.thumbnail_missing.clear();
         }
@@ -3466,6 +3471,9 @@ impl WorkspaceView {
             model.filter.show_hidden = !model.filter.show_hidden;
             model.filter.show_hidden
         };
+        let mut cfg = ScribaConfig::load();
+        cfg.show_hidden = hidden;
+        let _ = cfg.save();
         self.status_message = Some(if hidden {
             "Showing hidden files".into()
         } else {
@@ -5443,6 +5451,9 @@ impl WorkspaceView {
             model.filter.show_hidden = !model.filter.show_hidden;
             model.filter.show_hidden
         };
+        let mut cfg = ScribaConfig::load();
+        cfg.show_hidden = hidden;
+        let _ = cfg.save();
         self.status_message = Some(if hidden {
             "Showing hidden files".into()
         } else {
@@ -5482,11 +5493,17 @@ impl WorkspaceView {
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_visible = !self.sidebar_visible;
+        let mut cfg = ScribaConfig::load();
+        cfg.sidebar_visible = self.sidebar_visible;
+        let _ = cfg.save();
         cx.notify();
     }
 
     fn on_toggle_preview(&mut self, _: &TogglePreview, _: &mut Window, cx: &mut Context<Self>) {
         self.preview_visible = !self.preview_visible;
+        let mut cfg = ScribaConfig::load();
+        cfg.preview_visible = self.preview_visible;
+        let _ = cfg.save();
         if self.preview_visible {
             self.refresh_preview(cx);
         }
@@ -5897,11 +5914,17 @@ impl WorkspaceView {
 
     fn on_set_view_list(&mut self, _: &SetViewList, _: &mut Window, cx: &mut Context<Self>) {
         self.pane_state_mut(self.active_pane).tab_mut().view_mode = ViewMode::List;
+        let mut cfg = ScribaConfig::load();
+        cfg.default_view = ViewMode::List.into();
+        let _ = cfg.save();
         cx.notify();
     }
 
     fn on_set_view_grid(&mut self, _: &SetViewGrid, _: &mut Window, cx: &mut Context<Self>) {
         self.pane_state_mut(self.active_pane).tab_mut().view_mode = ViewMode::Grid;
+        let mut cfg = ScribaConfig::load();
+        cfg.default_view = ViewMode::Grid.into();
+        let _ = cfg.save();
         cx.notify();
     }
 
@@ -5912,6 +5935,9 @@ impl WorkspaceView {
             tab.view_mode = ViewMode::Graph;
             tab.graph.root_uri.as_ref() != Some(&tab.uri) || tab.graph.nodes.is_empty()
         };
+        let mut cfg = ScribaConfig::load();
+        cfg.default_view = ViewMode::Graph.into();
+        let _ = cfg.save();
         if need_scan {
             self.refresh_graph_for_pane(pane_id, cx);
         }
@@ -6449,6 +6475,9 @@ impl WorkspaceView {
                             t,
                             cx.listener(|this, _ev, _w, cx| {
                                 this.sidebar_visible = true;
+                                let mut cfg = ScribaConfig::load();
+                                cfg.sidebar_visible = true;
+                                let _ = cfg.save();
                                 cx.notify();
                             }),
                         ))
@@ -7229,6 +7258,7 @@ impl WorkspaceView {
             )
             .children(
                 [
+                    ("menu-theme-auto", "Auto (System)", ThemeMode::Auto, Theme::for_mode(if t.is_dark { ThemeMode::CarbonDark } else { ThemeMode::PureLight })),
                     ("menu-theme-carbon", "Carbon Dark", ThemeMode::CarbonDark, Theme::carbon_dark()),
                     ("menu-theme-slate", "Slate Dark", ThemeMode::SlateDark, Theme::slate_dark()),
                     ("menu-theme-pure-light", "Pure Light", ThemeMode::PureLight, Theme::pure_light()),
@@ -7236,9 +7266,7 @@ impl WorkspaceView {
                 ]
                 .into_iter()
                 .map(|(id, label, mode, swatch)| {
-                    let is_active = active_theme_mode == mode
-                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::CarbonDark && t.is_dark)
-                        || (active_theme_mode == ThemeMode::Auto && mode == ThemeMode::PureLight && !t.is_dark);
+                    let is_active = active_theme_mode == mode;
                     theme_menu_row(
                         id,
                         label,

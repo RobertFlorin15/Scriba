@@ -40,7 +40,7 @@ fn contrasting_foreground(bg: Hsla) -> Hsla {
         }
     };
     let lum = 0.2126 * linear(rgba.r) + 0.7152 * linear(rgba.g) + 0.0722 * linear(rgba.b);
-    if lum > 0.34 {
+    if lum > 0.1791 {
         rgb(0x0b0f14).into()
     } else {
         rgb(0xffffff).into()

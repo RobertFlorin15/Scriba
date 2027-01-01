@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use scriba_core::{SortDirection, SortField, SortSpec};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,16 @@ impl From<ConfigViewMode> for ViewMode {
             ConfigViewMode::List => Self::List,
             ConfigViewMode::Grid => Self::Grid,
             ConfigViewMode::Graph => Self::Graph,
+        }
+    }
+}
+
+impl From<ViewMode> for ConfigViewMode {
+    fn from(value: ViewMode) -> Self {
+        match value {
+            ViewMode::List => Self::List,
+            ViewMode::Grid => Self::Grid,
+            ViewMode::Graph => Self::Graph,
         }
     }
 }
@@ -149,7 +160,9 @@ impl ScribaConfig {
 
     pub fn config_path() -> PathBuf {
         let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .unwrap_or_else(|| {
                 let home = std::env::var_os("HOME")
                     .map(PathBuf::from)
@@ -161,20 +174,34 @@ impl ScribaConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        toml::from_str(&raw).unwrap_or_default()
+        toml::from_str(&raw).unwrap_or_else(|err| {
+            eprintln!("scriba: failed to parse config {}: {err}", path.display());
+            Self::default()
+        })
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        std::fs::write(path, body)
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("config.toml.tmp.{}.{}", std::process::id(), seq));
+        if let Err(err) = std::fs::write(&tmp, body) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -220,6 +247,9 @@ default_view = "list"
         let g: ScribaConfig = toml::from_str("default_view = \"graph\"\n").unwrap();
         assert_eq!(g.default_view, ConfigViewMode::Graph);
         assert_eq!(ViewMode::from(g.default_view), ViewMode::Graph);
+        assert_eq!(ConfigViewMode::from(ViewMode::List), ConfigViewMode::List);
+        assert_eq!(ConfigViewMode::from(ViewMode::Grid), ConfigViewMode::Grid);
+        assert_eq!(ConfigViewMode::from(ViewMode::Graph), ConfigViewMode::Graph);
 
         // Sort defaults and backward-compatible partial TOML without sort keys.
         assert_eq!(defaults.sort_field, ConfigSortField::Modified);
