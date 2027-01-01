@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -29,7 +29,6 @@ const OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/drive openid email pr
 const KEYRING_SERVICE: &str = "scriba-gdrive";
 const KEYRING_SESSION_ACCOUNT: &str = "default";
 const KEYRING_CLIENT_ACCOUNT: &str = "oauth-client";
-const MULTIPART_BOUNDARY: &str = "scriba_gdrive_boundary_7f9a";
 
 const MAX_COPY_FILES: usize = 120;
 const MAX_COPY_BYTES: u64 = 50 * 1024 * 1024;
@@ -247,7 +246,7 @@ fn sanitize_local_name(raw: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum SessionMode {
     OAuthPkce,
     Goa,
@@ -291,19 +290,62 @@ struct DriveNodeMeta {
     is_dir: bool,
 }
 
+fn generate_multipart_boundary() -> String {
+    let mut b = String::from("scriba_gd_");
+    for byte in random_bytes(12) {
+        b.push_str(&format!("{byte:02x}"));
+    }
+    b
+}
+
+fn invalidate_node_and_descendants(
+    nodes: &mut HashMap<String, DriveNodeMeta>,
+    uri: &ScribaUri,
+) {
+    let key = cache_key(uri);
+    let prefix = format!("{key}/");
+    nodes.retain(|k, _| k != &key && !k.starts_with(&prefix));
+}
+
+fn unique_local_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_string());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for i in 1..10_000 {
+        let alt = dir.join(format!("{stem} ({i}){ext}"));
+        if !alt.exists() {
+            return alt;
+        }
+    }
+    dir.join(format!("{stem}_{}{ext}", generate_multipart_boundary()))
+}
+
 struct GDriveState {
     session: Option<StoredGDriveSession>,
     status: CloudAccountStatus,
     quota: Option<DriveStorageQuota>,
     nodes: HashMap<String, DriveNodeMeta>,
+    client_creds: Option<(String, String)>,
 }
 
 /// Native Google Drive REST API v3 provider supporting `gdrive://`.
 pub struct GoogleDriveProvider {
     agent: ureq::Agent,
+    transfer_agent: ureq::Agent,
     keyring: KeyringStore,
     cache_dir: PathBuf,
     cancel_oauth: Arc<AtomicBool>,
+    refresh_lock: Arc<Mutex<()>>,
     state: Arc<RwLock<GDriveState>>,
 }
 
@@ -324,9 +366,11 @@ fn default_cache_dir() -> PathBuf {
 fn clone_provider(src: &GoogleDriveProvider) -> GoogleDriveProvider {
     GoogleDriveProvider {
         agent: src.agent.clone(),
+        transfer_agent: src.transfer_agent.clone(),
         keyring: src.keyring.clone(),
         cache_dir: src.cache_dir.clone(),
         cancel_oauth: src.cancel_oauth.clone(),
+        refresh_lock: src.refresh_lock.clone(),
         state: src.state.clone(),
     }
 }
@@ -337,16 +381,23 @@ impl GoogleDriveProvider {
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
             .build();
+        let transfer_config = ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(120)))
+            .http_status_as_error(false)
+            .build();
         Self {
             agent: config.into(),
+            transfer_agent: transfer_config.into(),
             keyring: KeyringStore::new(),
             cache_dir: default_cache_dir(),
             cancel_oauth: Arc::new(AtomicBool::new(false)),
+            refresh_lock: Arc::new(Mutex::new(())),
             state: Arc::new(RwLock::new(GDriveState {
                 session: None,
                 status: CloudAccountStatus::SignedOut,
                 quota: None,
                 nodes: HashMap::new(),
+                client_creds: None,
             })),
         }
     }
@@ -359,6 +410,14 @@ impl GoogleDriveProvider {
         }
         let status = status_from_session(session);
         if let Ok(mut st) = self.state.write() {
+            let account_changed = st
+                .session
+                .as_ref()
+                .is_some_and(|prev| prev.email != session.email);
+            if account_changed {
+                st.nodes.clear();
+                st.quota = None;
+            }
             st.session = Some(session.clone());
             st.status = status;
         }
@@ -374,6 +433,9 @@ impl GoogleDriveProvider {
                 .keyring
                 .store_secret(KEYRING_SERVICE, KEYRING_CLIENT_ACCOUNT, &json);
         }
+        if let Ok(mut st) = self.state.write() {
+            st.client_creds = Some((creds.client_id, creds.client_secret));
+        }
     }
 
     fn load_client_creds(&self) -> (String, String) {
@@ -383,17 +445,42 @@ impl GoogleDriveProvider {
             let secret = std::env::var("SCRIBA_GDRIVE_CLIENT_SECRET").unwrap_or_default();
             return (id.trim().to_string(), secret.trim().to_string());
         }
-        if let Some(raw) = self
+        if let Ok(st) = self.state.read()
+            && let Some(cached) = &st.client_creds
+        {
+            return cached.clone();
+        }
+        let loaded = self
             .keyring
             .load_secret(KEYRING_SERVICE, KEYRING_CLIENT_ACCOUNT)
-            && let Ok(creds) = serde_json::from_str::<StoredClientCreds>(&raw)
-        {
-            return (creds.client_id, creds.client_secret);
+            .and_then(|raw| serde_json::from_str::<StoredClientCreds>(&raw).ok())
+            .map(|c| (c.client_id, c.client_secret))
+            .unwrap_or_default();
+        if let Ok(mut st) = self.state.write() {
+            st.client_creds = Some(loaded.clone());
         }
-        (String::new(), String::new())
+        loaded
     }
 
     fn ensure_access_token(&self) -> Result<String, VfsError> {
+        {
+            let session = self
+                .state
+                .read()
+                .ok()
+                .and_then(|s| s.session.clone())
+                .ok_or_else(|| VfsError::PermissionDenied("Sign in to Google Drive first".into()))?;
+            let now = unix_now();
+            if !session.access_token.is_empty() && now + 60 < session.expires_at_epoch {
+                return Ok(session.access_token);
+            }
+        }
+
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .map_err(|_| VfsError::Other("Google Drive auth lock poisoned".into()))?;
+
         let mut session = self
             .state
             .read()
@@ -469,20 +556,55 @@ impl GoogleDriveProvider {
         }
     }
 
-    fn api_get_json(&self, url: &str) -> Result<serde_json::Value, VfsError> {
+    fn with_token_retry<T>(
+        &self,
+        mut f: impl FnMut(&str) -> Result<(u16, T), VfsError>,
+    ) -> Result<(u16, T), VfsError> {
         let token = self.ensure_access_token()?;
-        let resp = self
-            .agent
-            .get(url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("Accept", "application/json")
-            .call()
-            .map_err(|e| VfsError::Io(format!("Google Drive request failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .into_body()
-            .read_to_string()
-            .map_err(|e| VfsError::Io(format!("reading Drive response: {e}")))?;
+        let (status, val) = f(&token)?;
+        if status != 401 {
+            return Ok((status, val));
+        }
+        let can_refresh = {
+            let _guard = self.refresh_lock.lock().ok();
+            if let Ok(mut st) = self.state.write()
+                && let Some(session) = st.session.as_mut()
+            {
+                if session.mode == SessionMode::AccessToken {
+                    false
+                } else {
+                    if session.access_token == token {
+                        session.expires_at_epoch = 0;
+                    }
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if !can_refresh {
+            return Ok((status, val));
+        }
+        let refreshed = self.ensure_access_token()?;
+        f(&refreshed)
+    }
+
+    fn api_get_json(&self, url: &str) -> Result<serde_json::Value, VfsError> {
+        let (status, body) = self.with_token_retry(|token| {
+            let resp = self
+                .agent
+                .get(url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .header("Accept", "application/json")
+                .call()
+                .map_err(|e| VfsError::Io(format!("Google Drive request failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .into_body()
+                .read_to_string()
+                .map_err(|e| VfsError::Io(format!("reading Drive response: {e}")))?;
+            Ok((status, body))
+        })?;
         if status == 401 {
             return Err(VfsError::PermissionDenied(
                 "Google Drive session expired — please sign in again".into(),
@@ -500,18 +622,57 @@ impl GoogleDriveProvider {
         url: &str,
         max_bytes: Option<usize>,
     ) -> Result<(Vec<u8>, Option<String>), VfsError> {
-        let token = self.ensure_access_token()?;
-        let mut req = self
-            .agent
-            .get(url)
-            .header("Authorization", &format!("Bearer {token}"));
-        if let Some(limit) = max_bytes {
-            req = req.header("Range", &format!("bytes=0-{}", limit.saturating_sub(1)));
-        }
-        let resp = req
-            .call()
-            .map_err(|e| VfsError::Io(format!("Google Drive download failed: {e}")))?;
-        let status = resp.status().as_u16();
+        let client = if max_bytes.is_some() {
+            &self.agent
+        } else {
+            &self.transfer_agent
+        };
+        let (status, result) = self.with_token_retry(|token| {
+            let mut req = client
+                .get(url)
+                .header("Authorization", &format!("Bearer {token}"));
+            if let Some(limit) = max_bytes {
+                req = req.header("Range", &format!("bytes=0-{}", limit.saturating_sub(1)));
+            }
+            let resp = req
+                .call()
+                .map_err(|e| VfsError::Io(format!("Google Drive download failed: {e}")))?;
+            let status = resp.status().as_u16();
+            if status == 401 {
+                return Ok((status, (Vec::new(), None, String::new())));
+            }
+            if status == 416 && max_bytes.is_some() {
+                return Ok((status, (Vec::new(), None, String::new())));
+            }
+            if status >= 400 {
+                let body = resp.into_body().read_to_string().unwrap_or_default();
+                return Ok((status, (Vec::new(), None, body)));
+            }
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let mut out = Vec::new();
+            let reader = resp.into_body().into_reader();
+            if let Some(limit) = max_bytes {
+                reader
+                    .take(limit as u64)
+                    .read_to_end(&mut out)
+                    .map_err(|e| VfsError::Io(format!("reading Drive download: {e}")))?;
+            } else {
+                reader
+                    .take(MAX_COPY_BYTES + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|e| VfsError::Io(format!("reading Drive download: {e}")))?;
+                if out.len() as u64 > MAX_COPY_BYTES {
+                    return Err(VfsError::Other(
+                        "File exceeds 50 MB download limit — download in Google Drive web".into(),
+                    ));
+                }
+            }
+            Ok((status, (out, content_type, String::new())))
+        })?;
         if status == 401 {
             return Err(VfsError::PermissionDenied(
                 "Google Drive session expired — please sign in again".into(),
@@ -520,32 +681,9 @@ impl GoogleDriveProvider {
         if status == 416 && max_bytes.is_some() {
             return Ok((Vec::new(), None));
         }
+        let (out, content_type, err_body) = result;
         if status >= 400 {
-            let body = resp.into_body().read_to_string().unwrap_or_default();
-            return Err(VfsError::Other(extract_google_error(&body, status)));
-        }
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        let mut out = Vec::new();
-        let reader = resp.into_body().into_reader();
-        if let Some(limit) = max_bytes {
-            reader
-                .take(limit as u64)
-                .read_to_end(&mut out)
-                .map_err(|e| VfsError::Io(format!("reading Drive download: {e}")))?;
-        } else {
-            reader
-                .take(MAX_COPY_BYTES + 1)
-                .read_to_end(&mut out)
-                .map_err(|e| VfsError::Io(format!("reading Drive download: {e}")))?;
-            if out.len() as u64 > MAX_COPY_BYTES {
-                return Err(VfsError::Other(
-                    "File exceeds 50 MB download limit — download in Google Drive web".into(),
-                ));
-            }
+            return Err(VfsError::Other(extract_google_error(&err_body, status)));
         }
         Ok((out, content_type))
     }
@@ -555,21 +693,28 @@ impl GoogleDriveProvider {
         url: &str,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, VfsError> {
-        let token = self.ensure_access_token()?;
         let body = serde_json::to_string(payload)
             .map_err(|e| VfsError::Other(format!("JSON encode failed: {e}")))?;
-        let resp = self
-            .agent
-            .post(url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("Content-Type", "application/json")
-            .send(body)
-            .map_err(|e| VfsError::Io(format!("Google Drive POST failed: {e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp
-            .into_body()
-            .read_to_string()
-            .map_err(|e| VfsError::Io(format!("reading Drive POST response: {e}")))?;
+        let (status, text) = self.with_token_retry(|token| {
+            let resp = self
+                .agent
+                .post(url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .send(&body)
+                .map_err(|e| VfsError::Io(format!("Google Drive POST failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .into_body()
+                .read_to_string()
+                .map_err(|e| VfsError::Io(format!("reading Drive POST response: {e}")))?;
+            Ok((status, text))
+        })?;
+        if status == 401 {
+            return Err(VfsError::PermissionDenied(
+                "Google Drive session expired — please sign in again".into(),
+            ));
+        }
         if status >= 400 {
             return Err(VfsError::Other(extract_google_error(&text, status)));
         }
@@ -578,35 +723,57 @@ impl GoogleDriveProvider {
     }
 
     fn api_patch_json(&self, url: &str, payload: &serde_json::Value) -> Result<(), VfsError> {
-        let token = self.ensure_access_token()?;
         let body = serde_json::to_string(payload)
             .map_err(|e| VfsError::Other(format!("JSON encode failed: {e}")))?;
-        let resp = self
-            .agent
-            .patch(url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("Content-Type", "application/json")
-            .send(body)
-            .map_err(|e| VfsError::Io(format!("Google Drive PATCH failed: {e}")))?;
-        let status = resp.status().as_u16();
+        let (status, text) = self.with_token_retry(|token| {
+            let resp = self
+                .agent
+                .patch(url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .send(&body)
+                .map_err(|e| VfsError::Io(format!("Google Drive PATCH failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = if status >= 400 {
+                resp.into_body().read_to_string().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Ok((status, text))
+        })?;
+        if status == 401 {
+            return Err(VfsError::PermissionDenied(
+                "Google Drive session expired — please sign in again".into(),
+            ));
+        }
         if status >= 400 {
-            let text = resp.into_body().read_to_string().unwrap_or_default();
             return Err(VfsError::Other(extract_google_error(&text, status)));
         }
         Ok(())
     }
 
     fn api_delete(&self, url: &str) -> Result<(), VfsError> {
-        let token = self.ensure_access_token()?;
-        let resp = self
-            .agent
-            .delete(url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .call()
-            .map_err(|e| VfsError::Io(format!("Google Drive DELETE failed: {e}")))?;
-        let status = resp.status().as_u16();
+        let (status, text) = self.with_token_retry(|token| {
+            let resp = self
+                .agent
+                .delete(url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .call()
+                .map_err(|e| VfsError::Io(format!("Google Drive DELETE failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = if status >= 400 {
+                resp.into_body().read_to_string().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Ok((status, text))
+        })?;
+        if status == 401 {
+            return Err(VfsError::PermissionDenied(
+                "Google Drive session expired — please sign in again".into(),
+            ));
+        }
         if status >= 400 {
-            let text = resp.into_body().read_to_string().unwrap_or_default();
             return Err(VfsError::Other(extract_google_error(&text, status)));
         }
         Ok(())
@@ -827,6 +994,7 @@ impl GoogleDriveProvider {
         };
 
         let mut page_token: Option<String> = None;
+        let mut used_segs: HashSet<String> = HashSet::new();
         loop {
             if tx.is_closed() {
                 return Ok(());
@@ -840,7 +1008,8 @@ impl GoogleDriveProvider {
                 url.push_str(&urlencode(pt));
             }
             let json = self.api_get_json(&url)?;
-            let (entries, cached_nodes) = parse_file_list_json(&json, section, segments);
+            let (entries, cached_nodes) =
+                parse_file_list_json_with_seen(&json, section, segments, &mut used_segs);
             if let Ok(mut st) = self.state.write() {
                 for (k, meta) in cached_nodes {
                     st.nodes.insert(k, meta);
@@ -895,7 +1064,7 @@ impl GoogleDriveProvider {
         };
 
         let (bytes, _) = self.api_get_bytes(&url, None)?;
-        let out_path = dest_dir.join(file_name);
+        let out_path = unique_local_path(dest_dir, &file_name);
         std::fs::write(&out_path, bytes)
             .map_err(|e| VfsError::Io(format!("write cached Drive file failed: {e}")))?;
         Ok(out_path)
@@ -911,45 +1080,78 @@ impl GoogleDriveProvider {
         std::fs::create_dir_all(dest_dir)
             .map_err(|e| VfsError::Io(format!("create folder failed: {e}")))?;
         let q = format!("'{}' in parents and trashed = false", escape_drive_query(folder_id));
-        let url = format!(
-            "{DRIVE_API_BASE}/files?q={}&fields=files(id,name,mimeType,size)&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true",
-            urlencode(&q)
-        );
-        let json = self.api_get_json(&url)?;
-        let Some(files) = json.get("files").and_then(|f| f.as_array()) else {
-            return Ok(());
-        };
-        for item in files {
-            if *files_count >= MAX_COPY_FILES || *bytes_total >= MAX_COPY_BYTES {
-                return Err(VfsError::Other(
-                    "Folder exceeds copy limit (120 files / 50 MB) — download in Google Drive web".into(),
-                ));
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut url = format!(
+                "{DRIVE_API_BASE}/files?q={}&fields=nextPageToken,files(id,name,mimeType,size)&pageSize=200&supportsAllDrives=true&includeItemsFromAllDrives=true",
+                urlencode(&q)
+            );
+            if let Some(ref pt) = page_token {
+                url.push_str("&pageToken=");
+                url.push_str(&urlencode(pt));
             }
-            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("file");
-            let mime = item
-                .get("mimeType")
+            let json = self.api_get_json(&url)?;
+            if let Some(files) = json.get("files").and_then(|f| f.as_array()) {
+                for item in files {
+                    if *files_count >= MAX_COPY_FILES || *bytes_total >= MAX_COPY_BYTES {
+                        return Err(VfsError::Other(
+                            "Folder exceeds copy limit (120 files / 50 MB) — download in Google Drive web".into(),
+                        ));
+                    }
+                    let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("file");
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("application/octet-stream");
+                    let declared_size = item
+                        .get("size")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let meta = DriveNodeMeta {
+                        id: id.to_string(),
+                        mime_type: mime.to_string(),
+                        web_view_link: None,
+                        is_dir: mime == FOLDER_MIME,
+                    };
+                    if meta.is_dir {
+                        self.download_dir_recursive(
+                            id,
+                            &dest_dir.join(sanitize_local_name(name)),
+                            files_count,
+                            bytes_total,
+                        )?;
+                    } else if is_google_apps_non_folder(mime)
+                        && export_spec_for_google_apps(mime, true).is_none()
+                    {
+                        tracing::warn!(
+                            name,
+                            mime,
+                            "skipping non-exportable Google Workspace item during folder copy"
+                        );
+                    } else {
+                        if bytes_total.saturating_add(declared_size) > MAX_COPY_BYTES {
+                            return Err(VfsError::Other(
+                                "Folder exceeds copy limit (120 files / 50 MB) — download in Google Drive web".into(),
+                            ));
+                        }
+                        let p = self.download_node_to_path(&meta, name, dest_dir)?;
+                        *files_count += 1;
+                        *bytes_total = bytes_total
+                            .saturating_add(std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
+                    }
+                }
+            }
+            page_token = json
+                .get("nextPageToken")
                 .and_then(|v| v.as_str())
-                .unwrap_or("application/octet-stream");
-            let meta = DriveNodeMeta {
-                id: id.to_string(),
-                mime_type: mime.to_string(),
-                web_view_link: None,
-                is_dir: mime == FOLDER_MIME,
-            };
-            if meta.is_dir {
-                self.download_dir_recursive(
-                    id,
-                    &dest_dir.join(sanitize_local_name(name)),
-                    files_count,
-                    bytes_total,
-                )?;
-            } else {
-                let p = self.download_node_to_path(&meta, name, dest_dir)?;
-                *files_count += 1;
-                *bytes_total += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if page_token.is_none() {
+                break;
             }
         }
         Ok(())
@@ -970,24 +1172,35 @@ impl GoogleDriveProvider {
             .unwrap_or_else(|| "file".into());
         let data = std::fs::read(path)
             .map_err(|e| VfsError::Io(format!("read upload file failed: {e}")))?;
-        let body = build_multipart_upload_body(&name, parent_id, &data);
-        let token = self.ensure_access_token()?;
+        let (boundary, body) = build_multipart_upload_body(&name, parent_id, &data);
         let url = format!(
             "{DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name&supportsAllDrives=true"
         );
-        let resp = self
-            .agent
-            .post(&url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header(
-                "Content-Type",
-                &format!("multipart/related; boundary={MULTIPART_BOUNDARY}"),
-            )
-            .send(body)
-            .map_err(|e| VfsError::Io(format!("Google Drive upload failed: {e}")))?;
-        let status = resp.status().as_u16();
+        let (status, text) = self.with_token_retry(|token| {
+            let resp = self
+                .transfer_agent
+                .post(&url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .header(
+                    "Content-Type",
+                    &format!("multipart/related; boundary={boundary}"),
+                )
+                .send(&body)
+                .map_err(|e| VfsError::Io(format!("Google Drive upload failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let text = if status >= 400 {
+                resp.into_body().read_to_string().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Ok((status, text))
+        })?;
+        if status == 401 {
+            return Err(VfsError::PermissionDenied(
+                "Google Drive session expired — please sign in again".into(),
+            ));
+        }
         if status >= 400 {
-            let text = resp.into_body().read_to_string().unwrap_or_default();
             return Err(VfsError::Other(extract_google_error(&text, status)));
         }
         Ok(1)
@@ -1332,10 +1545,21 @@ fn parse_about_json(body: &str) -> Result<AboutInfo, VfsError> {
     })
 }
 
+#[cfg(test)]
 fn parse_file_list_json(
     json: &serde_json::Value,
     section: DriveSection,
     parent_segments: &[String],
+) -> (Vec<VfsEntry>, Vec<(String, DriveNodeMeta)>) {
+    let mut seen = HashSet::new();
+    parse_file_list_json_with_seen(json, section, parent_segments, &mut seen)
+}
+
+fn parse_file_list_json_with_seen(
+    json: &serde_json::Value,
+    section: DriveSection,
+    parent_segments: &[String],
+    used_segs: &mut HashSet<String>,
 ) -> (Vec<VfsEntry>, Vec<(String, DriveNodeMeta)>) {
     let mut entries = Vec::new();
     let mut cached = Vec::new();
@@ -1375,8 +1599,22 @@ fn parse_file_list_json(
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned);
 
+        let seg_name = if used_segs.insert(name.clone()) {
+            name.clone()
+        } else {
+            let short_id: String = id.chars().take(6).collect();
+            let mut candidate = format!("{name} ({short_id})");
+            let mut n = 2usize;
+            while !used_segs.insert(candidate.clone()) {
+                candidate = format!("{name} ({short_id}-{n})");
+                n += 1;
+            }
+            candidate
+        };
+        let display_name = (seg_name != name).then(|| name.clone());
+
         let mut segs = parent_segments.to_vec();
-        segs.push(name.clone());
+        segs.push(seg_name);
         let uri = gdrive_uri(section, &segs);
         cached.push((
             cache_key(&uri),
@@ -1390,7 +1628,7 @@ fn parse_file_list_json(
         entries.push(VfsEntry {
             uri,
             name,
-            display_name: None,
+            display_name,
             kind: if is_dir {
                 FileKind::Directory
             } else {
@@ -1414,7 +1652,8 @@ fn parse_file_list_json(
     (entries, cached)
 }
 
-fn build_multipart_upload_body(name: &str, parent_id: &str, data: &[u8]) -> Vec<u8> {
+fn build_multipart_upload_body(name: &str, parent_id: &str, data: &[u8]) -> (String, Vec<u8>) {
+    let boundary = generate_multipart_boundary();
     let meta = serde_json::json!({
         "name": name,
         "parents": [parent_id],
@@ -1423,14 +1662,14 @@ fn build_multipart_upload_body(name: &str, parent_id: &str, data: &[u8]) -> Vec<
     let mut body = Vec::with_capacity(meta_json.len() + data.len() + 256);
     body.extend_from_slice(
         format!(
-            "--{MULTIPART_BOUNDARY}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta_json}\r\n\
-             --{MULTIPART_BOUNDARY}\r\nContent-Type: application/octet-stream\r\n\r\n"
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta_json}\r\n\
+             --{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
         )
         .as_bytes(),
     );
     body.extend_from_slice(data);
-    body.extend_from_slice(format!("\r\n--{MULTIPART_BOUNDARY}--\r\n").as_bytes());
-    body
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (boundary, body)
 }
 
 async fn find_goa_drive_account() -> Option<(String, String)> {
@@ -1543,13 +1782,34 @@ impl GoogleDriveService for GoogleDriveProvider {
                     st.session = Some(session);
                     st.status = status.clone();
                 }
-                if let Ok(tok) = this.ensure_access_token()
-                    && let Ok(about) = this.fetch_about_with_token(&tok)
-                    && let Ok(mut st) = this.state.write()
-                {
-                    st.quota = about.quota;
+                match this.ensure_access_token() {
+                    Ok(tok) => match this.fetch_about_with_token(&tok) {
+                        Ok(about) => {
+                            if let Ok(mut st) = this.state.write() {
+                                st.quota = about.quota;
+                            }
+                            status
+                        }
+                        Err(VfsError::PermissionDenied(_)) => {
+                            if let Ok(mut st) = this.state.write() {
+                                st.session = None;
+                                st.status = CloudAccountStatus::SignedOut;
+                                st.quota = None;
+                            }
+                            CloudAccountStatus::SignedOut
+                        }
+                        Err(_) => status,
+                    },
+                    Err(VfsError::PermissionDenied(_)) => {
+                        if let Ok(mut st) = this.state.write() {
+                            st.session = None;
+                            st.status = CloudAccountStatus::SignedOut;
+                            st.quota = None;
+                        }
+                        CloudAccountStatus::SignedOut
+                    }
+                    Err(_) => status,
                 }
-                status
             })
             .await
         })
@@ -1788,13 +2048,18 @@ impl GoogleDriveService for GoogleDriveProvider {
             smol::unblock(move || {
                 for uri in uris {
                     let meta = this.resolve_node(&uri)?;
+                    if meta.id == "root" {
+                        return Err(VfsError::PermissionDenied(
+                            "Cannot trash Google Drive root folder".into(),
+                        ));
+                    }
                     let url = format!(
                         "{DRIVE_API_BASE}/files/{}?supportsAllDrives=true",
                         urlencode(&meta.id)
                     );
                     this.api_patch_json(&url, &serde_json::json!({ "trashed": true }))?;
                     if let Ok(mut st) = this.state.write() {
-                        st.nodes.remove(&cache_key(&uri));
+                        invalidate_node_and_descendants(&mut st.nodes, &uri);
                     }
                 }
                 Ok(())
@@ -1876,21 +2141,110 @@ impl VfsProvider for GoogleDriveProvider {
         let uri = uri.clone();
         Box::pin(async move {
             smol::unblock(move || {
+                match parse_gdrive_uri(&uri)? {
+                    GDrivePath::Root => {
+                        return Ok(VfsEntry {
+                            uri,
+                            name: "Google Drive".into(),
+                            display_name: Some("Google Drive".into()),
+                            kind: FileKind::Directory,
+                            size: 0,
+                            modified: None,
+                            accessed: None,
+                            created: None,
+                            mime_type: Some(FOLDER_MIME.into()),
+                            icon_name: None,
+                            is_hidden: false,
+                            is_readable: true,
+                            is_writable: false,
+                            unix_mode: None,
+                            symlink_target: None,
+                            trash_orig_path: None,
+                            trash_deleted_at: None,
+                        });
+                    }
+                    GDrivePath::Section { section, segments } if segments.is_empty() => {
+                        return Ok(VfsEntry {
+                            uri,
+                            name: section.display_name().into(),
+                            display_name: None,
+                            kind: FileKind::MountPoint,
+                            size: 0,
+                            modified: None,
+                            accessed: None,
+                            created: None,
+                            mime_type: Some(FOLDER_MIME.into()),
+                            icon_name: None,
+                            is_hidden: false,
+                            is_readable: true,
+                            is_writable: section == DriveSection::MyDrive,
+                            unix_mode: None,
+                            symlink_target: None,
+                            trash_orig_path: None,
+                            trash_deleted_at: None,
+                        });
+                    }
+                    _ => {}
+                }
                 let meta = this.resolve_node(&uri)?;
+                let url = format!(
+                    "{DRIVE_API_BASE}/files/{}?fields=id,name,mimeType,size,modifiedTime,webViewLink&supportsAllDrives=true",
+                    urlencode(&meta.id)
+                );
+                let json = this.api_get_json(&url)?;
+                let name = json
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| uri.file_name())
+                    .unwrap_or_else(|| "Google Drive".into());
+                let mime = json
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&meta.mime_type)
+                    .to_string();
+                let is_dir = mime == FOLDER_MIME;
+                let size = if is_dir {
+                    0
+                } else {
+                    json.get("size")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                let modified = json
+                    .get("modifiedTime")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(std::time::SystemTime::from);
+                let web_view_link = json
+                    .get("webViewLink")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or(meta.web_view_link);
+                this.cache_node(
+                    &uri,
+                    DriveNodeMeta {
+                        id: meta.id,
+                        mime_type: mime.clone(),
+                        web_view_link,
+                        is_dir,
+                    },
+                );
                 Ok(VfsEntry {
-                    name: uri.file_name().unwrap_or_else(|| "Google Drive".into()),
                     uri,
+                    name,
                     display_name: None,
-                    kind: if meta.is_dir {
+                    kind: if is_dir {
                         FileKind::Directory
                     } else {
                         FileKind::File
                     },
-                    size: 0,
-                    modified: None,
+                    size,
+                    modified,
                     accessed: None,
                     created: None,
-                    mime_type: Some(meta.mime_type),
+                    mime_type: Some(mime),
                     icon_name: None,
                     is_hidden: false,
                     is_readable: true,
@@ -1905,18 +2259,76 @@ impl VfsProvider for GoogleDriveProvider {
         })
     }
 
-    fn create_dir(&self, uri: &ScribaUri, _recursive: bool) -> BoxFuture<'_, Result<(), VfsError>> {
+    fn create_dir(&self, uri: &ScribaUri, recursive: bool) -> BoxFuture<'_, Result<(), VfsError>> {
         let this = clone_provider(self);
         let uri = uri.clone();
         Box::pin(async move {
             smol::unblock(move || {
-                let parent = uri
-                    .parent()
-                    .ok_or_else(|| VfsError::InvalidUri("cannot create folder at Drive root".into()))?;
-                let name = uri
-                    .file_name()
-                    .ok_or_else(|| VfsError::InvalidUri("folder name required".into()))?;
-                let parent_meta = this.resolve_node(&parent)?;
+                let GDrivePath::Section { section, segments } = parse_gdrive_uri(&uri)? else {
+                    return Err(VfsError::InvalidUri(
+                        "cannot create folder at Drive root".into(),
+                    ));
+                };
+                if segments.is_empty() {
+                    return Err(VfsError::InvalidUri("folder name required".into()));
+                }
+                let parent_meta = if recursive && section == DriveSection::MyDrive && segments.len() > 1 {
+                    let mut parent_id = "root".to_string();
+                    let mut accum = Vec::with_capacity(segments.len());
+                    for seg in &segments[..segments.len() - 1] {
+                        accum.push(seg.clone());
+                        let step_uri = gdrive_uri(section, &accum);
+                        match this.resolve_node(&step_uri) {
+                            Ok(m) => {
+                                parent_id = m.id;
+                            }
+                            Err(VfsError::NotFound(_)) => {
+                                let payload = serde_json::json!({
+                                    "name": seg,
+                                    "mimeType": FOLDER_MIME,
+                                    "parents": [parent_id],
+                                });
+                                let created = this.api_post_json(
+                                    &format!("{DRIVE_API_BASE}/files?fields=id,webViewLink&supportsAllDrives=true"),
+                                    &payload,
+                                )?;
+                                let id = created
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .ok_or_else(|| {
+                                        VfsError::Other("Drive did not return created folder ID".into())
+                                    })?
+                                    .to_string();
+                                this.cache_node(
+                                    &step_uri,
+                                    DriveNodeMeta {
+                                        id: id.clone(),
+                                        mime_type: FOLDER_MIME.into(),
+                                        web_view_link: created
+                                            .get("webViewLink")
+                                            .and_then(|v| v.as_str())
+                                            .map(ToOwned::to_owned),
+                                        is_dir: true,
+                                    },
+                                );
+                                parent_id = id;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    DriveNodeMeta {
+                        id: parent_id,
+                        mime_type: FOLDER_MIME.into(),
+                        web_view_link: None,
+                        is_dir: true,
+                    }
+                } else {
+                    let parent = uri.parent().ok_or_else(|| {
+                        VfsError::InvalidUri("cannot create folder at Drive root".into())
+                    })?;
+                    this.resolve_node(&parent)?
+                };
+                let name = segments[segments.len() - 1].clone();
                 let payload = serde_json::json!({
                     "name": name,
                     "mimeType": FOLDER_MIME,
@@ -1958,25 +2370,48 @@ impl VfsProvider for GoogleDriveProvider {
                     .file_name()
                     .ok_or_else(|| VfsError::InvalidUri("file name required".into()))?;
                 let parent_meta = this.resolve_node(&parent)?;
-                let body = build_multipart_upload_body(&name, &parent_meta.id, &[]);
-                let token = this.ensure_access_token()?;
+                let (boundary, body) = build_multipart_upload_body(&name, &parent_meta.id, &[]);
                 let url = format!(
-                    "{DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id&supportsAllDrives=true"
+                    "{DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,webViewLink&supportsAllDrives=true"
                 );
-                let resp = this
-                    .agent
-                    .post(&url)
-                    .header("Authorization", &format!("Bearer {token}"))
-                    .header(
-                        "Content-Type",
-                        &format!("multipart/related; boundary={MULTIPART_BOUNDARY}"),
-                    )
-                    .send(body)
-                    .map_err(|e| VfsError::Io(format!("Google Drive create file failed: {e}")))?;
-                let status = resp.status().as_u16();
-                if status >= 400 {
+                let (status, text) = this.with_token_retry(|token| {
+                    let resp = this
+                        .transfer_agent
+                        .post(&url)
+                        .header("Authorization", &format!("Bearer {token}"))
+                        .header(
+                            "Content-Type",
+                            &format!("multipart/related; boundary={boundary}"),
+                        )
+                        .send(&body)
+                        .map_err(|e| VfsError::Io(format!("Google Drive create file failed: {e}")))?;
+                    let status = resp.status().as_u16();
                     let text = resp.into_body().read_to_string().unwrap_or_default();
+                    Ok((status, text))
+                })?;
+                if status == 401 {
+                    return Err(VfsError::PermissionDenied(
+                        "Google Drive session expired — please sign in again".into(),
+                    ));
+                }
+                if status >= 400 {
                     return Err(VfsError::Other(extract_google_error(&text, status)));
+                }
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+                    && let Some(id) = json.get("id").and_then(|v| v.as_str())
+                {
+                    this.cache_node(
+                        &uri,
+                        DriveNodeMeta {
+                            id: id.to_string(),
+                            mime_type: "application/octet-stream".into(),
+                            web_view_link: json
+                                .get("webViewLink")
+                                .and_then(|v| v.as_str())
+                                .map(ToOwned::to_owned),
+                            is_dir: false,
+                        },
+                    );
                 }
                 Ok(())
             })
@@ -1990,7 +2425,17 @@ impl VfsProvider for GoogleDriveProvider {
         let to = to.clone();
         Box::pin(async move {
             smol::unblock(move || {
+                if from.parent() != to.parent() {
+                    return Err(VfsError::Other(
+                        "Moving items across Google Drive folders is not supported yet".into(),
+                    ));
+                }
                 let meta = this.resolve_node(&from)?;
+                if meta.id == "root" {
+                    return Err(VfsError::PermissionDenied(
+                        "Cannot rename Google Drive root folder".into(),
+                    ));
+                }
                 let new_name = to
                     .file_name()
                     .ok_or_else(|| VfsError::InvalidUri("target name required".into()))?;
@@ -2000,7 +2445,7 @@ impl VfsProvider for GoogleDriveProvider {
                 );
                 this.api_patch_json(&url, &serde_json::json!({ "name": new_name }))?;
                 if let Ok(mut st) = this.state.write() {
-                    st.nodes.remove(&cache_key(&from));
+                    invalidate_node_and_descendants(&mut st.nodes, &from);
                     st.nodes.insert(cache_key(&to), meta);
                 }
                 Ok(())
@@ -2015,13 +2460,18 @@ impl VfsProvider for GoogleDriveProvider {
         Box::pin(async move {
             smol::unblock(move || {
                 let meta = this.resolve_node(&uri)?;
+                if meta.id == "root" {
+                    return Err(VfsError::PermissionDenied(
+                        "Cannot delete Google Drive root folder".into(),
+                    ));
+                }
                 let url = format!(
                     "{DRIVE_API_BASE}/files/{}?supportsAllDrives=true",
                     urlencode(&meta.id)
                 );
                 this.api_delete(&url)?;
                 if let Ok(mut st) = this.state.write() {
-                    st.nodes.remove(&cache_key(&uri));
+                    invalidate_node_and_descendants(&mut st.nodes, &uri);
                 }
                 Ok(())
             })
@@ -2182,12 +2632,53 @@ mod tests {
     fn builds_multipart_upload_body_and_escapes_drive_query() {
         assert_eq!(escape_drive_query("Bob's \\file"), "Bob\\'s \\\\file");
 
-        let body = build_multipart_upload_body("hello.txt", "root", b"world");
-        let text = String::from_utf8(body).unwrap();
+        let (boundary_a, body_a) = build_multipart_upload_body("hello.txt", "root", b"world");
+        let (boundary_b, _) = build_multipart_upload_body("hello.txt", "root", b"world");
+        assert_ne!(boundary_a, boundary_b);
+        let text = String::from_utf8(body_a).unwrap();
         assert!(text.contains("\"name\":\"hello.txt\""));
         assert!(text.contains("\"parents\":[\"root\"]"));
         assert!(text.contains("world"));
-        assert!(text.contains(&format!("--{MULTIPART_BOUNDARY}--")));
+        assert!(text.contains(&format!("--{boundary_a}--")));
+    }
+
+    #[test]
+    fn disambiguates_duplicate_siblings_and_invalidates_descendants() {
+        let files_json: serde_json::Value = serde_json::from_str(
+            r#"{
+                "files": [
+                    {"id":"abcdef123","name":"Report.pdf","mimeType":"application/pdf","size":"100"},
+                    {"id":"987654321","name":"Report.pdf","mimeType":"application/pdf","size":"200"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (entries, cached) = parse_file_list_json(&files_json, DriveSection::MyDrive, &[]);
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].uri, entries[1].uri);
+        assert_eq!(cached.len(), 2);
+        assert_eq!(entries[0].display_name, None);
+        assert_eq!(entries[1].display_name.as_deref(), Some("Report.pdf"));
+
+        let mut nodes = HashMap::new();
+        let dir = ScribaUri::parse("gdrive://my-drive/Folder").unwrap();
+        let child = ScribaUri::parse("gdrive://my-drive/Folder/sub/file.txt").unwrap();
+        let sibling = ScribaUri::parse("gdrive://my-drive/Folder2").unwrap();
+        for (u, id) in [(&dir, "d"), (&child, "c"), (&sibling, "s")] {
+            nodes.insert(
+                cache_key(u),
+                DriveNodeMeta {
+                    id: id.into(),
+                    mime_type: FOLDER_MIME.into(),
+                    web_view_link: None,
+                    is_dir: true,
+                },
+            );
+        }
+        invalidate_node_and_descendants(&mut nodes, &dir);
+        assert!(!nodes.contains_key(&cache_key(&dir)));
+        assert!(!nodes.contains_key(&cache_key(&child)));
+        assert!(nodes.contains_key(&cache_key(&sibling)));
     }
 
     #[test]
