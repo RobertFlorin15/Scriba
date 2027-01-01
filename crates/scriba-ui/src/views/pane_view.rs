@@ -467,7 +467,13 @@ pub fn render_pane(
         .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
             let dest = this.pane_state(pane_id).tab().uri.clone();
             if dest != drag.source_dir {
-                this.handle_internal_drop(drag, dest, window.modifiers().control, cx);
+                this.handle_internal_drop(
+                    drag,
+                    dest,
+                    window.modifiers().control,
+                    window.modifiers().shift,
+                    cx,
+                );
             }
         }))
         .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
@@ -736,6 +742,7 @@ fn render_list(
                                     drag,
                                     drop_dir_uri.clone(),
                                     window.modifiers().control,
+                                    window.modifiers().shift,
                                     cx,
                                 );
                             }))
@@ -1000,6 +1007,7 @@ fn render_grid(
                                             drag,
                                             drop_dir_uri.clone(),
                                             window.modifiers().control,
+                                            window.modifiers().shift,
                                             cx,
                                         );
                                     },

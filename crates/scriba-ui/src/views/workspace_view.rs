@@ -182,6 +182,7 @@ pub struct WorkspaceView {
     pub cut_uris: HashSet<ScribaUri>,
     pub thumbnail_cache: HashMap<ScribaUri, PathBuf>,
     pub thumbnail_inflight: HashSet<ScribaUri>,
+    pub thumbnail_missing: HashSet<ScribaUri>,
     pub thumbnail_epoch: u64,
     pub op_progress: BTreeMap<OpId, OpProgress>,
     pub active_conflict: Option<ConflictRequest>,
@@ -330,6 +331,17 @@ impl WorkspaceView {
                                 if let Some(name) = prog.label.strip_prefix("Extract ") {
                                     view.show_toast(
                                         format!("Extracted {name}"),
+                                        false,
+                                        None,
+                                        Duration::from_secs(3),
+                                        cx,
+                                    );
+                                } else if prog.label.starts_with("Copy ")
+                                    || prog.label.starts_with("Move ")
+                                    || prog.label.starts_with("Compress ")
+                                {
+                                    view.show_toast(
+                                        format!("Finished: {}", prog.label),
                                         false,
                                         None,
                                         Duration::from_secs(3),
@@ -521,6 +533,7 @@ impl WorkspaceView {
             cut_uris: HashSet::new(),
             thumbnail_cache: HashMap::new(),
             thumbnail_inflight: HashSet::new(),
+            thumbnail_missing: HashSet::new(),
             thumbnail_epoch: 1,
             op_progress: BTreeMap::new(),
             active_conflict: None,
@@ -655,8 +668,13 @@ impl WorkspaceView {
                         view.navigate_pane(pane, uri, true, cx);
                     }
                     Err(err) => {
-                        view.status_message = Some(format!("Mount failed: {err}"));
-                        cx.notify();
+                        view.show_toast(
+                            format!("Mount failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
                     }
                 }
             });
@@ -664,15 +682,58 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn navigate_away_from_volume(&mut self, mount_uri: &ScribaUri, cx: &mut Context<Self>) {
+        let home = self.user_dirs.home.clone();
+        let mount_path = mount_uri.to_local_path();
+        for pane_id in [PaneId::Left, PaneId::Right] {
+            let tab_uri = self.pane_state(pane_id).tab().uri.clone();
+            let inside = if let (Some(mp), Some(tp)) = (&mount_path, tab_uri.to_local_path()) {
+                tp.starts_with(mp)
+            } else {
+                tab_uri == *mount_uri
+                    || tab_uri
+                        .as_str()
+                        .starts_with(&format!("{}/", mount_uri.as_str().trim_end_matches('/')))
+            };
+            if inside {
+                self.navigate_pane(pane_id, home.clone(), true, cx);
+            }
+        }
+    }
+
     pub fn unmount_volume(&mut self, vol_id: String, cx: &mut Context<Self>) {
+        let mount_uri = self
+            .volumes
+            .iter()
+            .find(|v| v.id == vol_id)
+            .and_then(|v| v.mount_uri.clone());
         let volumes_svc = self.services.volumes.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = volumes_svc.unmount(&vol_id).await;
             let _ = this.update(cx, |view, cx| {
-                view.status_message = match res {
-                    Ok(()) => Some("Unmounted volume".into()),
-                    Err(err) => Some(format!("Unmount failed: {err}")),
-                };
+                match res {
+                    Ok(()) => {
+                        if let Some(ref mu) = mount_uri {
+                            view.navigate_away_from_volume(mu, cx);
+                        }
+                        view.show_toast(
+                            "Unmounted volume",
+                            false,
+                            None,
+                            Duration::from_secs(3),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Unmount failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                }
                 view.refresh_volumes(cx);
                 cx.notify();
             });
@@ -681,14 +742,38 @@ impl WorkspaceView {
     }
 
     pub fn eject_volume(&mut self, vol_id: String, cx: &mut Context<Self>) {
+        let mount_uri = self
+            .volumes
+            .iter()
+            .find(|v| v.id == vol_id)
+            .and_then(|v| v.mount_uri.clone());
         let volumes_svc = self.services.volumes.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = volumes_svc.eject(&vol_id).await;
             let _ = this.update(cx, |view, cx| {
-                view.status_message = match res {
-                    Ok(()) => Some("Safely ejected drive".into()),
-                    Err(err) => Some(format!("Eject failed: {err}")),
-                };
+                match res {
+                    Ok(()) => {
+                        if let Some(ref mu) = mount_uri {
+                            view.navigate_away_from_volume(mu, cx);
+                        }
+                        view.show_toast(
+                            "Safely ejected drive",
+                            false,
+                            None,
+                            Duration::from_secs(3),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Eject failed: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                }
                 view.refresh_volumes(cx);
                 cx.notify();
             });
@@ -1011,6 +1096,7 @@ impl WorkspaceView {
     pub fn ensure_thumbnail(&mut self, entry: &VfsEntry, cx: &mut Context<Self>) {
         if self.thumbnail_inflight.contains(&entry.uri)
             || self.thumbnail_cache.contains_key(&entry.uri)
+            || self.thumbnail_missing.contains(&entry.uri)
         {
             return;
         }
@@ -1030,9 +1116,16 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.thumbnail_inflight.remove(&uri);
-                if let Ok(Some(path)) = res {
-                    view.thumbnail_cache.insert(uri, path);
-                    cx.notify();
+                match res {
+                    Ok(Some(path)) => {
+                        view.thumbnail_cache.insert(uri, path);
+                        cx.notify();
+                    }
+                    Ok(None) | Err(_) => {
+                        if view.thumbnail_epoch == epoch {
+                            view.thumbnail_missing.insert(uri);
+                        }
+                    }
                 }
             });
         })
@@ -2417,6 +2510,9 @@ impl WorkspaceView {
             self.input_mode = InputMode::None;
         }
         self.thumbnail_epoch = self.thumbnail_epoch.wrapping_add(1);
+        if dir_changed {
+            self.thumbnail_missing.clear();
+        }
         let (prev_selected, prev_selected_uris) = {
             let pane = self.pane_state(pane_id);
             let tab = pane.tab();
@@ -2899,8 +2995,50 @@ impl WorkspaceView {
         self.extract_archive_entry(entry, cx);
     }
 
-    pub fn open_with_selected_modal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.on_open_with_modal(&OpenWithModal, w, cx);
+    pub fn active_selected_entries(&self) -> Vec<VfsEntry> {
+        let tab = self.active_pane_state().tab();
+        if tab.view_mode == ViewMode::Graph
+            && let Some(idx) = tab.graph.selected
+            && let Some(node) = tab.graph.nodes.get(idx)
+        {
+            if node.depth == 0 {
+                return Vec::new();
+            }
+            return vec![node.entry.clone()];
+        }
+        let model = &tab.model;
+        let rows: Vec<usize> = if !model.selected_rows.is_empty() {
+            let mut v: Vec<usize> = model.selected_rows.iter().copied().collect();
+            v.sort_unstable();
+            v
+        } else {
+            model.selected_row.into_iter().collect()
+        };
+        rows.into_iter()
+            .filter_map(|r| model.entry_at(r).cloned())
+            .collect()
+    }
+
+    pub fn open_with_selected_modal(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.active_selected_entries().into_iter().next() {
+            self.open_with_uri_modal(entry.uri, cx);
+        }
+    }
+
+    pub fn open_with_uri_modal(&mut self, uri: ScribaUri, cx: &mut Context<Self>) {
+        let interop = self.services.interop.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mime = interop
+                .detect_mime(&uri)
+                .await
+                .unwrap_or_else(|_| "application/octet-stream".into());
+            let apps = interop.apps_for_mime(&mime).await.unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.open_with_modal = Some(OpenWithState { uri, mime, apps });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn copy_selected_entries(&mut self, cx: &mut Context<Self>) {
@@ -2913,88 +3051,47 @@ impl WorkspaceView {
 
     pub fn paste_into_active(&mut self, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let dest = self.pane_state(pane_id).tab().uri.clone();
-        if dest.scheme() == "gdrive" {
-            let interop = self.services.interop.clone();
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let Ok(Some(payload)) = interop.read_file_clipboard().await else {
-                    return;
-                };
-                let sources: Vec<PathBuf> = payload
-                    .uris
-                    .iter()
-                    .filter_map(ScribaUri::to_local_path)
-                    .collect();
-                if sources.is_empty() {
-                    return;
-                }
-                let _ = this.update(cx, |view, cx| {
-                    view.upload_local_paths_to_gdrive(pane_id, sources, dest.clone(), cx);
-                });
-            })
-            .detach();
-            return;
-        }
-        if !dest.is_local_file() {
-            return;
-        }
-        let interop = self.services.interop.clone();
-        let ops = self.services.ops.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let Ok(Some(payload)) = interop.read_file_clipboard().await else {
-                return;
-            };
-            if payload.uris.is_empty() {
-                return;
-            }
-            let op = match payload.action {
-                ClipboardAction::Copy => FileOperation::Copy {
-                    sources: payload.uris,
-                    destination_dir: dest,
-                },
-                ClipboardAction::Cut => FileOperation::Move {
-                    sources: payload.uris,
-                    destination_dir: dest,
-                },
-            };
-            ops.enqueue(op);
-            let _ = this.update(cx, |view, cx| {
-                if payload.action == ClipboardAction::Cut {
-                    view.cut_uris.clear();
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.paste_into_pane(pane_id, cx);
     }
 
-    pub fn trash_selected_entries(&mut self, cx: &mut Context<Self>) {
-        let pane_id = self.active_pane;
-        if self.pane_state(pane_id).tab().uri.scheme() == "gdrive" {
-            let uris = self.pane_state(pane_id).tab().model.selected_uris();
-            if uris.is_empty() {
-                return;
-            }
-            let count = uris.len();
-            self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
-            cx.notify();
-            let gd = self.services.gdrive.clone();
+    pub fn paste_into_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let dest = self.pane_state(pane_id).tab().uri.clone();
+        let scheme = dest.scheme();
+        if scheme == "gdrive" {
+            let interop = self.services.interop.clone();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let res = gd.trash_items(&uris).await;
+                let res = interop.read_file_clipboard().await;
                 let _ = this.update(cx, |view, cx| match res {
-                    Ok(()) => {
+                    Ok(Some(payload)) => {
+                        let sources: Vec<PathBuf> = payload
+                            .uris
+                            .iter()
+                            .filter_map(ScribaUri::to_local_path)
+                            .collect();
+                        if sources.is_empty() {
+                            view.show_toast(
+                                "Clipboard has no local files to upload",
+                                false,
+                                None,
+                                Duration::from_secs(3),
+                                cx,
+                            );
+                        } else {
+                            view.upload_local_paths_to_gdrive(pane_id, sources, dest.clone(), cx);
+                        }
+                    }
+                    Ok(None) => {
                         view.show_toast(
-                            format!("Moved {count} item(s) to Drive Trash"),
+                            "Clipboard has no files to paste",
                             false,
                             None,
                             Duration::from_secs(3),
                             cx,
                         );
-                        view.refresh_pane(pane_id, cx);
                     }
                     Err(err) => {
                         view.show_toast(
-                            format!("Drive trash failed: {err}"),
+                            format!("Clipboard read failed: {err}"),
                             true,
                             None,
                             Duration::from_secs(4),
@@ -3006,25 +3103,207 @@ impl WorkspaceView {
             .detach();
             return;
         }
-        let uris = self.pane_state(pane_id).tab().model.selected_uris();
+        if matches!(scheme, "github" | "trash" | "recent") {
+            let msg = match scheme {
+                "github" => "GitHub repositories are read-only — paste into a local folder",
+                "trash" => "Cannot paste directly into Trash",
+                _ => "Cannot paste into Recent",
+            };
+            self.show_toast(msg, false, None, Duration::from_secs(3), cx);
+            return;
+        }
+        if !dest.is_local_file() && !is_gvfs_writable_scheme(scheme) {
+            self.show_toast(
+                format!("Cannot paste into {scheme}://"),
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            return;
+        }
+        let interop = self.services.interop.clone();
+        let ops = self.services.ops.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = interop.read_file_clipboard().await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(Some(payload)) if !payload.uris.is_empty() => {
+                    let count = payload.uris.len();
+                    let action = payload.action;
+                    let op = match action {
+                        ClipboardAction::Copy => FileOperation::Copy {
+                            sources: payload.uris,
+                            destination_dir: dest.clone(),
+                        },
+                        ClipboardAction::Cut => FileOperation::Move {
+                            sources: payload.uris,
+                            destination_dir: dest.clone(),
+                        },
+                    };
+                    ops.enqueue(op);
+                    if action == ClipboardAction::Cut {
+                        view.cut_uris.clear();
+                    }
+                    let dest_name = dest.file_name().unwrap_or_else(|| dest.display_path());
+                    view.show_toast(
+                        format!(
+                            "{} {count} item(s) to {dest_name}…",
+                            if action == ClipboardAction::Cut {
+                                "Moving"
+                            } else {
+                                "Copying"
+                            }
+                        ),
+                        false,
+                        None,
+                        Duration::from_secs(3),
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Ok(_) => {
+                    view.show_toast(
+                        "Clipboard has no files to paste",
+                        false,
+                        None,
+                        Duration::from_secs(3),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    view.show_toast(
+                        format!("Clipboard read failed: {err}"),
+                        true,
+                        None,
+                        Duration::from_secs(4),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn trash_selected_entries(&mut self, cx: &mut Context<Self>) {
+        let pane_id = self.active_pane;
+        let uris: Vec<ScribaUri> = self
+            .active_selected_entries()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
+        self.trash_uris(pane_id, uris, cx);
+    }
+
+    pub fn trash_uris(
+        &mut self,
+        pane_id: PaneId,
+        uris: Vec<ScribaUri>,
+        cx: &mut Context<Self>,
+    ) {
         if uris.is_empty() {
+            return;
+        }
+        let scheme = self.pane_state(pane_id).tab().uri.scheme();
+        if scheme == "gdrive" {
+            let count = uris.len();
+            self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
+            cx.notify();
+            let gd = self.services.gdrive.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let res = gd.trash_items(&uris).await;
+                let _ = this.update(cx, |view, cx| match res {
+                    Ok(()) => {
+                        view.refresh_pane(pane_id, cx);
+                        view.refresh_gdrive_quota(cx);
+                        view.show_toast(
+                            format!("Moved {count} item(s) to Google Drive Trash"),
+                            false,
+                            None,
+                            Duration::from_secs(4),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.show_toast(
+                            format!("Could not trash Drive items: {err}"),
+                            true,
+                            None,
+                            Duration::from_secs(5),
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if scheme == "trash" {
+            self.show_toast(
+                "Use Shift+Delete to permanently delete from trash",
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
             return;
         }
         let count = uris.len();
         let single_name = (count == 1).then(|| uris[0].file_name()).flatten();
+        let orig_paths: Vec<String> = uris
+            .iter()
+            .filter_map(|u| u.to_local_path().map(|p| p.to_string_lossy().into_owned()))
+            .collect();
+
+        let interop = self.services.interop.clone();
         self.status_message = None;
         self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
-        self.services.ops.enqueue(FileOperation::Trash { targets: uris });
-        let msg = match single_name {
-            Some(name) => format!("Moved “{name}” to Trash"),
-            None => format!("Moved {count} items to Trash"),
-        };
-        self.show_toast(msg, false, None, Duration::from_secs(4), cx);
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = interop.trash_files(&uris).await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => {
+                    view.refresh_pane(pane_id, cx);
+                    if view.split_enabled {
+                        view.refresh_pane(pane_id.other(), cx);
+                    }
+                    let msg = match single_name {
+                        Some(name) => format!("\u{201C}{name}\u{201D} moved to trash"),
+                        None => format!("{count} items moved to trash"),
+                    };
+                    let undo = (!orig_paths.is_empty()).then_some(orig_paths);
+                    view.show_toast(msg, false, undo, Duration::from_secs(5), cx);
+                }
+                Err(err) => {
+                    view.show_toast(
+                        format!("Could not move to trash: {err}"),
+                        true,
+                        None,
+                        Duration::from_secs(5),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn delete_permanent_entries(&mut self, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let uris = self.pane_state(pane_id).tab().model.selected_uris();
+        let uris: Vec<ScribaUri> = self
+            .active_selected_entries()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
+        self.delete_permanent_uris(pane_id, uris, cx);
+    }
+
+    pub fn delete_permanent_uris(
+        &mut self,
+        pane_id: PaneId,
+        uris: Vec<ScribaUri>,
+        cx: &mut Context<Self>,
+    ) {
         if uris.is_empty() {
             return;
         }
@@ -3036,8 +3315,8 @@ impl WorkspaceView {
             .ops
             .enqueue(FileOperation::DeletePermanent { targets: uris });
         let msg = match single_name {
-            Some(name) => format!("Deleted “{name}” permanently"),
-            None => format!("Deleted {count} items permanently"),
+            Some(name) => format!("\u{201C}{name}\u{201D} permanently deleted"),
+            None => format!("{count} items permanently deleted"),
         };
         self.show_toast(msg, true, None, Duration::from_secs(4), cx);
     }
@@ -3167,7 +3446,21 @@ impl WorkspaceView {
 
     pub fn compress_selected(&mut self, format: ArchiveFormat, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let uris = self.pane_state(pane_id).tab().model.selected_uris();
+        let uris: Vec<ScribaUri> = self
+            .active_selected_entries()
+            .into_iter()
+            .map(|e| e.uri)
+            .collect();
+        self.compress_uris(pane_id, uris, format, cx);
+    }
+
+    pub fn compress_uris(
+        &mut self,
+        pane_id: PaneId,
+        uris: Vec<ScribaUri>,
+        format: ArchiveFormat,
+        cx: &mut Context<Self>,
+    ) {
         if uris.is_empty() {
             return;
         }
@@ -3203,17 +3496,108 @@ impl WorkspaceView {
         );
     }
 
+    pub fn handle_external_drop(
+        &mut self,
+        paths: &gpui::ExternalPaths,
+        dest_dir: ScribaUri,
+        cx: &mut Context<Self>,
+    ) {
+        let raw_paths = paths.paths();
+        if raw_paths.is_empty() {
+            return;
+        }
+        let scheme = dest_dir.scheme();
+        if scheme == "trash" {
+            let targets: Vec<ScribaUri> = raw_paths
+                .iter()
+                .map(|p| ScribaUri::from_local_path(p))
+                .collect();
+            self.services
+                .ops
+                .enqueue(FileOperation::Trash { targets });
+            self.show_toast("Moved dropped item(s) to Trash", false, None, Duration::from_secs(3), cx);
+            return;
+        }
+        if scheme == "gdrive" {
+            self.upload_local_paths_to_gdrive(self.active_pane, raw_paths.to_vec(), dest_dir, cx);
+            return;
+        }
+        if !dest_dir.is_local_file() && !is_gvfs_writable_scheme(scheme) {
+            return;
+        }
+        let sources: Vec<ScribaUri> = raw_paths
+            .iter()
+            .map(|p| ScribaUri::from_local_path(p))
+            .collect();
+        let count = sources.len();
+        self.services.ops.enqueue(FileOperation::Copy {
+            sources,
+            destination_dir: dest_dir.clone(),
+        });
+        let dest_name = dest_dir.file_name().unwrap_or_else(|| dest_dir.display_path());
+        self.show_toast(
+            format!("Copying {count} item(s) to {dest_name}…"),
+            false,
+            None,
+            Duration::from_secs(3),
+            cx,
+        );
+    }
+
+    pub fn handle_drop_on_unmounted_volume(
+        &mut self,
+        drag: &DraggedEntries,
+        vol_id: String,
+        ctrl_held: bool,
+        shift_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = drag.entries.clone();
+        let source_pane = drag.source_pane;
+        let source_dir = drag.source_dir.clone();
+        let label = drag.label.clone();
+        let volumes_svc = self.services.volumes.clone();
+        self.show_toast("Mounting drive…", false, None, Duration::from_secs(3), cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = volumes_svc.mount(&vol_id).await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(mount_uri) => {
+                    view.refresh_volumes(cx);
+                    let synthetic = DraggedEntries {
+                        source_pane,
+                        source_dir,
+                        entries,
+                        label,
+                    };
+                    view.handle_internal_drop(&synthetic, mount_uri, ctrl_held, shift_held, cx);
+                }
+                Err(err) => {
+                    view.show_toast(
+                        format!("Could not mount drive for drop: {err}"),
+                        true,
+                        None,
+                        Duration::from_secs(4),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn handle_internal_drop(
         &mut self,
         drag: &DraggedEntries,
         dest_dir: ScribaUri,
-        copy: bool,
+        ctrl_held: bool,
+        shift_held: bool,
         cx: &mut Context<Self>,
     ) {
         if drag.entries.is_empty() {
             return;
         }
-        if dest_dir.scheme() == "trash" {
+        let scheme = dest_dir.scheme();
+        if scheme == "trash" {
             let targets: Vec<ScribaUri> = drag
                 .entries
                 .iter()
@@ -3240,7 +3624,7 @@ impl WorkspaceView {
             );
             return;
         }
-        if dest_dir.scheme() == "gdrive" {
+        if scheme == "gdrive" {
             let local_paths: Vec<PathBuf> = drag
                 .entries
                 .iter()
@@ -3251,13 +3635,37 @@ impl WorkspaceView {
             }
             return;
         }
-        if !dest_dir.is_local_file() {
+        if matches!(scheme, "github" | "recent") {
+            self.show_toast(
+                format!("Cannot drop into read-only {scheme}://"),
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
+            return;
+        }
+        if !dest_dir.is_local_file() && !is_gvfs_writable_scheme(scheme) {
+            self.show_toast(
+                format!("Cannot drop into {scheme}://"),
+                false,
+                None,
+                Duration::from_secs(3),
+                cx,
+            );
             return;
         }
         let sources = validate_internal_drop(&drag.entries, &dest_dir);
         if sources.is_empty() {
             return;
         }
+        let copy = if ctrl_held {
+            true
+        } else if shift_held {
+            false
+        } else {
+            should_default_drop_to_copy(&sources, &dest_dir)
+        };
         let count = sources.len();
         let op = if copy {
             FileOperation::Copy {
@@ -3691,22 +4099,20 @@ impl WorkspaceView {
     }
 
     fn write_clipboard(&mut self, action: ClipboardAction, cx: &mut Context<Self>) {
-        let items: Vec<(ScribaUri, bool, String)> = {
-            let model = &self.active_pane_state().tab().model;
-            let rows: Vec<usize> = if !model.selected_rows.is_empty() {
-                let mut v: Vec<usize> = model.selected_rows.iter().copied().collect();
-                v.sort_unstable();
-                v
-            } else {
-                model.selected_row.into_iter().collect()
-            };
-            rows.into_iter()
-                .filter_map(|r| {
-                    let e = model.entry_at(r)?;
-                    Some((e.uri.clone(), e.is_dir_like(), e.name.clone()))
-                })
-                .collect()
-        };
+        let entries = self.active_selected_entries();
+        self.write_clipboard_entries(action, entries, cx);
+    }
+
+    pub fn write_clipboard_entries(
+        &mut self,
+        action: ClipboardAction,
+        entries: Vec<VfsEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        let items: Vec<(ScribaUri, bool, String)> = entries
+            .into_iter()
+            .map(|e| (e.uri.clone(), e.is_dir_like(), e.name))
+            .collect();
         if items.is_empty() {
             return;
         }
@@ -4776,22 +5182,9 @@ impl WorkspaceView {
     }
 
     fn on_open_with_modal(&mut self, _: &OpenWithModal, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(uri) = self.active_pane_state().tab().model.selected_uri() else {
-            return;
-        };
-        let interop = self.services.interop.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let mime = interop
-                .detect_mime(&uri)
-                .await
-                .unwrap_or_else(|_| "application/octet-stream".into());
-            let apps = interop.apps_for_mime(&mime).await.unwrap_or_default();
-            let _ = this.update(cx, |view, cx| {
-                view.open_with_modal = Some(OpenWithState { uri, mime, apps });
-                cx.notify();
-            });
-        })
-        .detach();
+        if let Some(entry) = self.active_selected_entries().into_iter().next() {
+            self.open_with_uri_modal(entry.uri, cx);
+        }
     }
 
     fn on_go_parent(&mut self, _: &GoParent, _: &mut Window, cx: &mut Context<Self>) {
@@ -5240,23 +5633,16 @@ impl WorkspaceView {
     }
 
     fn on_open_properties(&mut self, _: &OpenProperties, _: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.active_pane_state().tab();
-        if let Some(entry) = tab.model.selected_entry().cloned() {
+        if let Some(entry) = self.active_selected_entries().into_iter().next() {
             self.open_properties_for_entry(entry, cx);
         } else {
-            let uri = tab.uri.clone();
+            let uri = self.active_pane_state().tab().uri.clone();
             self.open_properties_for_uri(uri, cx);
         }
     }
 
     fn on_rename_selected(&mut self, _: &RenameSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let entry = self
-            .active_pane_state()
-            .tab()
-            .model
-            .selected_entry()
-            .cloned();
-        if let Some(entry) = entry {
+        if let Some(entry) = self.active_selected_entries().into_iter().next() {
             let is_dir = entry.is_dir_like();
             self.input_mode = InputMode::rename(entry.uri, entry.name, is_dir);
             cx.notify();
@@ -5273,195 +5659,19 @@ impl WorkspaceView {
 
     fn on_paste_here(&mut self, _: &PasteHere, _: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let dest = self.pane_state(pane_id).tab().uri.clone();
-        if dest.scheme() == "gdrive" {
-            let interop = self.services.interop.clone();
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let Ok(Some(payload)) = interop.read_file_clipboard().await else {
-                    return;
-                };
-                let sources: Vec<PathBuf> = payload
-                    .uris
-                    .into_iter()
-                    .filter_map(|u| u.to_local_path())
-                    .collect();
-                if sources.is_empty() {
-                    return;
-                }
-                let _ = this.update(cx, |view, cx| {
-                    view.upload_local_paths_to_gdrive(pane_id, sources, dest, cx);
-                });
-            })
-            .detach();
-            return;
-        }
-        if dest.scheme() == "github" {
-            self.show_toast(
-                "GitHub repositories are read-only — paste into a local folder",
-                false,
-                None,
-                Duration::from_secs(3),
-                cx,
-            );
-            return;
-        }
-        let interop = self.services.interop.clone();
-        let ops = self.services.ops.clone();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let Ok(Some(payload)) = interop.read_file_clipboard().await else {
-                return;
-            };
-            let count = payload.uris.len();
-            let op = match payload.action {
-                ClipboardAction::Copy => FileOperation::Copy {
-                    sources: payload.uris,
-                    destination_dir: dest,
-                },
-                ClipboardAction::Cut => FileOperation::Move {
-                    sources: payload.uris,
-                    destination_dir: dest,
-                },
-            };
-            ops.enqueue(op);
-            let _ = this.update(cx, |view, cx| {
-                if payload.action == ClipboardAction::Cut {
-                    view.cut_uris.clear();
-                }
-                view.status_message = Some(format!("Queued paste of {count} item(s)"));
-                cx.notify();
-            });
-        })
-        .detach();
+        self.paste_into_pane(pane_id, cx);
     }
 
     fn on_trash_selected(&mut self, _: &TrashSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let pane_id = self.active_pane;
-        if self.pane_state(pane_id).tab().uri.scheme() == "gdrive" {
-            let uris = self.pane_state(pane_id).tab().model.selected_uris();
-            if uris.is_empty() {
-                return;
-            }
-            let count = uris.len();
-            self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
-            cx.notify();
-            let gd = self.services.gdrive.clone();
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let res = gd.trash_items(&uris).await;
-                let _ = this.update(cx, |view, cx| match res {
-                    Ok(()) => {
-                        view.refresh_pane(pane_id, cx);
-                        view.refresh_gdrive_quota(cx);
-                        view.show_toast(
-                            format!("Moved {count} item(s) to Google Drive Trash"),
-                            false,
-                            None,
-                            Duration::from_secs(4),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        view.show_toast(
-                            format!("Could not trash Drive items: {err}"),
-                            true,
-                            None,
-                            Duration::from_secs(5),
-                            cx,
-                        );
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-        if self.pane_state(pane_id).tab().uri.scheme() == "trash" {
-            self.show_toast(
-                "Use Shift+Delete to permanently delete from trash",
-                false,
-                None,
-                Duration::from_secs(3),
-                cx,
-            );
-            return;
-        }
-        let uris = self.pane_state(pane_id).tab().model.selected_uris();
-        if uris.is_empty() {
-            return;
-        }
-        let count = uris.len();
-        let single_name = (count == 1)
-            .then(|| uris[0].file_name())
-            .flatten();
-        let orig_paths: Vec<String> = uris
-            .iter()
-            .filter_map(|u| u.to_local_path().map(|p| p.to_string_lossy().into_owned()))
-            .collect();
-
-        let interop = self.services.interop.clone();
-        self.status_message = None;
-        self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
-        cx.notify();
-
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let res = interop.trash_files(&uris).await;
-            let _ = this.update(cx, |view, cx| {
-                match res {
-                    Ok(()) => {
-                        view.refresh_pane(pane_id, cx);
-                        if view.split_enabled {
-                            view.refresh_pane(pane_id.other(), cx);
-                        }
-                        let msg = match single_name {
-                            Some(name) => format!("\u{201C}{name}\u{201D} moved to trash"),
-                            None => format!("{count} items moved to trash"),
-                        };
-                        let undo = (!orig_paths.is_empty()).then_some(orig_paths);
-                        view.show_toast(msg, false, undo, Duration::from_secs(5), cx);
-                    }
-                    Err(err) => {
-                        view.show_toast(
-                            format!("Could not move to trash: {err}"),
-                            true,
-                            None,
-                            Duration::from_secs(5),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
+        self.trash_selected_entries(cx);
     }
 
     fn on_delete_permanent(&mut self, _: &DeletePermanent, _: &mut Window, cx: &mut Context<Self>) {
-        let pane_id = self.active_pane;
-        let uris = self.pane_state(pane_id).tab().model.selected_uris();
-        if uris.is_empty() {
-            return;
-        }
-        let count = uris.len();
-        let single_name = (count == 1)
-            .then(|| uris[0].file_name())
-            .flatten();
-        self.status_message = None;
-        self.pane_state_mut(pane_id).tab_mut().model.clear_selection();
-        self.services
-            .ops
-            .enqueue(FileOperation::DeletePermanent { targets: uris });
-        let msg = match single_name {
-            Some(name) => format!("\u{201C}{name}\u{201D} permanently deleted"),
-            None => format!("{count} items permanently deleted"),
-        };
-        self.show_toast(msg, false, None, Duration::from_secs(4), cx);
+        self.delete_permanent_entries(cx);
     }
 
     fn on_extract_selected(&mut self, _: &ExtractSelected, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self
-            .active_pane_state()
-            .tab()
-            .model
-            .selected_entry()
-            .cloned()
-        else {
+        let Some(entry) = self.active_selected_entries().into_iter().next() else {
             return;
         };
         self.extract_archive_entry(&entry, cx);
@@ -5746,6 +5956,8 @@ impl WorkspaceView {
                                 std::slice::from_ref(&node.entry.uri),
                                 Some(&node.entry.uri),
                             );
+                        } else {
+                            tab.model.clear_selection();
                         }
                         Some(Some(node.entry))
                     } else {
@@ -7890,4 +8102,32 @@ fn resolve_theme(mode: ThemeMode, appearance: PortalAppearance) -> Theme {
         other => Theme::for_mode(other),
     };
     base.with_system_accent(appearance.accent_color)
+}
+
+fn is_gvfs_writable_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme,
+        "mtp" | "smb" | "sftp" | "dav" | "davs" | "gphoto2" | "admin" | "ftp" | "ftps"
+    )
+}
+
+/// Cross-device local drops (e.g., to a USB stick) and cross-scheme drops default to Copy
+/// (matching Nautilus/GIO behavior), while same-device local drops default to Move.
+fn should_default_drop_to_copy(sources: &[ScribaUri], dest_dir: &ScribaUri) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dest_path) = dest_dir.to_local_path() else {
+        return true;
+    };
+    let Ok(dest_meta) = std::fs::metadata(&dest_path) else {
+        return true;
+    };
+    let dest_dev = dest_meta.dev();
+    sources.iter().any(|src| {
+        let Some(src_path) = src.to_local_path() else {
+            return true;
+        };
+        std::fs::symlink_metadata(&src_path)
+            .map(|m| m.dev() != dest_dev)
+            .unwrap_or(true)
+    })
 }

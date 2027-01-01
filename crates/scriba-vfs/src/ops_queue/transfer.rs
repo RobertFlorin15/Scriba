@@ -11,7 +11,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use rustix::fs::{copy_file_range, ioctl_ficlone};
 use scriba_core::{ArchiveFormat, VfsError, archive_stem};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -75,30 +75,129 @@ impl OpControl {
     }
 }
 
+/// Generates a collision-safe duplicate name in `parent`:
+/// `{stem} (copy){ext}`, `{stem} (copy 2){ext}`, ...
+pub fn unique_copy_destination(parent: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let (stem, ext) = if is_dir {
+        (name, None)
+    } else if let Some(dot) = name.rfind('.')
+        && dot > 0
+    {
+        (&name[..dot], Some(&name[dot + 1..]))
+    } else {
+        (name, None)
+    };
+
+    for n in 1u32.. {
+        let next_name = match (n, ext) {
+            (1, Some(e)) => format!("{stem} (copy).{e}"),
+            (1, None) => format!("{stem} (copy)"),
+            (k, Some(e)) => format!("{stem} (copy {k}).{e}"),
+            (k, None) => format!("{stem} (copy {k})"),
+        };
+        let candidate = parent.join(next_name);
+        if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!("exhausted u32 copy suffix range")
+}
+
+/// Flushes dirty kernel buffers for the filesystem containing `dest_dir` (important for USB sticks).
+pub fn sync_destination_fs(dest_dir: &Path) {
+    match File::open(dest_dir) {
+        Ok(dir_file) => {
+            if let Err(err) = rustix::fs::syncfs(&dir_file) {
+                tracing::debug!(path = %dest_dir.display(), error = %err, "syncfs failed");
+            }
+        }
+        Err(err) => {
+            tracing::debug!(path = %dest_dir.display(), error = %err, "failed to open destination dir for syncfs");
+        }
+    }
+}
+
+fn format_dest_io_error(dst: &Path, err: io::Error) -> VfsError {
+    // EINVAL (22) on FAT32/exFAT commonly means characters forbidden by the target filesystem.
+    if err.raw_os_error() == Some(22) {
+        return VfsError::Io(format!(
+            "Cannot create '{}': destination filesystem rejected the filename (FAT32/exFAT forbids : ? * \" < > | or trailing dots/spaces).",
+            dst.display()
+        ));
+    }
+    err.into()
+}
+
 /// Copies a regular file using Linux fast-paths (`ioctl_ficlone` -> `copy_file_range` -> buffered I/O).
 pub fn copy_file_fast(
     src: &Path,
     dst: &Path,
     control: &OpControl,
-    mut on_bytes: impl FnMut(u64),
+    on_bytes: impl FnMut(u64),
 ) -> Result<u64, VfsError> {
     control.check_pause_or_cancel()?;
     let src_meta = fs::symlink_metadata(src)?;
+
+    // Guard against self-overwrite which would truncate the source file to 0 bytes.
+    if let Ok(dst_meta) = fs::symlink_metadata(dst)
+        && src_meta.dev() == dst_meta.dev()
+        && src_meta.ino() == dst_meta.ino()
+    {
+        return Ok(0);
+    }
+
     if src_meta.file_type().is_symlink() {
         let target = fs::read_link(src)?;
         if dst.exists() || fs::symlink_metadata(dst).is_ok() {
             let _ = fs::remove_file(dst);
         }
-        std::os::unix::fs::symlink(target, dst)?;
-        return Ok(0);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match std::os::unix::fs::symlink(&target, dst) {
+            Ok(()) => return Ok(0),
+            Err(err)
+                if matches!(err.raw_os_error(), Some(1 | 95))
+                    || err.kind() == io::ErrorKind::Unsupported =>
+            {
+                // FAT32/exFAT do not support symlinks: dereference regular files, skip broken/dir links.
+                if let Ok(target_meta) = fs::metadata(src)
+                    && target_meta.file_type().is_file()
+                {
+                    tracing::warn!(
+                        src = %src.display(),
+                        dst = %dst.display(),
+                        "destination filesystem does not support symlinks; copying target file contents"
+                    );
+                    return copy_regular_file(src, dst, &target_meta, control, on_bytes);
+                }
+                tracing::warn!(
+                    src = %src.display(),
+                    dst = %dst.display(),
+                    "destination filesystem does not support symlinks; skipping symlink"
+                );
+                return Ok(0);
+            }
+            Err(err) => return Err(format_dest_io_error(dst, err)),
+        }
     }
 
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
 
+    copy_regular_file(src, dst, &src_meta, control, on_bytes)
+}
+
+fn copy_regular_file(
+    src: &Path,
+    dst: &Path,
+    src_meta: &fs::Metadata,
+    control: &OpControl,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<u64, VfsError> {
     let mut src_file = File::open(src)?;
-    let mut dst_file = File::create(dst)?;
+    let mut dst_file = File::create(dst).map_err(|err| format_dest_io_error(dst, err))?;
     let total_len = src_meta.len();
 
     // Fast-path 1: instant CoW reflink (btrfs, xfs, etc.)
@@ -146,7 +245,7 @@ pub fn copy_file_fast(
                     if let Err(err) = dst_file.write_all(&buf[..n]) {
                         drop(dst_file);
                         let _ = fs::remove_file(dst);
-                        return Err(err.into());
+                        return Err(format_dest_io_error(dst, err));
                     }
                     copied += n as u64;
                     on_bytes(n as u64);
@@ -158,6 +257,11 @@ pub fn copy_file_fast(
                     return Err(err.into());
                 }
             }
+        }
+        if let Err(err) = dst_file.flush() {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            return Err(format_dest_io_error(dst, err));
         }
     }
 

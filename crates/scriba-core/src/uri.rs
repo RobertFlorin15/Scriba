@@ -49,7 +49,20 @@ impl ScribaUri {
                 return Err(VfsError::InvalidUri(format!("invalid scheme: {scheme}")));
             }
             if scheme.eq_ignore_ascii_case("file") {
-                let path = if rest.is_empty() { "/" } else { rest };
+                let path = if rest.is_empty() {
+                    "/"
+                } else if rest.starts_with('/') {
+                    rest
+                } else {
+                    let (host, tail) = rest.split_once('/').unwrap_or((rest, "/"));
+                    if host.eq_ignore_ascii_case("localhost") {
+                        tail
+                    } else {
+                        return Err(VfsError::InvalidUri(format!(
+                            "unsupported host in file:// URI: {host}"
+                        )));
+                    }
+                };
                 let normalized = normalize_slashes(&percent_decode_str(path).decode_utf8_lossy());
                 let abs = if normalized.starts_with('/') {
                     normalized
@@ -318,5 +331,16 @@ mod tests {
         let uri = ScribaUri::parse("file:///home/robert/My%20Folder/").unwrap();
         assert_eq!(uri.display_path(), "/home/robert/My Folder");
         assert_eq!(uri.as_str(), "file:///home/robert/My%20Folder");
+    }
+
+    #[test]
+    fn parse_file_uri_localhost_and_reject_remote_host() {
+        let uri = ScribaUri::parse("file://localhost/home/robert/Docs").unwrap();
+        assert_eq!(uri.display_path(), "/home/robert/Docs");
+        let uri_ci = ScribaUri::parse("file://LOCALHOST/tmp/a").unwrap();
+        assert_eq!(uri_ci.display_path(), "/tmp/a");
+        let uri_root = ScribaUri::parse("file://localhost").unwrap();
+        assert_eq!(uri_root.display_path(), "/");
+        assert!(ScribaUri::parse("file://otherhost/etc/passwd").is_err());
     }
 }

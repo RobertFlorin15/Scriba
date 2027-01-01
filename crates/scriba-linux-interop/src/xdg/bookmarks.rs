@@ -1,10 +1,13 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use notify::{RecursiveMode, Watcher, recommended_watcher};
+use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use percent_encoding::percent_decode_str;
 use scriba_core::{Bookmark, InteropError, ScribaUri};
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Returns the standard GTK 3/4 bookmarks file path (`~/.config/gtk-3.0/bookmarks`).
 pub fn bookmarks_path() -> PathBuf {
@@ -13,6 +16,7 @@ pub fn bookmarks_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"));
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
     config_dir.join("gtk-3.0").join("bookmarks")
 }
@@ -60,13 +64,19 @@ pub fn parse_bookmarks(contents: &str) -> Vec<Bookmark> {
 pub fn format_bookmarks(bookmarks: &[Bookmark]) -> String {
     let mut out = String::new();
     for bm in bookmarks {
+        let clean_label: String = bm
+            .label
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n')
+            .collect();
+        let clean_label = clean_label.trim();
         let default_label = bm.uri.file_name();
-        if default_label.as_deref() == Some(bm.label.as_str()) || bm.label.trim().is_empty() {
+        if default_label.as_deref() == Some(clean_label) || clean_label.is_empty() {
             out.push_str(bm.uri.as_str());
         } else {
             out.push_str(bm.uri.as_str());
             out.push(' ');
-            out.push_str(bm.label.trim());
+            out.push_str(clean_label);
         }
         out.push('\n');
     }
@@ -79,10 +89,35 @@ pub fn save_bookmarks(bookmarks: &[Bookmark]) -> Result<(), InteropError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = path.with_extension("bookmarks.scriba.tmp");
-    fs::write(&tmp_path, format_bookmarks(bookmarks))?;
-    fs::rename(&tmp_path, &path)?;
+    let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        "bookmarks.scriba.{}.{}.tmp",
+        std::process::id(),
+        tmp_id
+    ));
+    let res = fs::write(&tmp_path, format_bookmarks(bookmarks))
+        .and_then(|()| fs::rename(&tmp_path, &path));
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+/// Returns true only for filesystem events that can actually modify the `bookmarks` file.
+///
+/// Crucially ignores `EventKind::Access` (`IN_OPEN`) so reading `bookmarks` inside the
+/// watcher never triggers an infinite reload loop.
+pub(crate) fn is_bookmarks_change_event(event: &Event) -> bool {
+    let is_mutation = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+    );
+    is_mutation
+        && event
+            .paths
+            .iter()
+            .any(|p| p.file_name().is_some_and(|n| n == "bookmarks"))
 }
 
 /// Watches `~/.config/gtk-3.0/` and streams updated bookmark lists whenever the file changes.
@@ -93,13 +128,20 @@ pub fn watch_bookmarks() -> async_channel::Receiver<Vec<Bookmark>> {
         return rx;
     };
     if !watch_dir.exists() {
+        let _ = fs::create_dir_all(&watch_dir);
+    }
+    if !watch_dir.exists() {
         return rx;
     }
 
     let (raw_tx, raw_rx) = std::sync::mpsc::channel();
-    let Ok(mut watcher) = recommended_watcher(move |res| {
-        let _ = raw_tx.send(res);
-    }) else {
+    let config = Config::default().with_event_kinds(EventKindMask::CORE);
+    let Ok(mut watcher) = RecommendedWatcher::new(
+        move |res| {
+            let _ = raw_tx.send(res);
+        },
+        config,
+    ) else {
         return rx;
     };
     if watcher
@@ -113,21 +155,21 @@ pub fn watch_bookmarks() -> async_channel::Receiver<Vec<Bookmark>> {
         .name("scriba-bookmarks-watch".into())
         .spawn(move || {
             let _watcher = watcher;
+            let mut last_sent = read_bookmarks().ok();
             loop {
                 if tx.is_closed() {
                     break;
                 }
                 match raw_rx.recv_timeout(Duration::from_millis(500)) {
                     Ok(Ok(event)) => {
-                        let touches_bookmarks = event
-                            .paths
-                            .iter()
-                            .any(|p| p.file_name().is_some_and(|n| n == "bookmarks"));
-                        if touches_bookmarks
+                        if is_bookmarks_change_event(&event)
                             && let Ok(updated) = read_bookmarks()
-                            && tx.send_blocking(updated).is_err()
+                            && last_sent.as_ref() != Some(&updated)
                         {
-                            break;
+                            last_sent = Some(updated.clone());
+                            if tx.send_blocking(updated).is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(Err(err)) => {
@@ -145,6 +187,7 @@ pub fn watch_bookmarks() -> async_channel::Receiver<Vec<Bookmark>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind};
 
     #[test]
     fn parse_and_format_bookmarks_round_trip() {
@@ -163,5 +206,42 @@ sftp://dev.local/srv/app Remote App
 
         let serialized = format_bookmarks(&parsed);
         assert_eq!(serialized, raw);
+    }
+
+    #[test]
+    fn format_bookmarks_strips_newlines_from_labels() {
+        let bms = vec![Bookmark {
+            uri: ScribaUri::parse("file:///home/robert/Docs").unwrap(),
+            label: "Line1\r\nLine2".into(),
+        }];
+        let serialized = format_bookmarks(&bms);
+        assert_eq!(serialized, "file:///home/robert/Docs Line1Line2\n");
+    }
+
+    #[test]
+    fn watcher_ignores_access_events_and_accepts_mutations() {
+        let bm_path = PathBuf::from("/tmp/gtk-3.0/bookmarks");
+        let other_path = PathBuf::from("/tmp/gtk-3.0/settings.ini");
+
+        let open_ev = Event::new(EventKind::Access(AccessKind::Open(
+            notify::event::AccessMode::Read,
+        )))
+        .add_path(bm_path.clone());
+        assert!(!is_bookmarks_change_event(&open_ev));
+
+        let modify_ev = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(bm_path.clone());
+        assert!(is_bookmarks_change_event(&modify_ev));
+
+        let create_ev =
+            Event::new(EventKind::Create(CreateKind::File)).add_path(bm_path.clone());
+        assert!(is_bookmarks_change_event(&create_ev));
+
+        let remove_ev = Event::new(EventKind::Remove(RemoveKind::File)).add_path(bm_path);
+        assert!(is_bookmarks_change_event(&remove_ev));
+
+        let unrelated_ev = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(other_path);
+        assert!(!is_bookmarks_change_event(&unrelated_ev));
     }
 }

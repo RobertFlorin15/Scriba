@@ -1,8 +1,14 @@
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+static FALLBACK_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 const SECRET_DEST: &str = "org.freedesktop.secrets";
 const SECRET_SERVICE_PATH: &str = "/org/freedesktop/secrets";
@@ -80,7 +86,8 @@ impl KeyringStore {
         }
         let file_res = fallback_delete(&self.fallback_path, service, account);
         match (file_res, keyring_err) {
-            (Ok(()), _) => Ok(()),
+            (Ok(()), None) => Ok(()),
+            (Ok(()), Some(ke)) => Err(ke),
             (Err(e), None) => Err(e),
             (Err(e), Some(ke)) => Err(format!("{ke}; {e}")),
         }
@@ -90,6 +97,7 @@ impl KeyringStore {
 fn default_secrets_path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     base.join("scriba").join("secrets.json")
@@ -257,20 +265,50 @@ fn write_fallback_map(path: &Path, map: &HashMap<String, String>) -> Result<(), 
             .map_err(|e| format!("create secrets directory failed: {e}"))?;
     }
     let json = serde_json::to_string_pretty(map).map_err(|e| format!("serialize error: {e}"))?;
-    std::fs::write(path, json).map_err(|e| format!("write secrets file failed: {e}"))?;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perms)
-        .map_err(|e| format!("chmod 0600 secrets file failed: {e}"))?;
+    let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        ".secrets.scriba.{}.{}.tmp",
+        std::process::id(),
+        tmp_id
+    ));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp secrets file failed: {e}"))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("write secrets file failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("sync secrets file failed: {e}"))?;
+        drop(file);
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 secrets file failed: {e}"))?;
+        std::fs::rename(&tmp_path, path)
+            .map_err(|e| format!("replace secrets file failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
 fn fallback_store(path: &Path, service: &str, account: &str, secret: &str) -> Result<(), String> {
+    let _guard = FALLBACK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut map = read_fallback_map(path);
     map.insert(secret_key(service, account), secret.to_string());
     write_fallback_map(path, &map)
 }
 
 fn fallback_load(path: &Path, service: &str, account: &str) -> Option<String> {
+    let _guard = FALLBACK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let map = read_fallback_map(path);
     map.get(&secret_key(service, account))
         .filter(|s| !s.is_empty())
@@ -278,6 +316,9 @@ fn fallback_load(path: &Path, service: &str, account: &str) -> Option<String> {
 }
 
 fn fallback_delete(path: &Path, service: &str, account: &str) -> Result<(), String> {
+    let _guard = FALLBACK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !path.exists() {
         return Ok(());
     }

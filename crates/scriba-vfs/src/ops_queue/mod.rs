@@ -2,18 +2,21 @@ pub mod transfer;
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use gio::prelude::*;
 use scriba_core::{
     ConflictRequest, ConflictResolution, DesktopInterop, FileOperation, FileOperationQueue, OpId,
-    OpProgress, OpState, ScribaUri, VfsError,
+    OpProgress, OpState, ScribaUri, VfsError, VfsProvider,
 };
 
 use crate::ops_queue::transfer::{
     OpControl, compress_sources, copy_file_fast, extract_archive, measure_sources,
+    sync_destination_fs, unique_copy_destination,
 };
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(50);
@@ -44,6 +47,24 @@ impl ProgressBroadcaster {
             }
         }
     }
+
+    /// Delivers terminal states (`Completed`, `Cancelled`, `Failed`) reliably,
+    /// evicting one queued non-terminal update if a subscriber's channel is full.
+    fn send_terminal(&self, prog: OpProgress) {
+        let subs: Vec<async_channel::Sender<OpProgress>> = self
+            .0
+            .lock()
+            .map(|mut s| {
+                s.retain(|tx| !tx.is_closed());
+                s.clone()
+            })
+            .unwrap_or_default();
+        for tx in subs {
+            if let Err(async_channel::TrySendError::Full(p)) = tx.try_send(prog.clone()) {
+                let _ = tx.send_blocking(p);
+            }
+        }
+    }
 }
 
 /// Bounded worker-pool implementation of [`FileOperationQueue`].
@@ -52,6 +73,7 @@ pub struct OpQueueEngine {
     next_id: Arc<AtomicU64>,
     controls: Arc<Mutex<HashMap<OpId, Arc<OpControl>>>>,
     interop: Arc<dyn DesktopInterop>,
+    vfs: Option<Arc<dyn VfsProvider>>,
     progress_tx: ProgressBroadcaster,
     conflict_tx: async_channel::Sender<ConflictRequest>,
     conflict_rx: async_channel::Receiver<ConflictRequest>,
@@ -64,6 +86,20 @@ impl OpQueueEngine {
             next_id: Arc::new(AtomicU64::new(1)),
             controls: Arc::new(Mutex::new(HashMap::new())),
             interop,
+            vfs: None,
+            progress_tx: ProgressBroadcaster::new(),
+            conflict_tx,
+            conflict_rx,
+        }
+    }
+
+    pub fn with_vfs(interop: Arc<dyn DesktopInterop>, vfs: Arc<dyn VfsProvider>) -> Self {
+        let (conflict_tx, conflict_rx) = async_channel::bounded(16);
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            controls: Arc::new(Mutex::new(HashMap::new())),
+            interop,
+            vfs: Some(vfs),
             progress_tx: ProgressBroadcaster::new(),
             conflict_tx,
             conflict_rx,
@@ -95,6 +131,7 @@ impl FileOperationQueue for OpQueueEngine {
 
         let controls = self.controls.clone();
         let interop = self.interop.clone();
+        let vfs = self.vfs.clone();
         let progress_tx = self.progress_tx.clone();
         let conflict_tx = self.conflict_tx.clone();
 
@@ -107,6 +144,7 @@ impl FileOperationQueue for OpQueueEngine {
                     &label,
                     &control,
                     &interop,
+                    vfs.as_ref(),
                     &progress_tx,
                     &conflict_tx,
                 );
@@ -115,7 +153,7 @@ impl FileOperationQueue for OpQueueEngine {
                     Err(VfsError::Cancelled) => (OpState::Cancelled, None),
                     Err(err) => (OpState::Failed(err.to_string()), None),
                 };
-                progress_tx.try_send(OpProgress {
+                progress_tx.send_terminal(OpProgress {
                     op_id,
                     label,
                     state: final_state,
@@ -202,12 +240,37 @@ fn resolve_conflict(
     progress_tx: &ProgressBroadcaster,
     label: &str,
 ) -> Result<ConflictResolution, VfsError> {
+    let source_size = fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
+    let dest_size = fs::symlink_metadata(dst).map(|m| m.len()).unwrap_or(0);
+    resolve_uri_conflict(
+        op_id,
+        ScribaUri::from_local_path(src),
+        ScribaUri::from_local_path(dst),
+        source_size,
+        dest_size,
+        state,
+        conflict_tx,
+        progress_tx,
+        label,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_uri_conflict(
+    op_id: OpId,
+    source: ScribaUri,
+    destination: ScribaUri,
+    source_size: u64,
+    dest_size: u64,
+    state: &mut ConflictState,
+    conflict_tx: &async_channel::Sender<ConflictRequest>,
+    progress_tx: &ProgressBroadcaster,
+    label: &str,
+) -> Result<ConflictResolution, VfsError> {
     if let Some(cached) = &state.apply_all {
         return Ok(cached.clone());
     }
 
-    let source_size = fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
-    let dest_size = fs::symlink_metadata(dst).map(|m| m.len()).unwrap_or(0);
     let (reply_tx, reply_rx) = async_channel::bounded(1);
 
     progress_tx.try_send(OpProgress {
@@ -218,15 +281,15 @@ fn resolve_conflict(
         bytes_total: None,
         items_done: 0,
         items_total: None,
-        current_item: Some(dst.display().to_string()),
+        current_item: Some(destination.display_path()),
         bytes_per_sec: 0,
         result_uri: None,
     });
 
     let req = ConflictRequest {
         op_id,
-        source: ScribaUri::from_local_path(src),
-        destination: ScribaUri::from_local_path(dst),
+        source,
+        destination,
         source_size,
         dest_size,
         reply: reply_tx,
@@ -245,12 +308,27 @@ fn resolve_conflict(
     Ok(choice)
 }
 
+fn is_descendant_or_same(src: &Path, dest_dir: &Path) -> bool {
+    let src_canon = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dst_canon = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    dst_canon == src_canon || dst_canon.starts_with(&src_canon)
+}
+
+fn is_same_device(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_op(
     op_id: OpId,
     op: FileOperation,
     label: &str,
     control: &OpControl,
     interop: &Arc<dyn DesktopInterop>,
+    vfs: Option<&Arc<dyn VfsProvider>>,
     progress_tx: &ProgressBroadcaster,
     conflict_tx: &async_channel::Sender<ConflictRequest>,
 ) -> Result<Option<ScribaUri>, VfsError> {
@@ -262,6 +340,25 @@ fn execute_op(
             sources,
             destination_dir,
         } => {
+            let all_local = destination_dir.is_local_file()
+                && sources.iter().all(ScribaUri::is_local_file);
+            if !all_local {
+                let mut conflict_state = ConflictState { apply_all: None };
+                gio_copy_sources(
+                    op_id,
+                    label,
+                    &sources,
+                    &destination_dir,
+                    control,
+                    &mut conflict_state,
+                    conflict_tx,
+                    progress_tx,
+                    start,
+                    &mut last_emit,
+                )?;
+                return Ok(None);
+            }
+
             let dest_dir = destination_dir
                 .to_local_path()
                 .ok_or_else(|| VfsError::UnsupportedScheme(destination_dir.scheme().into()))?;
@@ -273,12 +370,34 @@ fn execute_op(
             let mut bytes_done = 0u64;
             let mut items_done = 0usize;
             let mut conflict_state = ConflictState { apply_all: None };
+            let mut touched_cross_device = false;
 
             for src in &src_paths {
+                control.check_pause_or_cancel()?;
                 let Some(name) = src.file_name() else {
                     continue;
                 };
-                let target = dest_dir.join(name);
+                let src_meta = fs::symlink_metadata(src)?;
+                let is_dir = src_meta.file_type().is_dir();
+                if is_dir && is_descendant_or_same(src, &dest_dir) {
+                    return Err(VfsError::Other(format!(
+                        "Cannot copy folder '{}' into itself.",
+                        name.to_string_lossy()
+                    )));
+                }
+                if !is_same_device(src, &dest_dir) {
+                    touched_cross_device = true;
+                }
+
+                let same_dir = src.parent() == Some(dest_dir.as_path());
+                let (target, skip_existing_check) = if same_dir {
+                    (
+                        unique_copy_destination(&dest_dir, &name.to_string_lossy(), is_dir),
+                        true,
+                    )
+                } else {
+                    (dest_dir.join(name), false)
+                };
                 copy_entry_recursive(
                     op_id,
                     label,
@@ -294,8 +413,11 @@ fn execute_op(
                     items_total,
                     start,
                     &mut last_emit,
-                    false,
+                    skip_existing_check,
                 )?;
+            }
+            if touched_cross_device {
+                sync_destination_fs(&dest_dir);
             }
             Ok(None)
         }
@@ -303,6 +425,25 @@ fn execute_op(
             sources,
             destination_dir,
         } => {
+            let all_local = destination_dir.is_local_file()
+                && sources.iter().all(ScribaUri::is_local_file);
+            if !all_local {
+                let mut conflict_state = ConflictState { apply_all: None };
+                gio_move_sources(
+                    op_id,
+                    label,
+                    &sources,
+                    &destination_dir,
+                    control,
+                    &mut conflict_state,
+                    conflict_tx,
+                    progress_tx,
+                    start,
+                    &mut last_emit,
+                )?;
+                return Ok(None);
+            }
+
             let dest_dir = destination_dir
                 .to_local_path()
                 .ok_or_else(|| VfsError::UnsupportedScheme(destination_dir.scheme().into()))?;
@@ -320,6 +461,14 @@ fn execute_op(
                 let Some(name) = src.file_name() else {
                     continue;
                 };
+                let src_meta = fs::symlink_metadata(src)?;
+                let is_dir = src_meta.file_type().is_dir();
+                if is_dir && is_descendant_or_same(src, &dest_dir) {
+                    return Err(VfsError::Other(format!(
+                        "Cannot move folder '{}' into itself.",
+                        name.to_string_lossy()
+                    )));
+                }
                 let mut target = dest_dir.join(name);
                 if src == &target {
                     continue;
@@ -342,7 +491,13 @@ fn execute_op(
                             continue;
                         }
                         ConflictResolution::Rename(new_name) => {
-                            target = dest_dir.join(new_name);
+                            let candidate = dest_dir.join(&new_name);
+                            target = if candidate.exists() || fs::symlink_metadata(&candidate).is_ok()
+                            {
+                                unique_copy_destination(&dest_dir, &new_name, is_dir)
+                            } else {
+                                candidate
+                            };
                         }
                         ConflictResolution::CancelAll => return Err(VfsError::Cancelled),
                     }
@@ -365,6 +520,8 @@ fn execute_op(
                         &mut last_emit,
                         true,
                     )?;
+                    // Flush destination filesystem before removing the source on cross-device move.
+                    sync_destination_fs(&dest_dir);
                     remove_any(src)?;
                 } else {
                     items_done += 1;
@@ -386,10 +543,16 @@ fn execute_op(
         FileOperation::DeletePermanent { targets } => {
             for uri in targets {
                 control.check_pause_or_cancel()?;
-                let path = uri
-                    .to_local_path()
-                    .ok_or_else(|| VfsError::UnsupportedScheme(uri.scheme().into()))?;
-                remove_any(&path)?;
+                if let Some(path) = uri.to_local_path() {
+                    remove_any(&path)?;
+                } else if let Some(provider) = vfs {
+                    smol::block_on(provider.delete_permanent(&uri))?;
+                } else {
+                    let gfile = gio::File::for_uri(uri.as_str());
+                    gfile
+                        .delete(None::<&gio::Cancellable>)
+                        .map_err(|e| VfsError::Io(format!("delete failed for {uri}: {e}")))?;
+                }
             }
             Ok(None)
         }
@@ -466,6 +629,356 @@ fn execute_op(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn gio_copy_sources(
+    op_id: OpId,
+    label: &str,
+    sources: &[ScribaUri],
+    destination_dir: &ScribaUri,
+    control: &OpControl,
+    conflict_state: &mut ConflictState,
+    conflict_tx: &async_channel::Sender<ConflictRequest>,
+    progress_tx: &ProgressBroadcaster,
+    start: Instant,
+    last_emit: &mut Instant,
+) -> Result<(), VfsError> {
+    let dest_root = gio::File::for_uri(destination_dir.as_str());
+    let mut bytes_done = 0u64;
+    let mut items_done = 0usize;
+
+    for src_uri in sources {
+        control.check_pause_or_cancel()?;
+        let src_file = gio::File::for_uri(src_uri.as_str());
+        let name = src_uri
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .or_else(|| src_file.basename().map(|b| b.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "item".into());
+        let dst_uri = destination_dir.join(&name);
+        let dst_file = dest_root.child(&name);
+        gio_copy_entry_recursive(
+            op_id,
+            label,
+            &src_file,
+            src_uri,
+            &dst_file,
+            &dst_uri,
+            control,
+            conflict_state,
+            conflict_tx,
+            progress_tx,
+            &mut bytes_done,
+            &mut items_done,
+            start,
+            last_emit,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gio_copy_entry_recursive(
+    op_id: OpId,
+    label: &str,
+    src_file: &gio::File,
+    src_uri: &ScribaUri,
+    dst_file: &gio::File,
+    dst_uri: &ScribaUri,
+    control: &OpControl,
+    conflict_state: &mut ConflictState,
+    conflict_tx: &async_channel::Sender<ConflictRequest>,
+    progress_tx: &ProgressBroadcaster,
+    bytes_done: &mut u64,
+    items_done: &mut usize,
+    start: Instant,
+    last_emit: &mut Instant,
+) -> Result<(), VfsError> {
+    control.check_pause_or_cancel()?;
+    let info = src_file
+        .query_info(
+            "standard::type,standard::size,standard::name",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            None::<&gio::Cancellable>,
+        )
+        .map_err(|e| VfsError::Io(format!("stat failed for {src_uri}: {e}")))?;
+
+    if info.file_type() == gio::FileType::Directory {
+        if let Err(err) = dst_file.make_directory_with_parents(None::<&gio::Cancellable>)
+            && !err.matches(gio::IOErrorEnum::Exists)
+        {
+            return Err(VfsError::Io(format!(
+                "mkdir failed for {dst_uri}: {err}"
+            )));
+        }
+        *items_done += 1;
+
+        let enumerator = src_file
+            .enumerate_children(
+                "standard::name,standard::type,standard::size",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                None::<&gio::Cancellable>,
+            )
+            .map_err(|e| VfsError::Io(format!("enumerate failed for {src_uri}: {e}")))?;
+
+        while let Some(child_info) = enumerator
+            .next_file(None::<&gio::Cancellable>)
+            .map_err(|e| VfsError::Io(format!("read dir failed for {src_uri}: {e}")))?
+        {
+            let child_name = child_info.name().to_string_lossy().into_owned();
+            let child_src_file = src_file.child(&child_name);
+            let child_src_uri = src_uri.join(&child_name);
+            let child_dst_file = dst_file.child(&child_name);
+            let child_dst_uri = dst_uri.join(&child_name);
+            gio_copy_entry_recursive(
+                op_id,
+                label,
+                &child_src_file,
+                &child_src_uri,
+                &child_dst_file,
+                &child_dst_uri,
+                control,
+                conflict_state,
+                conflict_tx,
+                progress_tx,
+                bytes_done,
+                items_done,
+                start,
+                last_emit,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let mut actual_dst_file = dst_file.clone();
+    let mut actual_dst_uri = dst_uri.clone();
+    let mut overwrite = false;
+    let src_size = info.size().max(0) as u64;
+
+    if let Ok(dst_info) = actual_dst_file.query_info(
+        "standard::size",
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        None::<&gio::Cancellable>,
+    ) {
+        let dst_size = dst_info.size().max(0) as u64;
+        match resolve_uri_conflict(
+            op_id,
+            src_uri.clone(),
+            actual_dst_uri.clone(),
+            src_size,
+            dst_size,
+            conflict_state,
+            conflict_tx,
+            progress_tx,
+            label,
+        )? {
+            ConflictResolution::Overwrite => overwrite = true,
+            ConflictResolution::Skip => {
+                *items_done += 1;
+                return Ok(());
+            }
+            ConflictResolution::Rename(new_name) => {
+                if let Some(parent_uri) = actual_dst_uri.parent()
+                    && let Some(parent_file) = actual_dst_file.parent()
+                {
+                    actual_dst_uri = parent_uri.join(&new_name);
+                    actual_dst_file = parent_file.child(&new_name);
+                }
+            }
+            ConflictResolution::CancelAll => return Err(VfsError::Cancelled),
+        }
+    }
+
+    let flags = if overwrite {
+        gio::FileCopyFlags::OVERWRITE | gio::FileCopyFlags::NOFOLLOW_SYMLINKS
+    } else {
+        gio::FileCopyFlags::NOFOLLOW_SYMLINKS
+    };
+    let cancellable = gio::Cancellable::new();
+    let mut last_reported = 0u64;
+    let current_name = src_uri.file_name().unwrap_or_default();
+
+    src_file
+        .copy(
+            &actual_dst_file,
+            flags,
+            Some(&cancellable),
+            Some(&mut |current, _total| {
+                if control.is_cancelled() {
+                    cancellable.cancel();
+                    return;
+                }
+                let cur = current.max(0) as u64;
+                let delta = cur.saturating_sub(last_reported);
+                last_reported = cur;
+                *bytes_done += delta;
+                let now = Instant::now();
+                if now.duration_since(*last_emit) >= PROGRESS_THROTTLE {
+                    *last_emit = now;
+                    let secs = now.duration_since(start).as_secs_f64().max(0.001);
+                    progress_tx.try_send(OpProgress {
+                        op_id,
+                        label: label.to_string(),
+                        state: OpState::Running,
+                        bytes_done: *bytes_done,
+                        bytes_total: None,
+                        items_done: *items_done,
+                        items_total: None,
+                        current_item: Some(current_name.clone()),
+                        bytes_per_sec: (*bytes_done as f64 / secs) as u64,
+                        result_uri: None,
+                    });
+                }
+            }),
+        )
+        .map_err(|e| {
+            if control.is_cancelled() || e.matches(gio::IOErrorEnum::Cancelled) {
+                VfsError::Cancelled
+            } else {
+                VfsError::Io(format!("copy failed for {src_uri} -> {actual_dst_uri}: {e}"))
+            }
+        })?;
+
+    *items_done += 1;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gio_move_sources(
+    op_id: OpId,
+    label: &str,
+    sources: &[ScribaUri],
+    destination_dir: &ScribaUri,
+    control: &OpControl,
+    conflict_state: &mut ConflictState,
+    conflict_tx: &async_channel::Sender<ConflictRequest>,
+    progress_tx: &ProgressBroadcaster,
+    start: Instant,
+    last_emit: &mut Instant,
+) -> Result<(), VfsError> {
+    let dest_root = gio::File::for_uri(destination_dir.as_str());
+    let mut bytes_done = 0u64;
+    let mut items_done = 0usize;
+
+    for src_uri in sources {
+        control.check_pause_or_cancel()?;
+        let src_file = gio::File::for_uri(src_uri.as_str());
+        let name = src_uri
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .or_else(|| src_file.basename().map(|b| b.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "item".into());
+        let mut dst_uri = destination_dir.join(&name);
+        let mut dst_file = dest_root.child(&name);
+        let mut overwrite = false;
+
+        if let Ok(dst_info) = dst_file.query_info(
+            "standard::size",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            None::<&gio::Cancellable>,
+        ) {
+            let src_size = src_file
+                .query_info(
+                    "standard::size",
+                    gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                    None::<&gio::Cancellable>,
+                )
+                .map(|i| i.size().max(0) as u64)
+                .unwrap_or(0);
+            let dst_size = dst_info.size().max(0) as u64;
+            match resolve_uri_conflict(
+                op_id,
+                src_uri.clone(),
+                dst_uri.clone(),
+                src_size,
+                dst_size,
+                conflict_state,
+                conflict_tx,
+                progress_tx,
+                label,
+            )? {
+                ConflictResolution::Overwrite => overwrite = true,
+                ConflictResolution::Skip => {
+                    items_done += 1;
+                    continue;
+                }
+                ConflictResolution::Rename(new_name) => {
+                    dst_uri = destination_dir.join(&new_name);
+                    dst_file = dest_root.child(&new_name);
+                }
+                ConflictResolution::CancelAll => return Err(VfsError::Cancelled),
+            }
+        }
+
+        let flags = if overwrite {
+            gio::FileCopyFlags::OVERWRITE | gio::FileCopyFlags::NOFOLLOW_SYMLINKS
+        } else {
+            gio::FileCopyFlags::NOFOLLOW_SYMLINKS
+        };
+        let cancellable = gio::Cancellable::new();
+        let move_res = src_file.move_(
+            &dst_file,
+            flags,
+            Some(&cancellable),
+            None,
+        );
+        if let Err(err) = move_res {
+            if control.is_cancelled() || err.matches(gio::IOErrorEnum::Cancelled) {
+                return Err(VfsError::Cancelled);
+            }
+            // Fallback: copy recursively then delete source.
+            gio_copy_entry_recursive(
+                op_id,
+                label,
+                &src_file,
+                src_uri,
+                &dst_file,
+                &dst_uri,
+                control,
+                conflict_state,
+                conflict_tx,
+                progress_tx,
+                &mut bytes_done,
+                &mut items_done,
+                start,
+                last_emit,
+            )?;
+            gio_delete_recursive(&src_file, control)?;
+        } else {
+            items_done += 1;
+        }
+    }
+    Ok(())
+}
+
+fn gio_delete_recursive(file: &gio::File, control: &OpControl) -> Result<(), VfsError> {
+    control.check_pause_or_cancel()?;
+    let info = file
+        .query_info(
+            "standard::type",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            None::<&gio::Cancellable>,
+        )
+        .map_err(|e| VfsError::Io(e.to_string()))?;
+    if info.file_type() == gio::FileType::Directory {
+        let enumerator = file
+            .enumerate_children(
+                "standard::name",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                None::<&gio::Cancellable>,
+            )
+            .map_err(|e| VfsError::Io(e.to_string()))?;
+        while let Some(child_info) = enumerator
+            .next_file(None::<&gio::Cancellable>)
+            .map_err(|e| VfsError::Io(e.to_string()))?
+        {
+            let child = file.child(child_info.name());
+            gio_delete_recursive(&child, control)?;
+        }
+    }
+    file.delete(None::<&gio::Cancellable>)
+        .map_err(|e| VfsError::Io(e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_entry_recursive(
     op_id: OpId,
     label: &str,
@@ -487,7 +1000,41 @@ fn copy_entry_recursive(
     let meta = fs::symlink_metadata(src)?;
 
     if meta.file_type().is_dir() {
-        fs::create_dir_all(dst)?;
+        if is_descendant_or_same(src, dst) {
+            return Err(VfsError::Other(format!(
+                "Cannot copy folder '{}' into itself.",
+                src.display()
+            )));
+        }
+        let mut actual_dst = dst.to_path_buf();
+        if !skip_existing_check
+            && let Ok(dst_meta) = fs::symlink_metadata(&actual_dst)
+            && !dst_meta.file_type().is_dir()
+        {
+            match resolve_conflict(
+                op_id,
+                src,
+                &actual_dst,
+                conflict_state,
+                conflict_tx,
+                progress_tx,
+                label,
+            )? {
+                ConflictResolution::Overwrite => {
+                    remove_any(&actual_dst)?;
+                }
+                ConflictResolution::Skip => {
+                    *items_done += 1;
+                    return Ok(());
+                }
+                ConflictResolution::Rename(new_name) => {
+                    let parent = actual_dst.parent().unwrap_or_else(|| Path::new("/"));
+                    actual_dst = unique_copy_destination(parent, &new_name, true);
+                }
+                ConflictResolution::CancelAll => return Err(VfsError::Cancelled),
+            }
+        }
+        fs::create_dir_all(&actual_dst)?;
         *items_done += 1;
         for entry in fs::read_dir(src)? {
             let de = entry?;
@@ -495,7 +1042,7 @@ fn copy_entry_recursive(
                 op_id,
                 label,
                 &de.path(),
-                &dst.join(de.file_name()),
+                &actual_dst.join(de.file_name()),
                 control,
                 conflict_state,
                 conflict_tx,
@@ -514,6 +1061,9 @@ fn copy_entry_recursive(
 
     let mut actual_dst = dst.to_path_buf();
     if !skip_existing_check && (actual_dst.exists() || fs::symlink_metadata(&actual_dst).is_ok()) {
+        let dst_is_dir = fs::symlink_metadata(&actual_dst)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
         match resolve_conflict(
             op_id,
             src,
@@ -523,14 +1073,23 @@ fn copy_entry_recursive(
             progress_tx,
             label,
         )? {
-            ConflictResolution::Overwrite => {}
+            ConflictResolution::Overwrite => {
+                if dst_is_dir {
+                    remove_any(&actual_dst)?;
+                }
+            }
             ConflictResolution::Skip => {
                 *items_done += 1;
                 return Ok(());
             }
             ConflictResolution::Rename(new_name) => {
                 let parent = actual_dst.parent().unwrap_or_else(|| Path::new("/"));
-                actual_dst = parent.join(new_name);
+                let candidate = parent.join(&new_name);
+                actual_dst = if candidate.exists() || fs::symlink_metadata(&candidate).is_ok() {
+                    unique_copy_destination(parent, &new_name, false)
+                } else {
+                    candidate
+                };
             }
             ConflictResolution::CancelAll => return Err(VfsError::Cancelled),
         }
@@ -566,14 +1125,40 @@ fn copy_entry_recursive(
     Ok(())
 }
 
+fn chmod_u_rwx_recursive(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.file_type().is_dir() {
+        let mode = meta.permissions().mode() | 0o700;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                chmod_u_rwx_recursive(&entry.path());
+            }
+        }
+    }
+}
+
 fn remove_any(path: &Path) -> Result<(), VfsError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_dir() {
-        fs::remove_dir_all(path)?;
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                chmod_u_rwx_recursive(path);
+                fs::remove_dir_all(path)?;
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
     } else {
         fs::remove_file(path)?;
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -911,5 +1496,88 @@ mod tests {
         assert_eq!(rx1.recv_blocking().unwrap().op_id, OpId(42));
         assert_eq!(rx2.recv_blocking().unwrap().op_id, OpId(42));
         assert_eq!(broadcaster.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn same_dir_copy_auto_duplicates_without_truncating_source() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("report.txt");
+        fs::write(&src, b"important data").unwrap();
+
+        let engine = OpQueueEngine::new(Arc::new(DummyInterop));
+        let rx = engine.subscribe_progress();
+        let op_id = engine.enqueue(FileOperation::Copy {
+            sources: vec![ScribaUri::from_local_path(&src)],
+            destination_dir: ScribaUri::from_local_path(tmp.path()),
+        });
+        while let Ok(p) = rx.recv_blocking() {
+            if p.op_id == op_id && matches!(p.state, OpState::Completed | OpState::Failed(_)) {
+                assert_eq!(p.state, OpState::Completed);
+                break;
+            }
+        }
+        assert_eq!(fs::read_to_string(&src).unwrap(), "important data");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("report (copy).txt")).unwrap(),
+            "important data"
+        );
+    }
+
+    #[test]
+    fn copy_folder_into_itself_fails_cleanly_and_self_overwrite_is_safe() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("folder");
+        let child = dir.join("sub");
+        fs::create_dir_all(&child).unwrap();
+        let file = dir.join("hello.txt");
+        fs::write(&file, b"keep me").unwrap();
+
+        // Direct self-overwrite in copy_file_fast must not truncate source.
+        copy_file_fast(&file, &file, &OpControl::new(), |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
+
+        // Copying folder into its own descendant must return an error immediately.
+        let engine = OpQueueEngine::new(Arc::new(DummyInterop));
+        let rx = engine.subscribe_progress();
+        let op_id = engine.enqueue(FileOperation::Copy {
+            sources: vec![ScribaUri::from_local_path(&dir)],
+            destination_dir: ScribaUri::from_local_path(&child),
+        });
+        let mut failed = false;
+        while let Ok(p) = rx.recv_blocking() {
+            if p.op_id == op_id {
+                match p.state {
+                    OpState::Failed(_) => {
+                        failed = true;
+                        break;
+                    }
+                    OpState::Completed | OpState::Cancelled => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(failed, "copying folder into itself must fail");
+    }
+
+    #[test]
+    fn delete_permanent_removes_readonly_directory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ro_dir = tmp.path().join("locked_dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::write(ro_dir.join("file.txt"), b"data").unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let engine = OpQueueEngine::new(Arc::new(DummyInterop));
+        let rx = engine.subscribe_progress();
+        let op_id = engine.enqueue(FileOperation::DeletePermanent {
+            targets: vec![ScribaUri::from_local_path(&ro_dir)],
+        });
+        while let Ok(p) = rx.recv_blocking() {
+            if p.op_id == op_id && matches!(p.state, OpState::Completed | OpState::Failed(_)) {
+                assert_eq!(p.state, OpState::Completed);
+                break;
+            }
+        }
+        assert!(!ro_dir.exists());
     }
 }

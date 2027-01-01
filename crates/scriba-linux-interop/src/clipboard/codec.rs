@@ -16,7 +16,8 @@ pub fn encode_gnome_copied_files(payload: &FileClipboardPayload) -> String {
 
 /// Decodes GNOME's `x-special/gnome-copied-files` payload.
 pub fn decode_gnome_copied_files(raw: &str) -> Option<FileClipboardPayload> {
-    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let cleaned = raw.replace('\0', "");
+    let mut lines = cleaned.lines().map(str::trim).filter(|l| !l.is_empty());
     let action = match lines.next()? {
         "copy" => ClipboardAction::Copy,
         "cut" => ClipboardAction::Cut,
@@ -41,7 +42,9 @@ pub fn encode_uri_list(uris: &[ScribaUri]) -> String {
 
 /// Decodes RFC 2483 `text/uri-list` (ignoring blank lines and `#` comments).
 pub fn decode_uri_list(raw: &str) -> Vec<ScribaUri> {
-    raw.lines()
+    let cleaned = raw.replace('\0', "");
+    cleaned
+        .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| ScribaUri::parse(l).ok())
@@ -72,5 +75,20 @@ mod tests {
         let uris = decode_uri_list(raw);
         assert_eq!(uris.len(), 2);
         assert_eq!(uris[1].display_path(), "/tmp/b c.txt");
+    }
+
+    #[test]
+    fn decoders_strip_embedded_nul_bytes() {
+        let gnome = "copy\nfile:///tmp/a.txt\0\nfile:///tmp/b.txt\0";
+        let decoded = decode_gnome_copied_files(gnome).unwrap();
+        assert_eq!(decoded.action, ClipboardAction::Copy);
+        assert_eq!(decoded.uris.len(), 2);
+        assert_eq!(decoded.uris[0].display_path(), "/tmp/a.txt");
+        assert_eq!(decoded.uris[1].display_path(), "/tmp/b.txt");
+
+        let uri_list = "file:///tmp/one.txt\0\r\nfile:///tmp/two.txt\0";
+        let uris = decode_uri_list(uri_list);
+        assert_eq!(uris.len(), 2);
+        assert_eq!(uris[1].display_path(), "/tmp/two.txt");
     }
 }

@@ -23,6 +23,8 @@ impl LocalGitProvider {
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<Output, VfsError> {
     Command::new("git")
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -364,19 +366,33 @@ fn working_diff_sync(
                 truncated: false,
             });
         }
-        let bytes = std::fs::read(&full)
-            .map_err(|e| VfsError::Io(format!("read untracked file failed: {e}")))?;
+        let mut bytes = Vec::new();
+        {
+            use std::io::Read;
+            let file = std::fs::File::open(&full)
+                .map_err(|e| VfsError::Io(format!("read untracked file failed: {e}")))?;
+            file.take((MAX_UNTRACKED_PREVIEW_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| VfsError::Io(format!("read untracked file failed: {e}")))?;
+        }
         let truncated_bytes = bytes.len() > MAX_UNTRACKED_PREVIEW_BYTES;
         let slice = &bytes[..bytes.len().min(MAX_UNTRACKED_PREVIEW_BYTES)];
-        let Ok(text) = std::str::from_utf8(slice) else {
-            return Ok(GitDiffView {
-                title: rel_path.to_string(),
-                lines: vec![GitDiffLine {
-                    kind: GitDiffLineKind::Context,
-                    text: "Binary or non-UTF-8 file".into(),
-                }],
-                truncated: false,
-            });
+        let text = match std::str::from_utf8(slice) {
+            Ok(s) => s,
+            Err(err) if truncated_bytes && err.error_len().is_none() && err.valid_up_to() > 0 => {
+                // Multi-byte UTF-8 character was split right at the 32 KiB preview boundary.
+                std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => {
+                return Ok(GitDiffView {
+                    title: rel_path.to_string(),
+                    lines: vec![GitDiffLine {
+                        kind: GitDiffLineKind::Context,
+                        text: "Binary or non-UTF-8 file".into(),
+                    }],
+                    truncated: false,
+                });
+            }
         };
         let mut lines = Vec::new();
         let mut truncated = truncated_bytes;
@@ -397,7 +413,7 @@ fn working_diff_sync(
         });
     }
 
-    let mut args = vec!["diff", "--no-color"];
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
     if staged {
         args.push("--cached");
     }
@@ -413,14 +429,26 @@ fn working_diff_sync(
 }
 
 fn commit_diff_sync(repo_root: &Path, sha: &str) -> Result<GitDiffView, VfsError> {
+    if sha.is_empty() || sha.starts_with('-') {
+        return Err(VfsError::Other("invalid commit revision".into()));
+    }
     let out = ensure_ok(
         run_git(
             repo_root,
-            &["show", "--stat", "--patch", "--no-color", "--format=medium", sha],
+            &[
+                "show",
+                "--stat",
+                "--patch",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--format=medium",
+                sha,
+            ],
         )?,
         "git show failed",
     )?;
-    let short = &sha[..sha.len().min(7)];
+    let short: String = sha.chars().take(7).collect();
     Ok(parse_diff_lines(
         format!("commit {short}"),
         &String::from_utf8_lossy(&out.stdout),
@@ -637,9 +665,13 @@ impl GitProvider for LocalGitProvider {
                 let res = run_git(&root, &args)?;
                 if !res.status.success() {
                     // Unborn HEAD fallback (initial commit not yet created).
-                    let mut rm_args = vec!["rm", "--cached", "-r", "--"];
-                    rm_args.extend(refs);
-                    ensure_ok(run_git(&root, &rm_args)?, "git unstage failed")?;
+                    if !ref_exists(&root, "HEAD") {
+                        let mut rm_args = vec!["rm", "--cached", "-r", "--"];
+                        rm_args.extend(refs);
+                        ensure_ok(run_git(&root, &rm_args)?, "git unstage failed")?;
+                    } else {
+                        ensure_ok(res, "git unstage failed")?;
+                    }
                 }
                 Ok(())
             })
@@ -653,10 +685,14 @@ impl GitProvider for LocalGitProvider {
             smol::unblock(move || {
                 let res = run_git(&root, &["reset", "HEAD"])?;
                 if !res.status.success() {
-                    ensure_ok(
-                        run_git(&root, &["rm", "--cached", "-r", "."])?,
-                        "git unstage all failed",
-                    )?;
+                    if !ref_exists(&root, "HEAD") {
+                        ensure_ok(
+                            run_git(&root, &["rm", "--cached", "-r", "."])?,
+                            "git unstage all failed",
+                        )?;
+                    } else {
+                        ensure_ok(res, "git unstage all failed")?;
+                    }
                 }
                 Ok(())
             })
@@ -744,19 +780,7 @@ impl GitProvider for LocalGitProvider {
         let url = clone_url.to_string();
         let dest = dest_dir.to_path_buf();
         Box::pin(async move {
-            smol::unblock(move || {
-                let parent = dest.parent().unwrap_or(Path::new("/"));
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| VfsError::Io(format!("create clone parent failed: {e}")))?;
-                let out = Command::new("git")
-                    .args(["clone", &url])
-                    .arg(&dest)
-                    .output()
-                    .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
-                ensure_ok(out, "git clone failed")?;
-                Ok(dest)
-            })
-            .await
+            smol::unblock(move || clone_repo_partial_sync(&url, &dest, "")).await
         })
     }
 
@@ -776,14 +800,25 @@ impl GitProvider for LocalGitProvider {
 }
 
 fn clone_repo_partial_sync(url: &str, dest: &Path, subpath: &str) -> Result<PathBuf, VfsError> {
+    if url.trim().is_empty() || url.trim_start().starts_with('-') {
+        return Err(VfsError::Other("invalid clone URL".into()));
+    }
+    if dest.exists() || std::fs::symlink_metadata(dest).is_ok() {
+        return Err(VfsError::AlreadyExists(dest.display().to_string()));
+    }
     let clean_subpath = subpath.trim_matches('/');
-    let parent = dest.parent().unwrap_or(Path::new("/"));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| VfsError::Io(format!("create clone parent failed: {e}")))?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| VfsError::Io(format!("create clone parent failed: {e}")))?;
+    }
 
     if clean_subpath.is_empty() {
         let out = Command::new("git")
-            .args(["clone", url])
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["clone", "--", url])
             .arg(dest)
             .output()
             .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
@@ -792,7 +827,9 @@ fn clone_repo_partial_sync(url: &str, dest: &Path, subpath: &str) -> Result<Path
     }
 
     let first = Command::new("git")
-        .args(["clone", "--filter=blob:none", "--sparse", "--no-checkout", url])
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["clone", "--filter=blob:none", "--sparse", "--no-checkout", "--", url])
         .arg(dest)
         .output()
         .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
@@ -800,7 +837,9 @@ fn clone_repo_partial_sync(url: &str, dest: &Path, subpath: &str) -> Result<Path
     if !first.status.success() {
         let _ = std::fs::remove_dir_all(dest);
         let fallback = Command::new("git")
-            .args(["clone", "--sparse", "--no-checkout", url])
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["clone", "--sparse", "--no-checkout", "--", url])
             .arg(dest)
             .output()
             .map_err(|e| VfsError::Io(format!("failed to spawn git clone: {e}")))?;
@@ -811,6 +850,8 @@ fn clone_repo_partial_sync(url: &str, dest: &Path, subpath: &str) -> Result<Path
     }
 
     let sparse_out = Command::new("git")
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(dest)
         .args(["sparse-checkout", "set", "--cone", "--", clean_subpath])
@@ -822,6 +863,8 @@ fn clone_repo_partial_sync(url: &str, dest: &Path, subpath: &str) -> Result<Path
     }
 
     let checkout_out = Command::new("git")
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(dest)
         .args(["checkout"])
@@ -997,5 +1040,30 @@ mod tests {
         assert!(dest.join(".git").is_dir());
         assert!(dest.join("alpha/keep.txt").is_file());
         assert!(!dest.join("beta").exists());
+    }
+
+    #[test]
+    fn clone_refuses_to_overwrite_existing_dir_and_rejects_flag_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        let sentinel = existing.join("precious.txt");
+        std::fs::write(&sentinel, "do not delete").unwrap();
+
+        let err = clone_repo_partial_sync("https://invalid.example/repo.git", &existing, "sub");
+        assert!(matches!(err, Err(VfsError::AlreadyExists(_))));
+        assert!(sentinel.is_file(), "pre-existing directory must never be deleted");
+
+        let flag_err = clone_repo_partial_sync("--upload-pack=sh", &tmp.path().join("x"), "");
+        assert!(flag_err.is_err());
+    }
+
+    #[test]
+    fn commit_diff_rejects_leading_dash_and_slices_utf8_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = commit_diff_sync(tmp.path(), "--help");
+        assert!(err.is_err());
+        let short_utf8: String = "ăîșțâéüñ".chars().take(7).collect();
+        assert_eq!(short_utf8.chars().count(), 7);
     }
 }

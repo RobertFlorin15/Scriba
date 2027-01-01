@@ -517,6 +517,9 @@ impl GoogleDriveProvider {
                 "Google Drive session expired — please sign in again".into(),
             ));
         }
+        if status == 416 && max_bytes.is_some() {
+            return Ok((Vec::new(), None));
+        }
         if status >= 400 {
             let body = resp.into_body().read_to_string().unwrap_or_default();
             return Err(VfsError::Other(extract_google_error(&body, status)));
@@ -538,6 +541,11 @@ impl GoogleDriveProvider {
                 .take(MAX_COPY_BYTES + 1)
                 .read_to_end(&mut out)
                 .map_err(|e| VfsError::Io(format!("reading Drive download: {e}")))?;
+            if out.len() as u64 > MAX_COPY_BYTES {
+                return Err(VfsError::Other(
+                    "File exceeds 50 MB download limit — download in Google Drive web".into(),
+                ));
+            }
         }
         Ok((out, content_type))
     }
@@ -878,7 +886,10 @@ impl GoogleDriveProvider {
             ));
         } else {
             (
-                format!("{DRIVE_API_BASE}/files/{}?alt=media", urlencode(&meta.id)),
+                format!(
+                    "{DRIVE_API_BASE}/files/{}?alt=media&supportsAllDrives=true",
+                    urlencode(&meta.id)
+                ),
                 sanitize_local_name(name),
             )
         };
@@ -961,7 +972,9 @@ impl GoogleDriveProvider {
             .map_err(|e| VfsError::Io(format!("read upload file failed: {e}")))?;
         let body = build_multipart_upload_body(&name, parent_id, &data);
         let token = self.ensure_access_token()?;
-        let url = format!("{DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name");
+        let url = format!(
+            "{DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name&supportsAllDrives=true"
+        );
         let resp = self
             .agent
             .post(&url)
@@ -988,10 +1001,16 @@ impl GoogleDriveProvider {
     ) -> Result<(), VfsError> {
         if *uploaded >= MAX_UPLOAD_FILES {
             return Err(VfsError::Other(
-                "Upload limit reached (200 files per paste)".into(),
+                "Upload limit reached (200 items per paste)".into(),
             ));
         }
-        if path.is_dir() {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| VfsError::Io(format!("stat upload path failed: {e}")))?;
+        if meta.file_type().is_symlink() {
+            tracing::warn!(path = %path.display(), "skipping symlink during Google Drive upload");
+            return Ok(());
+        }
+        if meta.file_type().is_dir() {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -1001,7 +1020,11 @@ impl GoogleDriveProvider {
                 "mimeType": FOLDER_MIME,
                 "parents": [parent_id],
             });
-            let created = self.api_post_json(&format!("{DRIVE_API_BASE}/files?fields=id"), &payload)?;
+            let created = self.api_post_json(
+                &format!("{DRIVE_API_BASE}/files?fields=id&supportsAllDrives=true"),
+                &payload,
+            )?;
+            *uploaded += 1;
             let new_id = created
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -1012,7 +1035,7 @@ impl GoogleDriveProvider {
                 let entry = entry.map_err(|e| VfsError::Io(e.to_string()))?;
                 self.upload_path_recursive(&entry.path(), new_id, uploaded)?;
             }
-        } else if path.is_file() {
+        } else if meta.file_type().is_file() {
             *uploaded += self.upload_file_sync(path, parent_id)?;
         }
         Ok(())
@@ -1077,16 +1100,18 @@ impl GoogleDriveProvider {
                     let mut line = String::new();
                     let mut reader = BufReader::new(&stream);
                     let _ = reader.read_line(&mut line);
-                    let (parsed_code, parsed_state, parsed_err) = parse_oauth_callback_request(&line);
-                    if let Some(err) = parsed_err {
-                        let _ = write_oauth_html(
-                            &mut stream,
-                            "400 Bad Request",
-                            "Google Sign-In Cancelled",
-                            &err,
-                        );
-                        return Err(VfsError::PermissionDenied(err));
+                    // Drain HTTP request headers so the browser doesn't get a TCP reset.
+                    let mut hdr = String::new();
+                    loop {
+                        hdr.clear();
+                        match reader.read_line(&mut hdr) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                            Ok(_) => {}
+                        }
                     }
+                    drop(reader);
+                    let (parsed_code, parsed_state, parsed_err) = parse_oauth_callback_request(&line);
                     if parsed_state.as_deref() != Some(state_token.as_str()) {
                         let _ = write_oauth_html(
                             &mut stream,
@@ -1095,6 +1120,15 @@ impl GoogleDriveProvider {
                             "Please retry signing in from Scriba.",
                         );
                         continue;
+                    }
+                    if let Some(err) = parsed_err {
+                        let _ = write_oauth_html(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Google Sign-In Cancelled",
+                            &err,
+                        );
+                        return Err(VfsError::PermissionDenied(err));
                     }
                     if let Some(code) = parsed_code {
                         let _ = write_oauth_html(
@@ -1202,22 +1236,34 @@ fn parse_oauth_callback_request(line: &str) -> (Option<String>, Option<String>, 
     (code, state, error)
 }
 
-fn write_oauth_html(stream: &mut impl Write, status: &str, title: &str, body: &str) -> std::io::Result<()> {
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn write_oauth_html(stream: &mut std::net::TcpStream, status: &str, title: &str, body: &str) -> std::io::Result<()> {
+    let safe_title = escape_html(title);
+    let safe_body = escape_html(body);
     let html = format!(
-        "<!doctype html><html><head><meta charset='utf-8'><title>{title}</title>\
+        "<!doctype html><html><head><meta charset='utf-8'><title>{safe_title}</title>\
          <style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
          background:#101315;color:#e6e8eb;font-family:system-ui,sans-serif;}}\
          .card{{padding:32px 36px;border-radius:14px;background:#14181a;border:1px solid #2a2f34;\
          max-width:420px;text-align:center;}}h1{{margin:0 0 8px;font-size:20px;}}\
          p{{margin:0;color:#8e949c;font-size:14px;line-height:1.5;}}</style></head>\
-         <body><div class='card'><h1>{title}</h1><p>{body}</p></div></body></html>"
+         <body><div class='card'><h1>{safe_title}</h1><p>{safe_body}</p></div></body></html>"
     );
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
         html.len()
     );
     stream.write_all(resp.as_bytes())?;
-    stream.flush()
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 fn extract_google_error(body: &str, status: u16) -> String {
@@ -1742,7 +1788,10 @@ impl GoogleDriveService for GoogleDriveProvider {
             smol::unblock(move || {
                 for uri in uris {
                     let meta = this.resolve_node(&uri)?;
-                    let url = format!("{DRIVE_API_BASE}/files/{}", urlencode(&meta.id));
+                    let url = format!(
+                        "{DRIVE_API_BASE}/files/{}?supportsAllDrives=true",
+                        urlencode(&meta.id)
+                    );
                     this.api_patch_json(&url, &serde_json::json!({ "trashed": true }))?;
                     if let Ok(mut st) = this.state.write() {
                         st.nodes.remove(&cache_key(&uri));
@@ -1874,7 +1923,7 @@ impl VfsProvider for GoogleDriveProvider {
                     "parents": [parent_meta.id],
                 });
                 let created = this.api_post_json(
-                    &format!("{DRIVE_API_BASE}/files?fields=id,webViewLink"),
+                    &format!("{DRIVE_API_BASE}/files?fields=id,webViewLink&supportsAllDrives=true"),
                     &payload,
                 )?;
                 if let Some(id) = created.get("id").and_then(|v| v.as_str()) {
@@ -1911,7 +1960,9 @@ impl VfsProvider for GoogleDriveProvider {
                 let parent_meta = this.resolve_node(&parent)?;
                 let body = build_multipart_upload_body(&name, &parent_meta.id, &[]);
                 let token = this.ensure_access_token()?;
-                let url = format!("{DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id");
+                let url = format!(
+                    "{DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id&supportsAllDrives=true"
+                );
                 let resp = this
                     .agent
                     .post(&url)
@@ -1943,7 +1994,10 @@ impl VfsProvider for GoogleDriveProvider {
                 let new_name = to
                     .file_name()
                     .ok_or_else(|| VfsError::InvalidUri("target name required".into()))?;
-                let url = format!("{DRIVE_API_BASE}/files/{}", urlencode(&meta.id));
+                let url = format!(
+                    "{DRIVE_API_BASE}/files/{}?supportsAllDrives=true",
+                    urlencode(&meta.id)
+                );
                 this.api_patch_json(&url, &serde_json::json!({ "name": new_name }))?;
                 if let Ok(mut st) = this.state.write() {
                     st.nodes.remove(&cache_key(&from));
@@ -1961,7 +2015,10 @@ impl VfsProvider for GoogleDriveProvider {
         Box::pin(async move {
             smol::unblock(move || {
                 let meta = this.resolve_node(&uri)?;
-                let url = format!("{DRIVE_API_BASE}/files/{}", urlencode(&meta.id));
+                let url = format!(
+                    "{DRIVE_API_BASE}/files/{}?supportsAllDrives=true",
+                    urlencode(&meta.id)
+                );
                 this.api_delete(&url)?;
                 if let Ok(mut st) = this.state.write() {
                     st.nodes.remove(&cache_key(&uri));
@@ -2003,7 +2060,10 @@ impl VfsProvider for GoogleDriveProvider {
                         "Preview unavailable — press Enter to open in Google Drive".into(),
                     ));
                 } else {
-                    format!("{DRIVE_API_BASE}/files/{}?alt=media", urlencode(&meta.id))
+                    format!(
+                        "{DRIVE_API_BASE}/files/{}?alt=media&supportsAllDrives=true",
+                        urlencode(&meta.id)
+                    )
                 };
                 let (mut bytes, _) = this.api_get_bytes(&url, Some(max_bytes))?;
                 bytes.truncate(max_bytes);
@@ -2128,5 +2188,13 @@ mod tests {
         assert!(text.contains("\"parents\":[\"root\"]"));
         assert!(text.contains("world"));
         assert!(text.contains(&format!("--{MULTIPART_BOUNDARY}--")));
+    }
+
+    #[test]
+    fn escapes_html_in_oauth_callback() {
+        assert_eq!(
+            escape_html("<script>alert(\"x&y\")</script>"),
+            "&lt;script&gt;alert(&quot;x&amp;y&quot;)&lt;/script&gt;"
+        );
     }
 }

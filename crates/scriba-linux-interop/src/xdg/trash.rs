@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -27,10 +28,13 @@ const TRASH_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
+const TRASH_ID_ENCODE_SET: &AsciiSet = &TRASH_ENCODE_SET.add(b':').add(b'/');
+
 /// Returns the user's home trash directory (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`).
 pub fn home_trash_dir() -> PathBuf {
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
         .unwrap_or_else(|| {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -40,8 +44,26 @@ pub fn home_trash_dir() -> PathBuf {
     data_home.join("Trash")
 }
 
+/// Returns the `$topdir` backing a trash root, handling both `.Trash/$uid` and `.Trash-$uid`.
+fn trash_topdir(trash_root: &Path) -> Option<&Path> {
+    let parent = trash_root.parent()?;
+    if parent.file_name().is_some_and(|n| n == ".Trash") {
+        parent.parent()
+    } else {
+        Some(parent)
+    }
+}
+
 /// Ensures `<trash_root>/files` and `<trash_root>/info` exist with mode `0o700`.
 fn ensure_trash_subdirs(trash_root: &Path) -> Result<(PathBuf, PathBuf), InteropError> {
+    if let Ok(meta) = fs::symlink_metadata(trash_root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(InteropError::PermissionDenied(format!(
+            "refusing symlinked trash directory: {}",
+            trash_root.display()
+        )));
+    }
     let files_dir = trash_root.join("files");
     let info_dir = trash_root.join("info");
     fs::create_dir_all(&files_dir)?;
@@ -57,18 +79,31 @@ pub fn all_trash_roots() -> Vec<PathBuf> {
     let uid = current_uid();
     let home = home_trash_dir();
     let mut roots = vec![home.clone()];
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    if let Ok(meta) = fs::metadata(&home) {
+        seen_inodes.insert((meta.dev(), meta.ino()));
+    }
+
+    let push_if_unique = |candidate: PathBuf, roots: &mut Vec<PathBuf>, seen: &mut HashSet<(u64, u64)>| {
+        if let Ok(smeta) = fs::symlink_metadata(&candidate)
+            && !smeta.file_type().is_symlink()
+            && smeta.file_type().is_dir()
+        {
+            let key = (smeta.dev(), smeta.ino());
+            if seen.insert(key) {
+                roots.push(candidate);
+            }
+        }
+    };
 
     for mount in mounted_roots() {
         let shared = mount.join(".Trash").join(uid.to_string());
-        if is_valid_shared_trash(&mount.join(".Trash")) && shared.is_dir() && !roots.contains(&shared)
-        {
-            roots.push(shared);
+        if is_valid_shared_trash(&mount.join(".Trash")) && shared.is_dir() {
+            push_if_unique(shared, &mut roots, &mut seen_inodes);
             continue;
         }
         let per_user = mount.join(format!(".Trash-{uid}"));
-        if per_user.is_dir() && !roots.contains(&per_user) {
-            roots.push(per_user);
-        }
+        push_if_unique(per_user, &mut roots, &mut seen_inodes);
     }
     roots
 }
@@ -84,17 +119,71 @@ fn is_valid_shared_trash(dot_trash: &Path) -> bool {
     meta.file_type().is_dir() && (meta.mode() & 0o1000) != 0
 }
 
+fn is_ignored_fstype(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "proc"
+            | "sysfs"
+            | "tmpfs"
+            | "devtmpfs"
+            | "devpts"
+            | "cgroup"
+            | "cgroup2"
+            | "pstore"
+            | "bpf"
+            | "tracefs"
+            | "debugfs"
+            | "configfs"
+            | "fusectl"
+            | "securityfs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "ramfs"
+            | "autofs"
+            | "overlay"
+            | "squashfs"
+            | "nsfs"
+            | "rpc_pipefs"
+            | "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "sshfs"
+            | "binfmt_misc"
+            | "efivarfs"
+            | "fuse.gvfsd-fuse"
+            | "fuse.portal"
+            | "fuse.sshfs"
+            | "fuse.rclone"
+    )
+}
+
 fn mounted_roots() -> Vec<PathBuf> {
     let Ok(content) = fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
     };
+    parse_mountinfo_roots(&content)
+}
+
+fn parse_mountinfo_roots(content: &str) -> Vec<PathBuf> {
     let mut mounts = Vec::new();
     for line in content.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fstype = right.split_whitespace().next().unwrap_or("");
+        if is_ignored_fstype(fstype) {
+            continue;
+        }
+        let fields: Vec<&str> = left.split_whitespace().collect();
         if fields.len() < 5 {
             continue;
         }
         let mp = unescape_mount_path(fields[4]);
+        if mp.starts_with("/snap/") || mp.starts_with("/run/user/") {
+            continue;
+        }
         let path = PathBuf::from(mp);
         if path != Path::new("/") && path.exists() {
             mounts.push(path);
@@ -110,17 +199,25 @@ fn unescape_mount_path(raw: &str) -> String {
         .replace("\\134", "\\")
 }
 
+fn device_of_nearest_existing(path: &Path) -> Option<u64> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(meta) = fs::metadata(p) {
+            return Some(meta.dev());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
 /// Finds the best trash root for a source path (preferring same-device per-mount trash).
 fn select_trash_root_for(src: &Path, fallback_home: &Path) -> PathBuf {
     let Ok(src_meta) = fs::symlink_metadata(src) else {
         return fallback_home.to_path_buf();
     };
     let src_dev = src_meta.dev();
-    if let Ok(home_parent_meta) = fallback_home
-        .parent()
-        .map(fs::metadata)
-        .unwrap_or_else(|| fs::metadata("/"))
-        && home_parent_meta.dev() == src_dev
+    if let Some(home_dev) = device_of_nearest_existing(fallback_home)
+        && home_dev == src_dev
     {
         return fallback_home.to_path_buf();
     }
@@ -148,7 +245,10 @@ fn select_trash_root_for(src: &Path, fallback_home: &Path) -> PathBuf {
             }
         }
         let per_user = mount.join(format!(".Trash-{uid}"));
-        if ensure_trash_subdirs(&per_user).is_ok() {
+        let is_symlink = fs::symlink_metadata(&per_user)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_symlink && ensure_trash_subdirs(&per_user).is_ok() {
             return per_user;
         }
     }
@@ -164,7 +264,8 @@ pub fn trash_files(uris: &[ScribaUri]) -> Result<(), InteropError> {
             .to_local_path()
             .ok_or_else(|| InteropError::Unsupported(format!("cannot trash non-local URI: {uri}")))?;
         let trash_root = select_trash_root_for(&path, &home);
-        trash_single_into(&path, &trash_root, true)?;
+        let store_absolute = trash_root == home;
+        trash_single_into(&path, &trash_root, store_absolute)?;
     }
     Ok(())
 }
@@ -188,8 +289,8 @@ pub fn trash_single_into(
 
     let recorded_path = if store_absolute_path {
         src.to_path_buf()
-    } else if let Some(mount) = trash_root.parent() {
-        src.strip_prefix(mount).unwrap_or(src).to_path_buf()
+    } else if let Some(topdir) = trash_topdir(trash_root) {
+        src.strip_prefix(topdir).unwrap_or(src).to_path_buf()
     } else {
         src.to_path_buf()
     };
@@ -200,14 +301,24 @@ pub fn trash_single_into(
     let info_contents = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
 
     let tmp_info = info_file.with_extension("trashinfo.tmp");
-    fs::write(&tmp_info, info_contents)?;
-    fs::rename(&tmp_info, &info_file)?;
+    if let Err(err) = fs::write(&tmp_info, info_contents).and_then(|()| fs::rename(&tmp_info, &info_file)) {
+        let _ = fs::remove_file(&tmp_info);
+        return Err(err.into());
+    }
 
     if let Err(err) = fs::rename(src, &dest_file) {
-        // Cross-device fallback: copy + remove.
+        // Cross-device fallback: copy + remove with cleanup on error.
         if err.raw_os_error() == Some(18) {
-            copy_recursive(src, &dest_file)?;
-            remove_any(src)?;
+            if let Err(copy_err) = copy_recursive(src, &dest_file) {
+                let _ = remove_any(&dest_file);
+                let _ = fs::remove_file(&info_file);
+                return Err(copy_err);
+            }
+            if let Err(rm_err) = remove_any(src) {
+                let _ = remove_any(&dest_file);
+                let _ = fs::remove_file(&info_file);
+                return Err(rm_err);
+            }
         } else {
             let _ = fs::remove_file(&info_file);
             return Err(err.into());
@@ -263,24 +374,88 @@ fn parse_trashinfo(contents: &str) -> Option<(String, Option<SystemTime>)> {
     let deleted_at = date_raw.and_then(|s| {
         NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S")
             .ok()
-            .and_then(|ndt| Local.from_local_datetime(&ndt).single())
+            .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
             .map(SystemTime::from)
     });
     Some((path, deleted_at))
 }
 
+fn format_trash_uri(trash_root: &Path, home_root: &Path, trash_id: &str) -> Result<ScribaUri, InteropError> {
+    let encoded_id = utf8_percent_encode(trash_id, TRASH_ID_ENCODE_SET);
+    let uri_str = if trash_root == home_root {
+        format!("trash:///home/{encoded_id}")
+    } else {
+        let root_str = trash_root.to_string_lossy();
+        let encoded_root = utf8_percent_encode(&root_str, TRASH_ID_ENCODE_SET);
+        format!("trash:///ext/{encoded_root}/{encoded_id}")
+    };
+    ScribaUri::parse(&uri_str).map_err(|e| InteropError::Parse(e.to_string()))
+}
+
+fn is_safe_trash_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\0')
+}
+
+fn resolve_trash_uri(uri: &ScribaUri) -> Result<(PathBuf, String), InteropError> {
+    let rest = uri
+        .as_str()
+        .strip_prefix("trash:///")
+        .ok_or_else(|| InteropError::Parse(format!("invalid trash URI: {uri}")))?;
+
+    let (root, encoded_id) = if let Some(id) = rest.strip_prefix("home/") {
+        (home_trash_dir(), id)
+    } else if let Some(ext_rest) = rest.strip_prefix("ext/") {
+        let (encoded_root, id) = ext_rest
+            .split_once('/')
+            .ok_or_else(|| InteropError::Parse(format!("invalid ext trash URI: {uri}")))?;
+        let root_str = percent_decode_str(encoded_root)
+            .decode_utf8_lossy()
+            .into_owned();
+        let candidate = PathBuf::from(root_str);
+        if !all_trash_roots().iter().any(|r| r == &candidate) {
+            return Err(InteropError::NotFound(format!(
+                "trash root not active for URI: {uri}"
+            )));
+        }
+        (candidate, id)
+    } else {
+        return Err(InteropError::Parse(format!("invalid trash URI: {uri}")));
+    };
+
+    let id = percent_decode_str(encoded_id)
+        .decode_utf8_lossy()
+        .into_owned();
+    if !is_safe_trash_id(&id) {
+        return Err(InteropError::Parse(format!("unsafe trash entry ID in URI: {uri}")));
+    }
+    Ok((root, id))
+}
+
 /// Lists trash entries across all active trash roots.
 pub fn list_trash_entries() -> Result<Vec<VfsEntry>, InteropError> {
+    let home = home_trash_dir();
     let mut entries = Vec::new();
-    for (root_ix, root) in all_trash_roots().into_iter().enumerate() {
-        list_trash_entries_from(&root, root_ix, &mut entries)?;
+    for root in all_trash_roots() {
+        list_trash_entries_from_root(&root, &home, &mut entries)?;
     }
     Ok(entries)
 }
 
 pub fn list_trash_entries_from(
     trash_root: &Path,
-    root_ix: usize,
+    _root_ix: usize,
+    out: &mut Vec<VfsEntry>,
+) -> Result<(), InteropError> {
+    list_trash_entries_from_root(trash_root, trash_root, out)
+}
+
+fn list_trash_entries_from_root(
+    trash_root: &Path,
+    home_root: &Path,
     out: &mut Vec<VfsEntry>,
 ) -> Result<(), InteropError> {
     let files_dir = trash_root.join("files");
@@ -318,13 +493,7 @@ pub fn list_trash_entries_from(
             FileKind::File
         };
 
-        let encoded_id = utf8_percent_encode(&name, TRASH_ENCODE_SET);
-        let uri_str = if root_ix == 0 {
-            format!("trash:///{encoded_id}")
-        } else {
-            format!("trash:///{root_ix}:{encoded_id}")
-        };
-        let Ok(uri) = ScribaUri::parse(&uri_str) else {
+        let Ok(uri) = format_trash_uri(trash_root, home_root, &name) else {
             continue;
         };
 
@@ -361,22 +530,9 @@ pub fn list_trash_entries_from(
 
 /// Restores one or more `trash:///` URIs back to their original paths.
 pub fn restore_trashed(trash_uris: &[ScribaUri]) -> Result<(), InteropError> {
-    let roots = all_trash_roots();
     for uri in trash_uris {
-        let Some(rest) = uri.as_str().strip_prefix("trash:///") else {
-            continue;
-        };
-        let (root_ix, encoded_name) = match rest.split_once(':') {
-            Some((ix, name)) => (ix.parse::<usize>().unwrap_or(0), name),
-            None => (0, rest),
-        };
-        let Some(root) = roots.get(root_ix) else {
-            continue;
-        };
-        let name = percent_decode_str(encoded_name)
-            .decode_utf8_lossy()
-            .into_owned();
-        restore_single_from(root, &name)?;
+        let (root, id) = resolve_trash_uri(uri)?;
+        restore_single_from(&root, &id)?;
     }
     Ok(())
 }
@@ -390,8 +546,8 @@ pub fn restore_single_from(trash_root: &Path, trash_id: &str) -> Result<PathBuf,
 
     let orig_path = if Path::new(&orig_str).is_absolute() {
         PathBuf::from(&orig_str)
-    } else if let Some(mount) = trash_root.parent() {
-        mount.join(&orig_str)
+    } else if let Some(topdir) = trash_topdir(trash_root) {
+        topdir.join(&orig_str)
     } else {
         PathBuf::from(&orig_str)
     };
@@ -439,53 +595,127 @@ fn resolve_restore_collision(target: &Path) -> PathBuf {
 
 /// Empties all active trash directories.
 pub fn empty_trash() -> Result<(), InteropError> {
+    let mut errors = Vec::new();
     for root in all_trash_roots() {
-        empty_trash_root(&root)?;
+        if let Err(err) = empty_trash_root(&root) {
+            errors.push(format!("{}: {err}", root.display()));
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(InteropError::Other(errors.join("; ")))
+    }
 }
 
 pub fn empty_trash_root(trash_root: &Path) -> Result<(), InteropError> {
-    for sub in ["files", "info"] {
-        let dir = trash_root.join(sub);
-        if !dir.is_dir() {
-            continue;
-        }
-        for item in fs::read_dir(&dir)? {
-            let Ok(de) = item else { continue };
-            remove_any(&de.path())?;
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    let mut errors = Vec::new();
+
+    if files_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&files_dir)
+    {
+        for item in rd.flatten() {
+            let name = item.file_name();
+            if let Err(err) = remove_any(&item.path()) {
+                errors.push(format!("{}: {err}", item.path().display()));
+                continue;
+            }
+            let info_path = info_dir.join(format!("{}.trashinfo", name.to_string_lossy()));
+            if info_path.exists()
+                && let Err(err) = fs::remove_file(&info_path)
+            {
+                errors.push(format!("{}: {err}", info_path.display()));
+            }
         }
     }
-    Ok(())
+
+    // Remove orphan `.trashinfo` files whose backing entry is already gone.
+    if info_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&info_dir)
+    {
+        for item in rd.flatten() {
+            let p = item.path();
+            if let Err(err) = remove_any(&p) {
+                errors.push(format!("{}: {err}", p.display()));
+            }
+        }
+    }
+
+    let dir_sizes = trash_root.join("directorysizes");
+    if dir_sizes.exists()
+        && let Err(err) = fs::remove_file(&dir_sizes)
+    {
+        errors.push(format!("{}: {err}", dir_sizes.display()));
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(InteropError::Other(errors.join("; ")))
+    }
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> Result<(), InteropError> {
     let meta = fs::symlink_metadata(src)?;
-    if meta.file_type().is_dir() {
+    let ft = meta.file_type();
+    if ft.is_dir() {
         fs::create_dir_all(dst)?;
         for item in fs::read_dir(src)? {
             let de = item?;
             copy_recursive(&de.path(), &dst.join(de.file_name()))?;
         }
         Ok(())
-    } else if meta.file_type().is_symlink() {
+    } else if ft.is_symlink() {
         let target = fs::read_link(src)?;
         std::os::unix::fs::symlink(target, dst)?;
         Ok(())
-    } else {
+    } else if ft.is_file() {
         fs::copy(src, dst)?;
         Ok(())
+    } else {
+        Err(InteropError::Unsupported(format!(
+            "cannot copy special file to trash: {}",
+            src.display()
+        )))
+    }
+}
+
+fn chmod_u_rwx_recursive(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.file_type().is_dir() {
+        let mode = meta.permissions().mode() | 0o700;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                chmod_u_rwx_recursive(&entry.path());
+            }
+        }
     }
 }
 
 fn remove_any(path: &Path) -> Result<(), InteropError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_dir() {
-        fs::remove_dir_all(path)?;
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                chmod_u_rwx_recursive(path);
+                fs::remove_dir_all(path)?;
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
     } else {
         fs::remove_file(path)?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Virtual filesystem provider exposing `trash:///` natively through [`VfsProvider`].
@@ -548,20 +778,8 @@ impl VfsProvider for TrashVfsProvider {
         let uri = uri.clone();
         Box::pin(async move {
             smol::unblock(move || {
-                let Some(rest) = uri.as_str().strip_prefix("trash:///") else {
-                    return Err(VfsError::InvalidUri(uri.to_string()));
-                };
-                let (root_ix, encoded_name) = match rest.split_once(':') {
-                    Some((ix, name)) => (ix.parse::<usize>().unwrap_or(0), name),
-                    None => (0, rest),
-                };
-                let roots = all_trash_roots();
-                let root = roots
-                    .get(root_ix)
-                    .ok_or_else(|| VfsError::NotFound(uri.to_string()))?;
-                let name = percent_decode_str(encoded_name)
-                    .decode_utf8_lossy()
-                    .into_owned();
+                let (root, name) =
+                    resolve_trash_uri(&uri).map_err(|e| VfsError::InvalidUri(e.to_string()))?;
                 let file_path = root.join("files").join(&name);
                 let info_path = root.join("info").join(format!("{name}.trashinfo"));
                 if file_path.exists() || fs::symlink_metadata(&file_path).is_ok() {
@@ -618,9 +836,72 @@ mod tests {
         let restored = restore_single_from(&trash_root, &id1).unwrap();
         assert_eq!(fs::read_to_string(restored).unwrap(), "first");
 
+        // Orphan .trashinfo and directorysizes should be cleaned on empty.
+        fs::write(trash_root.join("info/orphan.trashinfo"), b"[Trash Info]\nPath=/x\n").unwrap();
+        fs::write(trash_root.join("directorysizes"), b"0 0 foo\n").unwrap();
+
         empty_trash_root(&trash_root).unwrap();
         let mut after_empty = Vec::new();
         list_trash_entries_from(&trash_root, 0, &mut after_empty).unwrap();
         assert!(after_empty.is_empty());
+        assert!(!trash_root.join("info/orphan.trashinfo").exists());
+        assert!(!trash_root.join("directorysizes").exists());
+    }
+
+    #[test]
+    fn trash_uri_encodes_colons_and_handles_shared_trash_topdir() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let topdir = tmp.path().join("mount");
+        let shared_root = topdir.join(".Trash").join("1000");
+        assert_eq!(trash_topdir(&shared_root), Some(topdir.as_path()));
+
+        let per_user = topdir.join(".Trash-1000");
+        assert_eq!(trash_topdir(&per_user), Some(topdir.as_path()));
+
+        let home = tmp.path().join("home-trash");
+        let home_uri = format_trash_uri(&home, &home, "1:notes.txt").unwrap();
+        assert_eq!(home_uri.as_str(), "trash:///home/1%3Anotes.txt");
+        let ext_uri = format_trash_uri(&per_user, &home, "1:notes.txt").unwrap();
+        assert!(ext_uri.as_str().starts_with("trash:///ext/"));
+        assert!(ext_uri.as_str().ends_with("/1%3Anotes.txt"));
+
+        assert!(!is_safe_trash_id("../etc/passwd"));
+        assert!(!is_safe_trash_id("a/b"));
+        assert!(!is_safe_trash_id("."));
+        assert!(!is_safe_trash_id(".."));
+        assert!(is_safe_trash_id("1:notes.txt"));
+    }
+
+    #[test]
+    fn mountinfo_parser_skips_pseudo_and_network_mounts() {
+        let sample = "\
+22 24 0:21 / /proc rw,nosuid - proc proc rw
+23 24 0:22 / /run/user/1000 rw - tmpfs tmpfs rw
+24 24 0:23 / /media/robert/USB rw - vfat /dev/sda1 rw
+25 24 0:24 / /mnt/nas rw - nfs4 server:/export rw
+26 24 0:25 / /mnt/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw
+27 24 0:26 / /snap/core24/1 ro - squashfs /dev/loop0 ro
+";
+        let roots = parse_mountinfo_roots(sample);
+        // Only paths that actually exist on disk are returned; verify none of the ignored ones leak in.
+        assert!(!roots.iter().any(|p| p == Path::new("/proc")));
+        assert!(!roots.iter().any(|p| p == Path::new("/run/user/1000")));
+        assert!(!roots.iter().any(|p| p == Path::new("/mnt/nas")));
+        assert!(!roots.iter().any(|p| p == Path::new("/mnt/gvfs")));
+        assert!(!roots.iter().any(|p| p == Path::new("/snap/core24/1")));
+    }
+
+    #[test]
+    fn trash_empty_removes_readonly_directory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let trash_root = tmp.path().join("Trash");
+        let files_dir = trash_root.join("files");
+        let ro_dir = files_dir.join("locked");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::write(ro_dir.join("secret.txt"), b"x").unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        empty_trash_root(&trash_root).unwrap();
+        assert!(!ro_dir.exists());
     }
 }

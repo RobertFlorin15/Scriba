@@ -907,16 +907,35 @@ pub fn render_graph(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus_handle, cx);
-                let hit_entry = {
-                    let g = &this.pane_state(pane_id).tab().graph;
-                    g.last_bounds.get().and_then(|b| {
+                let hit = {
+                    let tab = this.pane_state_mut(pane_id).tab_mut();
+                    let hit_pair = tab.graph.last_bounds.get().and_then(|b| {
                         let lx = f32::from(ev.position.x) - f32::from(b.origin.x);
                         let ly = f32::from(ev.position.y) - f32::from(b.origin.y);
-                        let idx = g.hit_test(lx, ly, f32::from(b.size.width), f32::from(b.size.height))?;
-                        g.nodes.get(idx).map(|n| n.entry.clone())
-                    })
+                        let idx = tab
+                            .graph
+                            .hit_test(lx, ly, f32::from(b.size.width), f32::from(b.size.height))?;
+                        let node = tab.graph.nodes.get(idx)?;
+                        Some((idx, node.depth, node.entry.clone()))
+                    });
+                    if let Some((idx, depth, ref entry)) = hit_pair
+                        && depth > 0
+                    {
+                        tab.graph.selected = Some(idx);
+                        if depth == 1 {
+                            tab.model.select_uris(
+                                std::slice::from_ref(&entry.uri),
+                                Some(&entry.uri),
+                            );
+                        } else {
+                            tab.model.clear_selection();
+                        }
+                        Some(entry.clone())
+                    } else {
+                        None
+                    }
                 };
-                if let Some(entry) = hit_entry {
+                if let Some(entry) = hit {
                     this.open_item_entry_context_menu(pane_id, entry, ev.position, cx);
                 } else {
                     this.open_background_context_menu(pane_id, ev.position, cx);

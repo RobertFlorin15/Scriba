@@ -228,7 +228,15 @@ pub fn render_conflict_modal(
                                     .active_conflict
                                     .as_ref()
                                     .and_then(|r| r.destination.file_name())
-                                    .map(|n| format!("copy-{n}"))
+                                    .map(|n| {
+                                        if let Some(dot) = n.rfind('.')
+                                            && dot > 0
+                                        {
+                                            format!("{} (copy).{}", &n[..dot], &n[dot + 1..])
+                                        } else {
+                                            format!("{n} (copy)")
+                                        }
+                                    })
                                     .unwrap_or_else(|| "copy".into());
                                 this.answer_conflict(ConflictResolution::Rename(alt), false, cx);
                             })))
@@ -2087,6 +2095,7 @@ pub fn render_context_menu(
                     }),
                 ));
                 if is_local && !is_dir {
+                    let ow_uri = entry.uri.clone();
                     rows.push(ctx_menu_row(
                         "ctx-open-with",
                         "Open With…",
@@ -2094,9 +2103,9 @@ pub fn render_context_menu(
                         false,
                         t,
                         mono.clone(),
-                        cx.listener(|this, _ev, w, cx| {
+                        cx.listener(move |this, _ev, _w, cx| {
                             this.context_menu = None;
-                            this.open_with_selected_modal(w, cx);
+                            this.open_with_uri_modal(ow_uri.clone(), cx);
                         }),
                     ));
                 }
@@ -2138,6 +2147,7 @@ pub fn render_context_menu(
                 rows.push(ctx_sep(t));
             }
 
+            let cut_entry = entry.clone();
             rows.push(ctx_menu_row(
                 "ctx-cut",
                 "Cut",
@@ -2145,11 +2155,17 @@ pub fn render_context_menu(
                 false,
                 t,
                 mono.clone(),
-                cx.listener(|this, _ev, _w, cx| {
+                cx.listener(move |this, _ev, _w, cx| {
                     this.context_menu = None;
-                    this.cut_selected_entries(cx);
+                    let items = if is_single {
+                        vec![cut_entry.clone()]
+                    } else {
+                        this.active_selected_entries()
+                    };
+                    this.write_clipboard_entries(scriba_core::ClipboardAction::Cut, items, cx);
                 }),
             ));
+            let copy_entry = entry.clone();
             rows.push(ctx_menu_row(
                 "ctx-copy",
                 "Copy",
@@ -2157,9 +2173,14 @@ pub fn render_context_menu(
                 false,
                 t,
                 mono.clone(),
-                cx.listener(|this, _ev, _w, cx| {
+                cx.listener(move |this, _ev, _w, cx| {
                     this.context_menu = None;
-                    this.copy_selected_entries(cx);
+                    let items = if is_single {
+                        vec![copy_entry.clone()]
+                    } else {
+                        this.active_selected_entries()
+                    };
+                    this.write_clipboard_entries(scriba_core::ClipboardAction::Copy, items, cx);
                 }),
             ));
             let copy_path_uri = entry.uri.clone();
@@ -2212,6 +2233,7 @@ pub fn render_context_menu(
                         }),
                     ));
                 }
+                let zip_uri = entry.uri.clone();
                 rows.push(ctx_menu_row(
                     "ctx-compress-zip",
                     "Compress to .zip",
@@ -2219,11 +2241,17 @@ pub fn render_context_menu(
                     false,
                     t,
                     mono.clone(),
-                    cx.listener(|this, _ev, _w, cx| {
+                    cx.listener(move |this, _ev, _w, cx| {
                         this.context_menu = None;
-                        this.compress_selected(ArchiveFormat::Zip, cx);
+                        let uris = if is_single {
+                            vec![zip_uri.clone()]
+                        } else {
+                            this.pane_state(pane_id).tab().model.selected_uris()
+                        };
+                        this.compress_uris(pane_id, uris, ArchiveFormat::Zip, cx);
                     }),
                 ));
+                let tgz_uri = entry.uri.clone();
                 rows.push(ctx_menu_row(
                     "ctx-compress-tgz",
                     "Compress to .tar.gz",
@@ -2231,9 +2259,14 @@ pub fn render_context_menu(
                     false,
                     t,
                     mono.clone(),
-                    cx.listener(|this, _ev, _w, cx| {
+                    cx.listener(move |this, _ev, _w, cx| {
                         this.context_menu = None;
-                        this.compress_selected(ArchiveFormat::TarGz, cx);
+                        let uris = if is_single {
+                            vec![tgz_uri.clone()]
+                        } else {
+                            this.pane_state(pane_id).tab().model.selected_uris()
+                        };
+                        this.compress_uris(pane_id, uris, ArchiveFormat::TarGz, cx);
                     }),
                 ));
             }
@@ -2260,6 +2293,7 @@ pub fn render_context_menu(
 
             rows.push(ctx_sep(t));
             if !is_trash {
+                let trash_uri = entry.uri.clone();
                 rows.push(ctx_menu_row(
                     "ctx-trash",
                     "Move to Trash",
@@ -2267,12 +2301,18 @@ pub fn render_context_menu(
                     true,
                     t,
                     mono.clone(),
-                    cx.listener(|this, _ev, _w, cx| {
+                    cx.listener(move |this, _ev, _w, cx| {
                         this.context_menu = None;
-                        this.trash_selected_entries(cx);
+                        let uris = if is_single {
+                            vec![trash_uri.clone()]
+                        } else {
+                            this.pane_state(pane_id).tab().model.selected_uris()
+                        };
+                        this.trash_uris(pane_id, uris, cx);
                     }),
                 ));
             }
+            let del_uri = entry.uri.clone();
             rows.push(ctx_menu_row(
                 "ctx-delete-perm",
                 "Delete Permanently",
@@ -2280,9 +2320,14 @@ pub fn render_context_menu(
                 true,
                 t,
                 mono.clone(),
-                cx.listener(|this, _ev, _w, cx| {
+                cx.listener(move |this, _ev, _w, cx| {
                     this.context_menu = None;
-                    this.delete_permanent_entries(cx);
+                    let uris = if is_single {
+                        vec![del_uri.clone()]
+                    } else {
+                        this.pane_state(pane_id).tab().model.selected_uris()
+                    };
+                    this.delete_permanent_uris(pane_id, uris, cx);
                 }),
             ));
 
@@ -2344,9 +2389,9 @@ pub fn render_context_menu(
                 false,
                 t,
                 mono.clone(),
-                cx.listener(|this, _ev, _w, cx| {
+                cx.listener(move |this, _ev, _w, cx| {
                     this.context_menu = None;
-                    this.paste_into_active(cx);
+                    this.paste_into_pane(pane_id, cx);
                 }),
             ));
             if is_local {

@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use scriba_core::ScribaUri;
 
@@ -138,20 +138,39 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
                     el.text_color(t.text_secondary)
                         .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
                 })
-                .when_some(drop_mount_uri, |el, target_uri| {
+                .when(!is_locked, |el| {
+                    let drop_vol_id = vol_id.clone();
+                    let ext_target_uri = drop_mount_uri.clone();
                     el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
                         style.bg(bg_hl).border_1().border_color(hl)
                     })
                     .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
-                        this.handle_internal_drop(
-                            drag,
-                            target_uri.clone(),
-                            window.modifiers().control,
-                            cx,
-                        );
+                        if let Some(target_uri) = drop_mount_uri.clone() {
+                            this.handle_internal_drop(
+                                drag,
+                                target_uri,
+                                window.modifiers().control,
+                                window.modifiers().shift,
+                                cx,
+                            );
+                        } else {
+                            this.handle_drop_on_unmounted_volume(
+                                drag,
+                                drop_vol_id.clone(),
+                                window.modifiers().control,
+                                window.modifiers().shift,
+                                cx,
+                            );
+                        }
                     }))
+                    .when_some(ext_target_uri, |el, target_uri| {
+                        el.on_drop(cx.listener(move |this, paths: &ExternalPaths, _w, cx| {
+                            this.handle_external_drop(paths, target_uri.clone(), cx);
+                        }))
+                    })
                 })
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    window.focus(&this.focus_handle, cx);
                     if let Some(uri) = mount_uri.clone() {
                         let pane = this.active_pane;
                         this.navigate_pane(pane, uri, true, cx);
@@ -369,6 +388,7 @@ fn sidebar_row(
                 .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
         })
         .when_some(drop_uri, |el, target_uri| {
+            let ext_uri = target_uri.clone();
             el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
                 style.bg(bg_hl).border_1().border_color(hl)
             })
@@ -377,8 +397,12 @@ fn sidebar_row(
                     drag,
                     target_uri.clone(),
                     window.modifiers().control,
+                    window.modifiers().shift,
                     cx,
                 );
+            }))
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _w, cx| {
+                this.handle_external_drop(paths, ext_uri.clone(), cx);
             }))
         })
         .on_click(cx.listener(move |this, _ev, window, cx| {

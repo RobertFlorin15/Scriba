@@ -57,7 +57,7 @@ fn main() {
     router.register_provider(gdrive.clone());
     router.register_provider(gvfs);
     let vfs = Arc::new(router);
-    let ops = Arc::new(OpQueueEngine::new(interop.clone()));
+    let ops = Arc::new(OpQueueEngine::with_vfs(interop.clone(), vfs.clone()));
     let git = Arc::new(LocalGitProvider::new());
 
     let initial_uri = initial_arg
