@@ -183,7 +183,12 @@ impl GraphState {
         let mut best: Option<(u8, f32, usize)> = None;
         for (idx, node) in self.nodes.iter().enumerate() {
             let (sx, sy) = self.world_to_screen(node.x, node.y, vw, vh);
-            let pick_r = (node.radius * self.zoom).max(7.0) + 5.0;
+            let visual_r = (node.radius * self.zoom.powf(0.55)).max(if node.depth == 0 {
+                9.0
+            } else {
+                3.5
+            });
+            let pick_r = visual_r.max(7.0) + 5.0;
             let dx = local_x - sx;
             let dy = local_y - sy;
             let dist_sq = dx * dx + dy * dy;
@@ -600,8 +605,9 @@ pub fn render_graph(
     let max_depth = g.max_depth;
     let include_files = g.include_files;
     let zoom_pct = (g.zoom * 100.0).round() as i32;
+    let pk = pane_id.element_key();
     let root_uri = tab.uri.clone();
-    let filter_query = tab.model.filter.query.trim().to_ascii_lowercase();
+    let filter_query = tab.model.filter.query.trim().to_lowercase();
 
     let node_colors: Vec<Hsla> = g
         .nodes
@@ -669,7 +675,7 @@ pub fn render_graph(
     };
 
     let top_left_hud = div()
-        .id("graph-hud-top-left")
+        .id(SharedString::from(format!("{pk}-graph-hud-top-left")))
         .absolute()
         .left(px(12.0))
         .top(px(12.0))
@@ -696,7 +702,7 @@ pub fn render_graph(
                 .children([1usize, 2, 3].into_iter().map(|d| {
                     let active = max_depth == d;
                     div()
-                        .id(SharedString::from(format!("graph-depth-{d}")))
+                        .id(SharedString::from(format!("{pk}-graph-depth-{d}")))
                         .w(px(22.0))
                         .h(px(20.0))
                         .rounded(px(4.0))
@@ -719,7 +725,7 @@ pub fn render_graph(
         .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
         .child(
             div()
-                .id("graph-toggle-files")
+                .id(SharedString::from(format!("{pk}-graph-toggle-files")))
                 .h(px(20.0))
                 .px_2()
                 .rounded(px(4.0))
@@ -747,7 +753,7 @@ pub fn render_graph(
         );
 
     let top_right_legend = div()
-        .id("graph-hud-legend")
+        .id(SharedString::from(format!("{pk}-graph-hud-legend")))
         .absolute()
         .right(px(12.0))
         .top(px(12.0))
@@ -771,7 +777,7 @@ pub fn render_graph(
         .child(legend_dot("Archive", t.warning));
 
     let bottom_right_hud = div()
-        .id("graph-hud-zoom")
+        .id(SharedString::from(format!("{pk}-graph-hud-zoom")))
         .absolute()
         .right(px(12.0))
         .bottom(px(12.0))
@@ -791,7 +797,7 @@ pub fn render_graph(
         })
         .child(
             div()
-                .id("graph-zoom-out")
+                .id(SharedString::from(format!("{pk}-graph-zoom-out")))
                 .w(px(22.0))
                 .h(px(22.0))
                 .rounded(px(4.0))
@@ -816,7 +822,7 @@ pub fn render_graph(
         )
         .child(
             div()
-                .id("graph-zoom-in")
+                .id(SharedString::from(format!("{pk}-graph-zoom-in")))
                 .w(px(22.0))
                 .h(px(22.0))
                 .rounded(px(4.0))
@@ -834,7 +840,7 @@ pub fn render_graph(
         .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(t.border))
         .child(
             div()
-                .id("graph-zoom-fit")
+                .id(SharedString::from(format!("{pk}-graph-zoom-fit")))
                 .h(px(22.0))
                 .px_2()
                 .rounded(px(4.0))
@@ -852,7 +858,7 @@ pub fn render_graph(
 
     let bottom_left_info = active_info.map(|(rel, meta)| {
         div()
-            .id("graph-hud-info")
+            .id(SharedString::from(format!("{pk}-graph-hud-info")))
             .absolute()
             .left(px(12.0))
             .bottom(px(12.0))
@@ -1040,7 +1046,7 @@ fn paint_graph_scene(
             data.nodes
                 .iter()
                 .map(|node| {
-                    let lower = node.entry.name.to_ascii_lowercase();
+                    let lower = node.entry.name.to_lowercase();
                     filter_tokens.iter().all(|tok| lower.contains(tok))
                 })
                 .collect()
@@ -1427,5 +1433,29 @@ mod tests {
         assert_eq!(g.hit_test(400.0, 300.0, 800.0, 600.0), Some(0));
         assert_eq!(g.hit_test(520.0, 300.0, 800.0, 600.0), Some(1));
         assert_eq!(g.hit_test(50.0, 50.0, 800.0, 600.0), None);
+    }
+
+    #[test]
+    fn hit_test_matches_visual_radius_when_zoomed_out() {
+        let mut g = GraphState {
+            zoom: 0.35,
+            ..Default::default()
+        };
+        g.nodes.push(GraphNodeVis {
+            entry: mk_entry("root", true),
+            depth: 0,
+            parent_idx: None,
+            truncated_children: false,
+            is_dir: true,
+            child_count: 0,
+            x: 0.0,
+            y: 0.0,
+            radius: 13.0,
+            pinned: true,
+        });
+        let visual_r = (13.0_f32 * g.zoom.powf(0.55)).max(9.0);
+        // Clicking near the rendered edge (well inside visual_r + 5.0, outside naive 13*0.35) hits node 0.
+        assert_eq!(g.hit_test(400.0 + visual_r + 2.0, 300.0, 800.0, 600.0), Some(0));
+        assert_eq!(g.hit_test(400.0 + visual_r + 9.0, 300.0, 800.0, 600.0), None);
     }
 }

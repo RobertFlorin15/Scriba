@@ -2729,6 +2729,7 @@ impl WorkspaceView {
                                 return;
                             }
                             pane.tab_mut().model.loading = false;
+                            pane.tab_mut().graph.loading = false;
                             pane.tab_mut().model.error = Some(err.to_string());
                             cx.notify();
                         });
@@ -5688,9 +5689,6 @@ impl WorkspaceView {
         }
 
         let pane_id = self.active_pane;
-        if self.pane_state(pane_id).tab().view_mode == ViewMode::Graph {
-            self.pane_state_mut(pane_id).tab_mut().view_mode = ViewMode::Grid;
-        }
         let cur = self.pane_state(pane_id).tab().model.filter.query.clone();
         self.input_mode = InputMode::Filter { buffer: cur };
         cx.notify();
