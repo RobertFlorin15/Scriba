@@ -78,6 +78,9 @@ fn find_word_boundary(haystack: &str, needle: &str) -> Option<usize> {
 /// - `2`: word-boundary match (all tokens start at a word boundary)
 /// - `3`: mid-word substring match
 pub fn search_match_rank(name: &str, query_lower: &str, tokens: &[&str]) -> Option<(u8, usize)> {
+    if tokens.is_empty() {
+        return None;
+    }
     let name_lower = name.to_lowercase();
     if tokens.len() == 1 {
         let q = tokens[0];
@@ -101,13 +104,16 @@ pub fn search_match_rank(name: &str, query_lower: &str, tokens: &[&str]) -> Opti
     if !tokens.iter().all(|t| name_lower.contains(t)) {
         return None;
     }
-    if name_lower == query_lower {
+    let norm_q = tokens.join(" ");
+    if name_lower == query_lower || name_lower == norm_q {
         return Some((0, 0));
     }
-    if name_lower.starts_with(query_lower) {
+    if name_lower.starts_with(query_lower) || name_lower.starts_with(&norm_q) {
         return Some((1, 0));
     }
-    if let Some(idx) = find_word_boundary(&name_lower, query_lower) {
+    if let Some(idx) = find_word_boundary(&name_lower, &norm_q)
+        .or_else(|| find_word_boundary(&name_lower, query_lower))
+    {
         return Some((2, idx));
     }
     if tokens
@@ -754,6 +760,19 @@ mod tests {
         assert_eq!(
             names,
             vec!["newest.txt", "mid_dir", "older_dir", "oldest.txt"]
+        );
+    }
+
+    #[test]
+    fn search_match_rank_handles_empty_tokens_and_extra_spaces() {
+        assert_eq!(search_match_rank("alpha.txt", "", &[]), None);
+        assert_eq!(
+            search_match_rank("my doc", "my   doc", &["my", "doc"]),
+            Some((0, 0))
+        );
+        assert_eq!(
+            search_match_rank("my doc.pdf", "my   doc", &["my", "doc"]),
+            Some((1, 0))
         );
     }
 }

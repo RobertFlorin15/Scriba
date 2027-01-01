@@ -93,13 +93,13 @@ impl VfsEntry {
         self.kind.is_dir_like()
     }
 
-    /// Returns the lowercase file extension if present (excluding leading dotfiles without a second dot).
+    /// Returns the file extension if present (excluding dir-like entries and dotfiles without a stem).
     pub fn extension(&self) -> Option<&str> {
-        if self.kind == FileKind::Directory {
+        if self.is_dir_like() {
             return None;
         }
-        let (_, ext) = self.name.rsplit_once('.')?;
-        if self.name.starts_with('.') && !self.name[1..].contains('.') {
+        let (stem, ext) = self.name.rsplit_once('.')?;
+        if stem.trim_start_matches('.').is_empty() {
             return None;
         }
         if ext.is_empty() { None } else { Some(ext) }
@@ -161,5 +161,53 @@ impl VfsNode for VfsEntry {
 
     fn unix_mode(&self) -> Option<u32> {
         self.unix_mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn mk(name: &str, kind: FileKind) -> VfsEntry {
+        VfsEntry {
+            uri: ScribaUri::from_local_path(Path::new("/tmp")).join(name),
+            name: name.into(),
+            display_name: None,
+            kind,
+            size: 0,
+            modified: None,
+            accessed: None,
+            created: None,
+            mime_type: None,
+            icon_name: None,
+            is_hidden: false,
+            is_readable: true,
+            is_writable: true,
+            unix_mode: None,
+            symlink_target: None,
+            trash_orig_path: None,
+            trash_deleted_at: None,
+        }
+    }
+
+    #[test]
+    fn extension_skips_dir_symlinks_and_dot_only_stems() {
+        assert_eq!(
+            mk(
+                "linked.dir",
+                FileKind::Symlink {
+                    target_is_dir: true,
+                    broken: false,
+                },
+            )
+            .extension(),
+            None
+        );
+        assert_eq!(mk(".bashrc", FileKind::File).extension(), None);
+        assert_eq!(mk("..foo", FileKind::File).extension(), None);
+        assert_eq!(mk(".foo.txt", FileKind::File).extension(), Some("txt"));
+        assert_eq!(mk("report.pdf", FileKind::File).extension(), Some("pdf"));
     }
 }

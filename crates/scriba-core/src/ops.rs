@@ -129,11 +129,15 @@ const SINGLE_ARCHIVE_EXTS: &[&str] = &[
     ".zip", ".tgz", ".txz", ".tbz2", ".tzst", ".tlz", ".tar", ".gz", ".7z", ".rar",
 ];
 
-/// Returns `true` if `name` ends with a supported archive extension (case-insensitive).
+/// Returns `true` if `name` ends with a supported archive extension (case-insensitive)
+/// and has a non-empty stem before the longest matching extension.
 pub fn is_archive_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    COMPOUND_ARCHIVE_EXTS.iter().any(|ext| lower.ends_with(ext))
-        || SINGLE_ARCHIVE_EXTS.iter().any(|ext| lower.ends_with(ext))
+    COMPOUND_ARCHIVE_EXTS
+        .iter()
+        .chain(SINGLE_ARCHIVE_EXTS.iter())
+        .find_map(|ext| lower.strip_suffix(ext))
+        .is_some_and(|prefix| !prefix.trim_end_matches('.').is_empty())
 }
 
 /// Strips the archive extension (compound extensions first) while preserving original casing.
@@ -167,6 +171,9 @@ mod tests {
         assert!(is_archive_filename("pkg.tar.xz"));
         assert!(!is_archive_filename("readme.md"));
         assert!(!is_archive_filename("photo.png"));
+        assert!(!is_archive_filename(".zip"));
+        assert!(!is_archive_filename("..zip"));
+        assert!(!is_archive_filename(".tar.gz"));
 
         assert_eq!(archive_stem("proiect.zip"), "proiect");
         assert_eq!(archive_stem("backup.TAR.GZ"), "backup");

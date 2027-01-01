@@ -24,6 +24,9 @@ const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'|')
     .add(b'}');
 
+/// Characters percent-encoded when normalizing non-`file://` URIs (leaves existing `%xx` intact).
+const NON_FILE_ENCODE_SET: &AsciiSet = &CONTROLS.add(b' ');
+
 /// Normalized RFC 3986 percent-encoded URI used across all Scriba crates.
 ///
 /// Supported schemes include `file://`, `smb://`, `sftp://`, `dav://`, `mtp://`,
@@ -41,10 +44,13 @@ impl ScribaUri {
 
         if let Some((scheme, rest)) = trimmed.split_once("://") {
             let valid_scheme = !scheme.is_empty()
-                && scheme
-                    .bytes()
-                    .enumerate()
-                    .all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && matches!(b, b'+' | b'-' | b'.')));
+                && scheme.bytes().enumerate().all(|(i, b)| {
+                    if i == 0 {
+                        b.is_ascii_alphabetic()
+                    } else {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+                    }
+                });
             if !valid_scheme {
                 return Err(VfsError::InvalidUri(format!("invalid scheme: {scheme}")));
             }
@@ -71,7 +77,8 @@ impl ScribaUri {
                 };
                 return Ok(Self::from_local_path(Path::new(&abs)));
             }
-            let normalized = format!("{}://{}", scheme.to_ascii_lowercase(), rest);
+            let encoded_rest = utf8_percent_encode(rest, NON_FILE_ENCODE_SET);
+            let normalized = format!("{}://{}", scheme.to_ascii_lowercase(), encoded_rest);
             return Ok(Self(normalized));
         }
 
@@ -87,16 +94,7 @@ impl ScribaUri {
     /// Creates a `file://` URI from a local filesystem path.
     pub fn from_local_path(path: &Path) -> Self {
         let raw = path.to_string_lossy();
-        let mut normalized = normalize_slashes(&raw);
-        if !normalized.starts_with('/') {
-            normalized.insert(0, '/');
-        }
-        if normalized.len() > 1 {
-            normalized = normalized.trim_end_matches('/').to_string();
-            if normalized.is_empty() {
-                normalized.push('/');
-            }
-        }
+        let normalized = normalize_local_path(&raw);
         let encoded = utf8_percent_encode(&normalized, PATH_ENCODE_SET).to_string();
         Self(format!("file://{encoded}"))
     }
@@ -173,7 +171,8 @@ impl ScribaUri {
             return None;
         }
         match trimmed.rsplit_once('/') {
-            Some((prefix, _)) => Some(Self(format!("{scheme}://{prefix}/"))),
+            Some(("", _)) => Some(Self(format!("{scheme}:///"))),
+            Some((prefix, _)) => Some(Self(format!("{scheme}://{prefix}"))),
             None => Some(Self(format!("{scheme}:///"))),
         }
     }
@@ -240,6 +239,25 @@ impl ScribaUri {
 impl fmt::Display for ScribaUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+fn normalize_local_path(raw: &str) -> String {
+    let slashes = normalize_slashes(raw);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slashes.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
     }
 }
 
@@ -342,5 +360,40 @@ mod tests {
         let uri_root = ScribaUri::parse("file://localhost").unwrap();
         assert_eq!(uri_root.display_path(), "/");
         assert!(ScribaUri::parse("file://otherhost/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rejects_leading_digit_scheme_encodes_spaces_and_normalizes_dots() {
+        assert!(ScribaUri::parse("1abc://example/path").is_err());
+        assert!(ScribaUri::parse("9-scheme://x").is_err());
+
+        let smb = ScribaUri::parse("smb://nas.local/My Share/dir").unwrap();
+        assert_eq!(smb.as_str(), "smb://nas.local/My%20Share/dir");
+        assert_eq!(
+            smb.parent().map(|u| u.as_str().to_string()).as_deref(),
+            Some("smb://nas.local/My%20Share")
+        );
+
+        let gh = ScribaUri::parse("github://owner/repo/src").unwrap();
+        assert_eq!(gh.parent().unwrap().as_str(), "github://owner/repo");
+        assert_eq!(
+            gh.parent().unwrap().parent().unwrap().as_str(),
+            "github://owner"
+        );
+        assert_eq!(
+            gh.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .as_str(),
+            "github:///"
+        );
+
+        let norm = ScribaUri::from_local_path(Path::new("/a/./b/../c/../../d/"));
+        assert_eq!(norm.display_path(), "/d");
+        let root_clamp = ScribaUri::from_local_path(Path::new("/../../../"));
+        assert_eq!(root_clamp.display_path(), "/");
     }
 }
