@@ -32,8 +32,14 @@ pub struct FuzzyFinderState {
 pub fn rank_entries(entries: &[VfsEntry], query: &str, limit: usize) -> Vec<FuzzyMatch> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return entries
-            .iter()
+        let mut sorted: Vec<&VfsEntry> = entries.iter().collect();
+        sorted.sort_unstable_by(|a, b| {
+            b.is_dir_like()
+                .cmp(&a.is_dir_like())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        return sorted
+            .into_iter()
             .take(limit)
             .map(|e| FuzzyMatch {
                 uri: e.uri.clone(),
@@ -71,6 +77,8 @@ fn e_is_dir(e: &VfsEntry) -> bool {
     e.is_dir_like()
 }
 
+const VISIBLE_FUZZY_ROWS: usize = 12;
+
 pub fn render_fuzzy_finder(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
@@ -78,6 +86,10 @@ pub fn render_fuzzy_finder(
     let state = view.fuzzy_finder.as_ref()?;
     let t = view.theme;
     let mono = view.services.mono_font.clone();
+    let total = state.matches.len();
+    let selected_clamped = state.selected.min(total.saturating_sub(1));
+    let win_start = selected_clamped.saturating_sub(VISIBLE_FUZZY_ROWS - 1);
+    let win_end = (win_start + VISIBLE_FUZZY_ROWS).min(total);
 
     let mut rows = div().flex().flex_col().gap_0p5().max_h(px(320.0)).overflow_hidden();
     if state.matches.is_empty() {
@@ -90,8 +102,9 @@ pub fn render_fuzzy_finder(
                 .child("No matching files"),
         );
     } else {
-        for (ix, m) in state.matches.iter().take(12).enumerate() {
-            let selected = ix == state.selected;
+        for (ix, m) in state.matches[win_start..win_end].iter().enumerate() {
+            let abs_ix = win_start + ix;
+            let selected = abs_ix == selected_clamped;
             let uri = m.uri.clone();
             let is_dir = m.is_dir;
             let icon_el: AnyElement = if is_dir {
@@ -114,7 +127,7 @@ pub fn render_fuzzy_finder(
             };
             rows = rows.child(
                 div()
-                    .id(SharedString::from(format!("fuzzy-{ix}")))
+                    .id(SharedString::from(format!("fuzzy-{abs_ix}")))
                     .h(px(26.0))
                     .px_2p5()
                     .rounded(px(3.0))
@@ -241,11 +254,16 @@ mod tests {
         let entries = vec![
             entry("workspace_view.rs", FileKind::File),
             entry("notes.md", FileKind::File),
+            entry("src", FileKind::Directory),
             entry("Cargo.toml", FileKind::File),
         ];
 
         let all = rank_entries(&entries, "", 10);
-        assert_eq!(all.len(), 3);
+        let all_names: Vec<&str> = all.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            all_names,
+            vec!["src", "Cargo.toml", "notes.md", "workspace_view.rs"]
+        );
 
         let matched = rank_entries(&entries, "wkv", 10);
         assert_eq!(matched.len(), 1);

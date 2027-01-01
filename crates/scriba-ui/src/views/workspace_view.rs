@@ -1002,9 +1002,9 @@ impl WorkspaceView {
             PaletteCommandId::ViewList => self.on_set_view_list(&SetViewList, w, cx),
             PaletteCommandId::ViewGrid => self.on_set_view_grid(&SetViewGrid, w, cx),
             PaletteCommandId::ViewGraph => self.on_set_view_graph(&SetViewGraph, w, cx),
-            PaletteCommandId::GridZoomIn => self.adjust_grid_zoom(1, cx),
-            PaletteCommandId::GridZoomOut => self.adjust_grid_zoom(-1, cx),
-            PaletteCommandId::GridZoomReset => self.reset_grid_zoom(cx),
+            PaletteCommandId::GridZoomIn => self.on_grid_zoom_in(&GridZoomIn, w, cx),
+            PaletteCommandId::GridZoomOut => self.on_grid_zoom_out(&GridZoomOut, w, cx),
+            PaletteCommandId::GridZoomReset => self.on_grid_zoom_reset(&GridZoomReset, w, cx),
             PaletteCommandId::NewWindow => self.on_new_window(&NewWindow, w, cx),
             PaletteCommandId::NewTab => self.on_new_tab(&NewTab, w, cx),
             PaletteCommandId::CloseTab => self.on_close_tab(&CloseTab, w, cx),
@@ -4662,7 +4662,7 @@ impl WorkspaceView {
                 }
                 "down" => {
                     if let Some(st) = &mut self.fuzzy_finder {
-                        let max = st.matches.len().min(12).saturating_sub(1);
+                        let max = st.matches.len().saturating_sub(1);
                         st.selected = (st.selected + 1).min(max);
                         cx.notify();
                     }
@@ -4712,6 +4712,7 @@ impl WorkspaceView {
                 _ if !mods.control && !mods.alt && !mods.platform => {
                     if let Some(ch) = &ev.keystroke.key_char
                         && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
                         && let Some(st) = &mut self.fuzzy_finder
                     {
                         st.query.push_str(ch);
@@ -4733,7 +4734,7 @@ impl WorkspaceView {
                 }
                 "down" => {
                     if let Some(st) = &mut self.command_palette {
-                        let max = st.filtered().len().min(12).saturating_sub(1);
+                        let max = st.filtered().len().saturating_sub(1);
                         st.selected = (st.selected + 1).min(max);
                         cx.notify();
                     }
@@ -4763,9 +4764,30 @@ impl WorkspaceView {
                         cx.notify();
                     }
                 }
+                "u" if mods.control => {
+                    if let Some(st) = &mut self.command_palette {
+                        st.query.clear();
+                        st.selected = 0;
+                        cx.notify();
+                    }
+                }
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean: String =
+                            text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                        if !clean.is_empty()
+                            && let Some(st) = &mut self.command_palette
+                        {
+                            st.query.push_str(&clean);
+                            st.selected = 0;
+                            cx.notify();
+                        }
+                    }
+                }
                 _ if !mods.control && !mods.alt && !mods.platform => {
                     if let Some(ch) = &ev.keystroke.key_char
                         && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
                         && let Some(st) = &mut self.command_palette
                     {
                         st.query.push_str(ch);
@@ -5322,11 +5344,15 @@ impl WorkspaceView {
     fn on_open_command_palette(
         &mut self,
         _: &OpenCommandPalette,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        window.focus(&self.focus_handle, cx);
         self.menu_open = false;
         self.sort_menu_open = false;
+        self.github_account_menu_open = false;
+        self.context_menu = None;
+        self.input_mode = InputMode::None;
         self.fuzzy_finder = None;
         self.command_palette = Some(CommandPaletteState::default());
         cx.notify();

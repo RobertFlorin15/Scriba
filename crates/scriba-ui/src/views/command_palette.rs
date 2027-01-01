@@ -70,7 +70,7 @@ pub const COMMANDS: &[PaletteCommand] = &[
     PaletteCommand { id: PaletteCommandId::ToggleSidebar, label: "Toggle Sidebar", shortcut: "Ctrl+B" },
     PaletteCommand { id: PaletteCommandId::TogglePreview, label: "Toggle Quick Preview", shortcut: "F4" },
     PaletteCommand { id: PaletteCommandId::ToggleGitPanel, label: "Toggle Git Panel", shortcut: "Ctrl+G" },
-    PaletteCommand { id: PaletteCommandId::ToggleHidden, label: "Toggle Hidden Files", shortcut: "Ctrl+H / ." },
+    PaletteCommand { id: PaletteCommandId::ToggleHidden, label: "Toggle Hidden Files", shortcut: "Ctrl+H" },
     PaletteCommand { id: PaletteCommandId::ToggleTheme, label: "Toggle Dark / Light Theme", shortcut: "" },
     PaletteCommand { id: PaletteCommandId::ThemeCarbonDark, label: "Theme: Carbon Dark", shortcut: "" },
     PaletteCommand { id: PaletteCommandId::ThemeSlateDark, label: "Theme: Slate Dark", shortcut: "" },
@@ -134,6 +134,8 @@ impl CommandPaletteState {
     }
 }
 
+const VISIBLE_PALETTE_ROWS: usize = 12;
+
 pub fn render_command_palette(
     view: &WorkspaceView,
     cx: &mut Context<WorkspaceView>,
@@ -142,14 +144,19 @@ pub fn render_command_palette(
     let t = view.theme;
     let mono = view.services.mono_font.clone();
     let items = state.filtered();
+    let total = items.len();
+    let selected_clamped = state.selected.min(total.saturating_sub(1));
+    let win_start = selected_clamped.saturating_sub(VISIBLE_PALETTE_ROWS - 1);
+    let win_end = (win_start + VISIBLE_PALETTE_ROWS).min(total);
 
     let mut rows = div().flex().flex_col().gap_0p5().max_h(px(340.0)).overflow_hidden();
-    for (ix, cmd) in items.iter().take(12).enumerate() {
-        let selected = ix == state.selected;
+    for (ix, cmd) in items[win_start..win_end].iter().enumerate() {
+        let abs_ix = win_start + ix;
+        let selected = abs_ix == selected_clamped;
         let cmd_id = cmd.id;
         rows = rows.child(
             div()
-                .id(SharedString::from(format!("cmd-{ix}")))
+                .id(SharedString::from(format!("cmd-{abs_ix}")))
                 .h(px(26.0))
                 .px_2p5()
                 .rounded(px(3.0))
@@ -176,6 +183,8 @@ pub fn render_command_palette(
                 ),
         );
     }
+
+    let counter = (total > 0).then(|| format!("{}/{total}", selected_clamped + 1));
 
     Some(
         div()
@@ -219,10 +228,19 @@ pub fn render_command_palette(
                             .border_color(t.border)
                             .flex()
                             .items_center()
+                            .justify_between()
                             .text_xs()
                             .font_family(mono)
-                            .text_color(t.text_primary)
-                            .child(format!("> {}▏", state.query)),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(t.text_primary)
+                                    .child(format!("> {}▏", state.query)),
+                            )
+                            .when_some(counter, |el, c| {
+                                el.child(div().flex_shrink_0().text_color(t.text_muted).child(c))
+                            }),
                     )
                     .child(rows),
             )
