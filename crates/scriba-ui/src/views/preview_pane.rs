@@ -1,10 +1,14 @@
 use std::path::PathBuf;
 
-use gpui::{AnyElement, IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
+use gpui::{
+    AnyElement, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+};
 use scriba_core::ScribaUri;
 
 use crate::format::{format_modified, format_size, format_unix_mode};
 use crate::icons::render_entry_icon;
+use crate::state::ViewMode;
 use crate::theme::PREVIEW_WIDTH_PX;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -25,13 +29,42 @@ pub struct PreviewState {
 }
 
 /// Renders the optional right-side Quick-Preview Pane (`F4`).
+/// Keeps a stable width placeholder when nothing is selected to avoid layout reflow jitter.
 pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
     if !view.preview_visible {
         return None;
     }
     let t = view.theme;
     let mono = view.services.mono_font.clone();
-    let entry = view.active_pane_state().tab().model.selected_entry()?;
+    let tab = view.active_pane_state().tab();
+    let selected_entry = if tab.view_mode == ViewMode::Graph {
+        tab.graph
+            .selected
+            .and_then(|idx| tab.graph.nodes.get(idx))
+            .map(|n| &n.entry)
+    } else {
+        tab.model.selected_entry()
+    };
+
+    let Some(entry) = selected_entry else {
+        return Some(
+            div()
+                .w(px(PREVIEW_WIDTH_PX))
+                .flex_shrink_0()
+                .h_full()
+                .bg(t.bg_panel)
+                .border_l_1()
+                .border_color(t.border)
+                .p_3()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(t.text_muted)
+                .child("Select a file to preview")
+                .into_any_element(),
+        );
+    };
 
     let body: AnyElement = match view.preview_state.as_ref().filter(|p| p.uri == entry.uri) {
         Some(ps) => match &ps.content {
@@ -50,9 +83,10 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                 )
                 .into_any_element(),
             PreviewContent::Text(text) => div()
+                .id("preview-text-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .p_2()
                 .bg(t.bg_input)
                 .rounded(px(4.0))
@@ -100,7 +134,7 @@ pub fn render_preview_pane(view: &WorkspaceView) -> Option<AnyElement> {
                 .text_xs()
                 .text_color(t.text_muted)
                 .child(render_entry_icon(entry, None, None, true, (80.0, 64.0), 64.0, t))
-                .child("Directory — press Enter / l to open")
+                .child("Directory — press Enter to open")
                 .into_any_element(),
         },
         None => div()

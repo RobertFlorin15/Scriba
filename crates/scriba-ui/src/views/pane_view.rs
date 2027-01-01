@@ -408,6 +408,7 @@ pub fn render_pane(
                 let pane_changed = this.active_pane != pane_id;
                 if pane_changed {
                     this.active_pane = pane_id;
+                    this.refresh_preview(cx);
                 }
                 let additive = ev.modifiers.control || ev.modifiers.shift;
                 let deselected = if !additive

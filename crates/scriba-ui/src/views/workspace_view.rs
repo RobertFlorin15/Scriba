@@ -881,10 +881,27 @@ impl WorkspaceView {
                 PreviewContent::Image(local)
             } else {
                 match vfs.read_preview(&uri, 64 * 1024).await {
-                    Ok(bytes) => match String::from_utf8(bytes) {
-                        Ok(text) => PreviewContent::Text(text),
-                        Err(_) => PreviewContent::Binary,
-                    },
+                    Ok(bytes) => {
+                        if bytes.contains(&0) {
+                            PreviewContent::Binary
+                        } else {
+                            match String::from_utf8(bytes) {
+                                Ok(text) => PreviewContent::Text(text),
+                                Err(err)
+                                    if err.utf8_error().error_len().is_none()
+                                        && err.utf8_error().valid_up_to() > 0 =>
+                                {
+                                    // Multi-byte UTF-8 char split at the 64 KiB boundary.
+                                    let valid = err.utf8_error().valid_up_to();
+                                    let raw = err.into_bytes();
+                                    PreviewContent::Text(
+                                        String::from_utf8_lossy(&raw[..valid]).into_owned(),
+                                    )
+                                }
+                                Err(_) => PreviewContent::Binary,
+                            }
+                        }
+                    }
                     Err(_) => PreviewContent::Binary,
                 }
             };
@@ -5290,6 +5307,7 @@ impl WorkspaceView {
         if self.split_enabled {
             self.clear_path_edit();
             self.active_pane = self.active_pane.other();
+            self.refresh_preview(cx);
             cx.notify();
         }
     }
@@ -5432,6 +5450,7 @@ impl WorkspaceView {
             tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri)
         };
         self.clear_path_edit();
+        self.refresh_preview(cx);
         if need_graph {
             self.refresh_graph_for_pane(pane_id, cx);
         }
@@ -5450,6 +5469,7 @@ impl WorkspaceView {
             tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri)
         };
         self.clear_path_edit();
+        self.refresh_preview(cx);
         if need_graph {
             self.refresh_graph_for_pane(pane_id, cx);
         }
@@ -6773,6 +6793,7 @@ impl WorkspaceView {
                         if need_graph {
                             this.refresh_graph_for_pane(pane_id, cx);
                         }
+                        this.refresh_preview(cx);
                         cx.notify();
                     }))
                     .child(div().min_w_0().truncate().child(title))
