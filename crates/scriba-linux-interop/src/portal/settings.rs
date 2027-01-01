@@ -11,14 +11,20 @@ pub fn watch_portal_appearance() -> async_channel::Receiver<PortalAppearance> {
         .spawn(move || {
             smol::block_on(async move {
                 let Ok(conn) = Connection::session().await else {
+                    let color_scheme = read_gsettings_color_scheme_fallback();
                     let accent_color = read_gsettings_accent_fallback();
-                    let _ = tx.try_send(PortalAppearance {
-                        color_scheme: PortalThemePreference::Default,
-                        accent_color,
-                    });
+                    let _ = tx
+                        .send(PortalAppearance {
+                            color_scheme,
+                            accent_color,
+                        })
+                        .await;
                     return;
                 };
-                let color_scheme = read_color_scheme(&conn).await.unwrap_or_default();
+                let mut color_scheme = read_color_scheme(&conn).await.unwrap_or_default();
+                if color_scheme == PortalThemePreference::Default {
+                    color_scheme = read_gsettings_color_scheme_fallback();
+                }
                 let accent_color = read_accent_color(&conn)
                     .await
                     .or_else(read_gsettings_accent_fallback);
@@ -26,7 +32,9 @@ pub fn watch_portal_appearance() -> async_channel::Receiver<PortalAppearance> {
                     color_scheme,
                     accent_color,
                 };
-                let _ = tx.try_send(state);
+                if tx.send(state).await.is_err() {
+                    return;
+                }
 
                 let Ok(proxy) = zbus::Proxy::new(
                     &conn,
@@ -50,19 +58,46 @@ pub fn watch_portal_appearance() -> async_channel::Receiver<PortalAppearance> {
                     else {
                         continue;
                     };
-                    if ns == "org.freedesktop.appearance" && key == "color-scheme" {
-                        state.color_scheme = decode_color_scheme(&val);
-                        let _ = tx.try_send(state);
+                    let changed = if ns == "org.freedesktop.appearance" && key == "color-scheme" {
+                        let next = decode_color_scheme(&val);
+                        state.color_scheme = if next == PortalThemePreference::Default {
+                            read_gsettings_color_scheme_fallback()
+                        } else {
+                            next
+                        };
+                        true
+                    } else if ns == "org.gnome.desktop.interface" && key == "color-scheme" {
+                        if let Value::Str(s) = unwrap_value(&val) {
+                            state.color_scheme = parse_gsettings_color_scheme(s.as_str());
+                            true
+                        } else {
+                            false
+                        }
                     } else if ns == "org.freedesktop.appearance" && key == "accent-color" {
                         state.accent_color =
                             decode_accent_color(&val).or_else(read_gsettings_accent_fallback);
-                        let _ = tx.try_send(state);
-                    } else if ns == "org.gnome.desktop.interface"
-                        && key == "accent-color"
-                        && let Some(rgb) = decode_named_accent(&val)
-                    {
-                        state.accent_color = Some(rgb);
-                        let _ = tx.try_send(state);
+                        true
+                    } else if ns == "org.gnome.desktop.interface" && key == "accent-color" {
+                        if let Some(rgb) = decode_named_accent(&val) {
+                            state.accent_color = Some(rgb);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if ns == "org.gnome.desktop.interface" && key == "gtk-theme" {
+                        if let Value::Str(s) = unwrap_value(&val)
+                            && let Some(rgb) = parse_yaru_theme_accent(s.as_str())
+                        {
+                            state.accent_color = Some(rgb);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed && tx.send(state).await.is_err() {
+                        break;
                     }
                 }
             });
@@ -202,11 +237,31 @@ fn parse_yaru_theme_accent(raw: &str) -> Option<RgbColor> {
         Some(RgbColor::new(0x30, 0x82, 0x80))
     } else if cleaned.contains("blue") {
         Some(RgbColor::new(0x00, 0x73, 0xe5))
+    } else if cleaned.contains("yellow") {
+        Some(RgbColor::new(0xe9, 0xb0, 0x00))
     } else if cleaned.contains("wartybrown") {
         Some(RgbColor::new(0xb3, 0x91, 0x69))
     } else {
         Some(RgbColor::new(0xe9, 0x54, 0x20))
     }
+}
+
+fn parse_gsettings_color_scheme(raw: &str) -> PortalThemePreference {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '"')
+        .to_ascii_lowercase();
+    match cleaned.as_str() {
+        "prefer-dark" => PortalThemePreference::PreferDark,
+        "prefer-light" => PortalThemePreference::PreferLight,
+        _ => PortalThemePreference::Default,
+    }
+}
+
+fn read_gsettings_color_scheme_fallback() -> PortalThemePreference {
+    read_gsettings_value("color-scheme")
+        .map(|s| parse_gsettings_color_scheme(&s))
+        .unwrap_or_default()
 }
 
 fn read_gsettings_accent_fallback() -> Option<RgbColor> {
@@ -284,6 +339,23 @@ mod tests {
             parse_yaru_theme_accent("'Yaru-dark'"),
             Some(RgbColor::new(0xe9, 0x54, 0x20))
         );
+        assert_eq!(
+            parse_yaru_theme_accent("'Yaru-yellow'"),
+            Some(RgbColor::new(0xe9, 0xb0, 0x00))
+        );
         assert_eq!(parse_yaru_theme_accent("'Adwaita-dark'"), None);
+
+        assert_eq!(
+            parse_gsettings_color_scheme("'prefer-dark'\n"),
+            PortalThemePreference::PreferDark
+        );
+        assert_eq!(
+            parse_gsettings_color_scheme("'prefer-light'"),
+            PortalThemePreference::PreferLight
+        );
+        assert_eq!(
+            parse_gsettings_color_scheme("'default'"),
+            PortalThemePreference::Default
+        );
     }
 }

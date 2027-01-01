@@ -1,5 +1,8 @@
+use std::time::Duration;
+
 use scriba_core::{FileManagerCommand, ScribaUri};
 use zbus::connection::Builder as ConnectionBuilder;
+use zbus::fdo::RequestNameFlags;
 use zbus::interface;
 
 struct FileManager1Impl {
@@ -12,58 +15,77 @@ impl FileManager1Impl {
         let parsed: Vec<ScribaUri> = uris.iter().filter_map(|u| ScribaUri::parse(u).ok()).collect();
         let _ = self
             .tx
-            .try_send(FileManagerCommand::ShowFolders {
+            .send(FileManagerCommand::ShowFolders {
                 uris: parsed,
                 startup_id,
-            });
+            })
+            .await;
     }
 
     async fn show_items(&self, uris: Vec<String>, startup_id: String) {
         let parsed: Vec<ScribaUri> = uris.iter().filter_map(|u| ScribaUri::parse(u).ok()).collect();
         let _ = self
             .tx
-            .try_send(FileManagerCommand::ShowItems {
+            .send(FileManagerCommand::ShowItems {
                 uris: parsed,
                 startup_id,
-            });
+            })
+            .await;
     }
 
     async fn show_item_properties(&self, uris: Vec<String>, startup_id: String) {
         let parsed: Vec<ScribaUri> = uris.iter().filter_map(|u| ScribaUri::parse(u).ok()).collect();
         let _ = self
             .tx
-            .try_send(FileManagerCommand::ShowItemProperties {
+            .send(FileManagerCommand::ShowItemProperties {
                 uris: parsed,
                 startup_id,
-            });
+            })
+            .await;
     }
 }
 
 /// Starts the session D-Bus service for `io.github.scriba.Scriba` and attempts
-/// to claim `org.freedesktop.FileManager1` so external apps can invoke "Show in Folder".
+/// to claim `org.freedesktop.FileManager1` without stealing ownership from an
+/// already-running Scriba instance.
 pub fn start_file_manager1_service() -> async_channel::Receiver<FileManagerCommand> {
     let (tx, rx) = async_channel::bounded(16);
+    let tx_watch = tx.clone();
     let _ = std::thread::Builder::new()
         .name("scriba-dbus-fm1".into())
         .spawn(move || {
             smol::block_on(async move {
                 let svc = FileManager1Impl { tx };
                 let conn_res = ConnectionBuilder::session()
-                    .and_then(|b| b.name("io.github.scriba.Scriba"))
                     .and_then(|b| b.serve_at("/org/freedesktop/FileManager1", svc));
                 let Ok(builder) = conn_res else {
                     return;
                 };
                 match builder.build().await {
                     Ok(conn) => {
-                        if let Err(err) = conn.request_name("org.freedesktop.FileManager1").await {
+                        let flags = RequestNameFlags::DoNotQueue.into();
+                        if let Err(err) = conn
+                            .request_name_with_flags("io.github.scriba.Scriba", flags)
+                            .await
+                        {
                             tracing::debug!(
                                 error = %err,
-                                "org.freedesktop.FileManager1 already owned; serving io.github.scriba.Scriba"
+                                "io.github.scriba.Scriba already owned by another instance"
                             );
                         }
-                        // Keep connection alive for the lifetime of the app.
-                        std::future::pending::<()>().await;
+                        if let Err(err) = conn
+                            .request_name_with_flags("org.freedesktop.FileManager1", flags)
+                            .await
+                        {
+                            tracing::debug!(
+                                error = %err,
+                                "org.freedesktop.FileManager1 already owned; skipping claim"
+                            );
+                        }
+                        // Keep connection alive only while a receiver exists.
+                        while !tx_watch.is_closed() {
+                            smol::Timer::after(Duration::from_secs(2)).await;
+                        }
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "session D-Bus unavailable");

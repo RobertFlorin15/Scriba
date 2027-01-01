@@ -24,7 +24,8 @@ impl LinuxVolumeManager {
         let subscribers: Arc<Mutex<Vec<async_channel::Sender<VolumeEvent>>>> =
             Arc::new(Mutex::new(Vec::new()));
         let subs_fanout = subscribers.clone();
-        udisks2::spawn_udisks2_watcher(raw_tx);
+        udisks2::spawn_udisks2_watcher(raw_tx.clone());
+        gio_volumes::spawn_gio_volume_watcher(raw_tx);
         let _ = std::thread::Builder::new()
             .name("scriba-vol-fanout".into())
             .spawn(move || {
@@ -44,8 +45,18 @@ impl LinuxVolumeManager {
 impl VolumeManager for LinuxVolumeManager {
     fn list_volumes(&self) -> BoxFuture<'_, Result<Vec<VolumeInfo>, InteropError>> {
         Box::pin(async move {
-            let mut vols = udisks2::list_udisks2_volumes().await.unwrap_or_default();
+            let udisks_res = udisks2::list_udisks2_volumes().await;
             let gio_vols = smol::unblock(gio_volumes::list_gio_mounts).await;
+            let mut vols = match udisks_res {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to list UDisks2 volumes");
+                    if gio_vols.is_empty() {
+                        return Err(err);
+                    }
+                    Vec::new()
+                }
+            };
             vols.extend(gio_vols);
             Ok(vols)
         })
@@ -58,6 +69,9 @@ impl VolumeManager for LinuxVolumeManager {
                 udisks2::mount_udisks2(obj_path).await
             } else if let Some(uri) = id.strip_prefix("gio:") {
                 ScribaUri::parse(uri).map_err(|e| InteropError::Other(e.to_string()))
+            } else if let Some(ident) = id.strip_prefix("gio-vol:") {
+                let ident = ident.to_string();
+                smol::unblock(move || gio_volumes::mount_gio_volume(&ident)).await
             } else {
                 Err(InteropError::NotFound(id))
             }
@@ -69,6 +83,9 @@ impl VolumeManager for LinuxVolumeManager {
         Box::pin(async move {
             if let Some(obj_path) = id.strip_prefix("udisks2:") {
                 udisks2::unmount_udisks2(obj_path).await
+            } else if let Some(uri) = id.strip_prefix("gio:") {
+                let uri = uri.to_string();
+                smol::unblock(move || gio_volumes::unmount_gio_mount(&uri)).await
             } else {
                 Err(InteropError::Unsupported(format!(
                     "unmount not implemented for {id}"
@@ -82,6 +99,9 @@ impl VolumeManager for LinuxVolumeManager {
         Box::pin(async move {
             if let Some(obj_path) = id.strip_prefix("udisks2:") {
                 udisks2::eject_udisks2(obj_path).await
+            } else if let Some(uri) = id.strip_prefix("gio:") {
+                let uri = uri.to_string();
+                smol::unblock(move || gio_volumes::eject_gio_mount(&uri)).await
             } else {
                 Err(InteropError::Unsupported(format!(
                     "eject not implemented for {id}"
