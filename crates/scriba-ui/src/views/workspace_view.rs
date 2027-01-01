@@ -246,6 +246,7 @@ pub struct WindowLaunchOptions {
     pub initial_view_mode: Option<ViewMode>,
     pub initial_sort: Option<SortSpec>,
     pub initial_show_hidden: Option<bool>,
+    pub extra_tabs: Vec<ScribaUri>,
 }
 
 /// Opens a new top-level Scriba workspace window sharing the injected backend services.
@@ -510,6 +511,13 @@ impl WorkspaceView {
         left_pane.tab_mut().model.filter.show_hidden = initial_show_hidden;
         left_pane.tab_mut().model.sort = initial_sort;
         left_pane.tab_mut().view_mode = initial_view;
+        for extra_uri in options.extra_tabs {
+            let mut tab = TabState::new(extra_uri);
+            tab.model.filter.show_hidden = initial_show_hidden;
+            tab.model.sort = initial_sort;
+            tab.view_mode = initial_view;
+            left_pane.tabs.push(tab);
+        }
         let mut right_pane = PaneState::new(PaneId::Right, initial_uri.clone());
         right_pane.tab_mut().model.filter.show_hidden = initial_show_hidden;
         right_pane.tab_mut().model.sort = initial_sort;
@@ -5583,6 +5591,7 @@ impl WorkspaceView {
                     initial_view_mode: Some(tab.view_mode),
                     initial_sort: Some(tab.model.sort),
                     initial_show_hidden: Some(tab.model.filter.show_hidden),
+                    extra_tabs: Vec::new(),
                 },
             )
         };
@@ -5628,39 +5637,55 @@ impl WorkspaceView {
 
     fn on_next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let need_graph = {
+        let (need_load_uri, need_graph) = {
             let pane = self.pane_state_mut(pane_id);
             if pane.tabs.len() <= 1 {
                 return;
             }
             pane.active_tab = (pane.active_tab + 1) % pane.tabs.len();
             let tab = pane.tab();
-            tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri)
+            let need_load = (tab.model.entries.is_empty()
+                && !tab.model.loading
+                && tab.model.error.is_none())
+            .then(|| tab.uri.clone());
+            let need_graph =
+                tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri);
+            (need_load, need_graph)
         };
         self.clear_path_edit();
-        self.refresh_preview(cx);
-        if need_graph {
+        if let Some(uri) = need_load_uri {
+            self.navigate_pane(pane_id, uri, false, cx);
+        } else if need_graph {
             self.refresh_graph_for_pane(pane_id, cx);
         }
+        self.refresh_preview(cx);
         cx.notify();
     }
 
     fn on_prev_tab(&mut self, _: &PrevTab, _: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.active_pane;
-        let need_graph = {
+        let (need_load_uri, need_graph) = {
             let pane = self.pane_state_mut(pane_id);
             if pane.tabs.len() <= 1 {
                 return;
             }
             pane.active_tab = (pane.active_tab + pane.tabs.len() - 1) % pane.tabs.len();
             let tab = pane.tab();
-            tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri)
+            let need_load = (tab.model.entries.is_empty()
+                && !tab.model.loading
+                && tab.model.error.is_none())
+            .then(|| tab.uri.clone());
+            let need_graph =
+                tab.view_mode == ViewMode::Graph && tab.graph.root_uri.as_ref() != Some(&tab.uri);
+            (need_load, need_graph)
         };
         self.clear_path_edit();
-        self.refresh_preview(cx);
-        if need_graph {
+        if let Some(uri) = need_load_uri {
+            self.navigate_pane(pane_id, uri, false, cx);
+        } else if need_graph {
             self.refresh_graph_for_pane(pane_id, cx);
         }
+        self.refresh_preview(cx);
         cx.notify();
     }
 
@@ -6980,14 +7005,21 @@ impl WorkspaceView {
                     })
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.clear_path_edit();
-                        let need_graph = {
+                        let (need_load_uri, need_graph) = {
                             let pane = this.pane_state_mut(pane_id);
                             pane.active_tab = ix;
                             let tab = pane.tab();
-                            tab.view_mode == ViewMode::Graph
-                                && tab.graph.root_uri.as_ref() != Some(&tab.uri)
+                            let need_load = (tab.model.entries.is_empty()
+                                && !tab.model.loading
+                                && tab.model.error.is_none())
+                            .then(|| tab.uri.clone());
+                            let need_graph = tab.view_mode == ViewMode::Graph
+                                && tab.graph.root_uri.as_ref() != Some(&tab.uri);
+                            (need_load, need_graph)
                         };
-                        if need_graph {
+                        if let Some(uri) = need_load_uri {
+                            this.navigate_pane(pane_id, uri, false, cx);
+                        } else if need_graph {
                             this.refresh_graph_for_pane(pane_id, cx);
                         }
                         this.refresh_preview(cx);

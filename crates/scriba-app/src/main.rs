@@ -12,28 +12,56 @@ use scriba_linux_interop::{
 use scriba_ui::{AppServices, ThemeBroadcaster, WindowLaunchOptions, keymap, open_workspace_window};
 use scriba_vfs::{CompositeVfsRouter, GvfsProvider, LocalFsProvider, OpQueueEngine};
 
-fn main() {
-    let mut initial_arg: Option<String> = None;
-    if let Some(arg) = std::env::args().nth(1) {
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Version,
+    Open(Vec<String>),
+}
+
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> CliAction {
+    let mut paths = Vec::new();
+    let mut after_double_dash = false;
+    for arg in args {
+        if after_double_dash {
+            paths.push(arg);
+            continue;
+        }
         match arg.as_str() {
-            "-h" | "--help" => {
-                println!(
-                    "scriba {} — GPU-accelerated Linux file manager\n\n\
-                     USAGE:\n  scriba [PATH|URI]\n\n\
-                     OPTIONS:\n  -h, --help       Show this help message\n  -V, --version    Show version",
-                    env!("CARGO_PKG_VERSION")
-                );
-                return;
-            }
-            "-V" | "--version" => {
-                println!("scriba {}", env!("CARGO_PKG_VERSION"));
-                return;
-            }
-            other => {
-                initial_arg = Some(other.to_string());
-            }
+            "-h" | "--help" => return CliAction::Help,
+            "-V" | "--version" => return CliAction::Version,
+            "--" => after_double_dash = true,
+            _ => paths.push(arg),
         }
     }
+    CliAction::Open(paths)
+}
+
+fn resolve_arg_to_uri(raw: String) -> Option<ScribaUri> {
+    ScribaUri::parse(&raw).ok().or_else(|| {
+        std::fs::canonicalize(PathBuf::from(raw))
+            .ok()
+            .map(|p| ScribaUri::from_local_path(&p))
+    })
+}
+
+fn main() {
+    let raw_args = match parse_cli_args(std::env::args().skip(1)) {
+        CliAction::Help => {
+            println!(
+                "scriba {} — GPU-accelerated Linux file manager\n\n\
+                 USAGE:\n  scriba [PATH|URI]...\n\n\
+                 OPTIONS:\n  -h, --help       Show this help message\n  -V, --version    Show version",
+                env!("CARGO_PKG_VERSION")
+            );
+            return;
+        }
+        CliAction::Version => {
+            println!("scriba {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        CliAction::Open(paths) => paths,
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -60,15 +88,19 @@ fn main() {
     let ops = Arc::new(OpQueueEngine::with_vfs(interop.clone(), vfs.clone()));
     let git = Arc::new(LocalGitProvider::new());
 
-    let initial_uri = initial_arg
-        .and_then(|raw| {
-            ScribaUri::parse(&raw).ok().or_else(|| {
-                std::fs::canonicalize(PathBuf::from(raw))
-                    .ok()
-                    .map(|p| ScribaUri::from_local_path(&p))
-            })
-        })
-        .unwrap_or_else(|| interop.user_dirs().home);
+    let mut resolved_uris: Vec<ScribaUri> = raw_args
+        .into_iter()
+        .filter_map(resolve_arg_to_uri)
+        .collect();
+    let initial_uri = if resolved_uris.is_empty() {
+        interop.user_dirs().home
+    } else {
+        resolved_uris.remove(0)
+    };
+    let launch_options = WindowLaunchOptions {
+        extra_tabs: resolved_uris,
+        ..Default::default()
+    };
 
     let ui_font = resolve_system_font("sans-serif", "Noto Sans");
     let mono_font = resolve_system_font("monospace", "DejaVu Sans Mono");
@@ -92,7 +124,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             keymap::register_keybindings(cx);
-            open_workspace_window(services, initial_uri, WindowLaunchOptions::default(), cx);
+            open_workspace_window(services, initial_uri, launch_options, cx);
         });
 }
 
@@ -107,4 +139,23 @@ fn resolve_system_font(pattern: &str, fallback: &'static str) -> gpui::SharedStr
         .filter(|s| !s.is_empty())
         .map(gpui::SharedString::from)
         .unwrap_or_else(|| gpui::SharedString::from(fallback))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_flags_double_dash_and_multiple_uris() {
+        assert_eq!(parse_cli_args(["-h".into()]), CliAction::Help);
+        assert_eq!(parse_cli_args(["--version".into()]), CliAction::Version);
+        assert_eq!(
+            parse_cli_args(["/tmp".into(), "file:///home".into()]),
+            CliAction::Open(vec!["/tmp".into(), "file:///home".into()])
+        );
+        assert_eq!(
+            parse_cli_args(["--".into(), "-h".into(), "--version".into()]),
+            CliAction::Open(vec!["-h".into(), "--version".into()])
+        );
+    }
 }
