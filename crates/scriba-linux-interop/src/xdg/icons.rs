@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
 
@@ -8,11 +8,18 @@ use gio::prelude::*;
 
 const MIMETYPE_SUBDIRS: &[&str] = &[
     "scalable/mimetypes",
+    "mimetypes/scalable",
     "256x256/mimetypes",
+    "mimetypes/256",
     "128x128/mimetypes",
+    "mimetypes/128",
     "64x64/mimetypes",
+    "mimetypes/64",
     "48x48/mimetypes",
+    "mimetypes/48",
 ];
+
+const MAX_CACHE_ENTRIES: usize = 4096;
 
 const COMPOUND_EXTS: &[&str] = &[".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz"];
 
@@ -35,18 +42,14 @@ impl Default for SystemIconResolver {
 
 impl SystemIconResolver {
     pub fn new() -> Self {
+        let roots = icon_search_roots();
         let active = detect_active_icon_theme().unwrap_or_else(|| "Adwaita".into());
-        let mut order = vec![active.clone()];
-        for fallback in ["Adwaita", "Yaru", "hicolor"] {
-            if !order.iter().any(|t| t == fallback) {
-                order.push(fallback.into());
-            }
-        }
+        let order = expand_theme_inheritance(&active, &roots);
 
         let themes: Vec<HashMap<String, PathBuf>> = order
             .into_iter()
             .filter_map(|name| {
-                let map = scan_theme_mimetypes(&name);
+                let map = scan_theme_mimetypes(&name, &roots);
                 if map.is_empty() { None } else { Some(map) }
             })
             .collect();
@@ -68,6 +71,9 @@ impl SystemIconResolver {
 
         let resolved = self.resolve_uncached(filename, mime_hint);
         if let Ok(mut guard) = self.cache.write() {
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.clear();
+            }
             guard.insert(key, resolved.clone());
         }
         resolved
@@ -150,37 +156,101 @@ fn detect_active_icon_theme() -> Option<String> {
     }
 }
 
-fn scan_theme_mimetypes(theme_name: &str) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
-    let root = Path::new("/usr/share/icons").join(theme_name);
-    if !root.is_dir() {
-        return map;
+fn icon_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+        });
+    if let Some(dh) = data_home {
+        roots.push(dh.join("icons"));
     }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        roots.push(home.join(".icons"));
+    }
+    roots.push(PathBuf::from("/usr/share/icons"));
+    roots
+}
 
-    for subdir in MIMETYPE_SUBDIRS {
-        let dir = root.join(subdir);
-        let Ok(rd) = fs::read_dir(&dir) else {
+fn parse_index_theme_inherits(contents: &str) -> Vec<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("Inherits=") {
+            return val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn expand_theme_inheritance(active: &str, roots: &[PathBuf]) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(active.to_string());
+
+    while let Some(name) = queue.pop_front() {
+        if !visited.insert(name.clone()) {
             continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+        }
+        order.push(name.clone());
+        for root in roots {
+            let idx = root.join(&name).join("index.theme");
+            if let Ok(contents) = fs::read_to_string(idx) {
+                for parent in parse_index_theme_inherits(&contents) {
+                    if !visited.contains(&parent) {
+                        queue.push_back(parent);
+                    }
+                }
             }
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        }
+    }
+    for fallback in ["Adwaita", "Yaru", "hicolor"] {
+        if visited.insert(fallback.to_string()) {
+            order.push(fallback.to_string());
+        }
+    }
+    order
+}
+
+fn scan_theme_mimetypes(theme_name: &str, roots: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    for base in roots {
+        let root = base.join(theme_name);
+        if !root.is_dir() {
+            continue;
+        }
+        for subdir in MIMETYPE_SUBDIRS {
+            let dir = root.join(subdir);
+            let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
             };
-            if !matches!(ext, "svg" | "png") {
-                continue;
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                if !matches!(ext, "svg" | "png") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.ends_with("-symbolic") {
+                    continue;
+                }
+                // First directory/root wins (user override > system, scalable SVG > PNG).
+                map.entry(stem.to_string()).or_insert(path);
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if stem.ends_with("-symbolic") {
-                continue;
-            }
-            // First directory wins (scalable SVG > 256px PNG > 128px > 64px > 48px).
-            map.entry(stem.to_string()).or_insert(path);
         }
     }
 
@@ -188,22 +258,21 @@ fn scan_theme_mimetypes(theme_name: &str) -> HashMap<String, PathBuf> {
 }
 
 fn cache_key(filename: &str, mime_hint: Option<&str>) -> String {
-    if let Some(m) = mime_hint {
-        return format!("mime:{m}");
-    }
     let lower = filename.to_ascii_lowercase();
-    for compound in COMPOUND_EXTS {
-        if lower.ends_with(compound) {
-            return format!("ext:{compound}");
-        }
-    }
-    if let Some((_, ext)) = lower.rsplit_once('.')
+    let name_part = if let Some(compound) = COMPOUND_EXTS.iter().find(|c| lower.ends_with(**c)) {
+        format!("ext:{compound}")
+    } else if let Some((stem, ext)) = lower.rsplit_once('.')
         && !ext.is_empty()
-        && !lower.starts_with('.')
+        && !stem.trim_start_matches('.').is_empty()
     {
-        return format!("ext:{ext}");
+        format!("ext:{ext}")
+    } else {
+        format!("name:{lower}")
+    };
+    match mime_hint {
+        Some(m) => format!("mime:{m}|{name_part}"),
+        None => name_part,
     }
-    format!("name:{lower}")
 }
 
 fn extension_priority_icons(lower: &str) -> &'static [&'static str] {
@@ -372,5 +441,17 @@ mod tests {
                 .to_string_lossy()
                 .contains("text-html")
         );
+    }
+
+    #[test]
+    fn cache_key_separates_extensions_sharing_mime_and_parses_inherits() {
+        assert_ne!(
+            cache_key("notes.md", Some("text/plain")),
+            cache_key("notes.txt", Some("text/plain"))
+        );
+        let inherits = parse_index_theme_inherits(
+            "[Icon Theme]\nName=Yaru-purple\nInherits=Yaru,Adwaita,hicolor\n",
+        );
+        assert_eq!(inherits, vec!["Yaru", "Adwaita", "hicolor"]);
     }
 }
