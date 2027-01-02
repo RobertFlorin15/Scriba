@@ -9,6 +9,56 @@ struct FileManager1Impl {
     tx: async_channel::Sender<FileManagerCommand>,
 }
 
+struct ScribaApplicationImpl {
+    tx: async_channel::Sender<FileManagerCommand>,
+}
+
+#[interface(name = "io.github.scriba.Application")]
+impl ScribaApplicationImpl {
+    async fn open_locations(&self, uris: Vec<String>, startup_id: String, new_window: bool) {
+        let parsed: Vec<ScribaUri> = uris.iter().filter_map(|u| ScribaUri::parse(u).ok()).collect();
+        let _ = self
+            .tx
+            .send(FileManagerCommand::OpenLocations {
+                uris: parsed,
+                startup_id,
+                new_window,
+            })
+            .await;
+    }
+}
+
+/// Forwards launch arguments to an already-running Scriba instance over session D-Bus.
+/// Returns `true` if the running instance accepted the call within 500 ms.
+pub fn try_forward_to_running_instance(
+    uris: &[ScribaUri],
+    startup_id: &str,
+    new_window: bool,
+) -> bool {
+    let uri_strings: Vec<String> = uris.iter().map(|u| u.as_str().to_string()).collect();
+    let startup_id = startup_id.to_string();
+    smol::block_on(async move {
+        let call = async move {
+            let conn = zbus::Connection::session().await.ok()?;
+            conn.call_method(
+                Some("io.github.scriba.Scriba"),
+                "/io/github/scriba/Application",
+                Some("io.github.scriba.Application"),
+                "OpenLocations",
+                &(uri_strings, startup_id, new_window),
+            )
+            .await
+            .ok()?;
+            Some(())
+        };
+        let timeout = async {
+            smol::Timer::after(Duration::from_millis(500)).await;
+            None
+        };
+        smol::future::or(call, timeout).await.is_some()
+    })
+}
+
 #[interface(name = "org.freedesktop.FileManager1")]
 impl FileManager1Impl {
     async fn show_folders(&self, uris: Vec<String>, startup_id: String) {
@@ -55,9 +105,11 @@ pub fn start_file_manager1_service() -> async_channel::Receiver<FileManagerComma
         .name("scriba-dbus-fm1".into())
         .spawn(move || {
             smol::block_on(async move {
-                let svc = FileManager1Impl { tx };
+                let svc = FileManager1Impl { tx: tx.clone() };
+                let app_svc = ScribaApplicationImpl { tx };
                 let conn_res = ConnectionBuilder::session()
-                    .and_then(|b| b.serve_at("/org/freedesktop/FileManager1", svc));
+                    .and_then(|b| b.serve_at("/org/freedesktop/FileManager1", svc))
+                    .and_then(|b| b.serve_at("/io/github/scriba/Application", app_svc));
                 let Ok(builder) = conn_res else {
                     return;
                 };
@@ -136,6 +188,30 @@ mod tests {
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
+
+            let app_svc = ScribaApplicationImpl {
+                tx: rx_sender_for_test(&svc),
+            };
+            app_svc
+                .open_locations(vec!["file:///tmp".into()], "tok-4".into(), true)
+                .await;
+            match rx.recv().await.unwrap() {
+                FileManagerCommand::OpenLocations {
+                    uris,
+                    startup_id,
+                    new_window,
+                } => {
+                    assert_eq!(uris.len(), 1);
+                    assert_eq!(uris[0].as_str(), "file:///tmp");
+                    assert_eq!(startup_id, "tok-4");
+                    assert!(new_window);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
         });
+    }
+
+    fn rx_sender_for_test(svc: &FileManager1Impl) -> async_channel::Sender<FileManagerCommand> {
+        svc.tx.clone()
     }
 }

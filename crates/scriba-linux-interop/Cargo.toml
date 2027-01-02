@@ -7,7 +7,8 @@ repository.workspace = true
 description = "Ubuntu/GNOME desktop integration: XDG, GTK bookmarks, Trash, MIME, thumbnails, clipboard, UDisks2, D-Bus"
 
 [features]
-default = []
+default = ["wayland"]
+wayland = ["dep:wayland-backend", "dep:wayland-client", "dep:wayland-protocols"]
 x11 = ["dep:x11rb"]
 
 [dependencies]
@@ -25,6 +26,9 @@ rustix.workspace = true
 scriba-core.workspace = true
 smol.workspace = true
 tracing.workspace = true
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
 x11rb = { workspace = true, optional = true }
 zbus.workspace = true
 

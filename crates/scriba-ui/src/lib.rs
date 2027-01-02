@@ -15,7 +15,9 @@ use scriba_core::{
 };
 
 pub use config::{ScribaConfig, ThemeMode};
-pub use views::workspace_view::{WindowLaunchOptions, WorkspaceView, open_workspace_window};
+pub use views::workspace_view::{
+    WindowLaunchOptions, WorkspaceView, open_workspace_window, start_file_manager_dispatcher,
+};
 
 type ThemeBroadcasterState = (PortalAppearance, Vec<async_channel::Sender<PortalAppearance>>);
 
@@ -66,6 +68,9 @@ impl ThemeBroadcaster {
     }
 }
 
+/// Optional platform hook used to raise a window with an external Wayland activation token.
+pub type WindowActivateHook = Arc<dyn Fn(&gpui::Window, &str) + Send + Sync>;
+
 /// Injected backend services passed from `scriba-app` into `WorkspaceView`.
 #[derive(Clone)]
 pub struct AppServices {
@@ -79,6 +84,7 @@ pub struct AppServices {
     pub auth_requests: async_channel::Receiver<AuthRequest>,
     pub file_manager_commands: async_channel::Receiver<FileManagerCommand>,
     pub theme_events: ThemeBroadcaster,
+    pub activate_window_hook: Option<WindowActivateHook>,
     pub ui_font: SharedString,
     pub mono_font: SharedString,
 }

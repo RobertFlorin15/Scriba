@@ -12,11 +12,11 @@ fn next_thumbnail_epoch() -> u64 {
 
 use gpui::{
     AnyElement, App, AppContext, AsyncApp, Bounds, BoxShadow, Context, Corners, CursorStyle,
-    Decorations, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, ResizeEdge,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, TaskExt,
-    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowDecorations, WindowOptions, div, img,
+    Decorations, FocusHandle, Focusable, Global, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render,
+    ResizeEdge, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowHandle, WindowOptions, div, img,
     prelude::FluentBuilder, px, size, transparent_black,
 };
 use scriba_core::{
@@ -230,8 +230,218 @@ pub struct WorkspaceView {
     _op_conflict_task: Task<()>,
     _volumes_watch_task: Task<()>,
     _auth_watch_task: Task<()>,
-    _fm1_watch_task: Task<()>,
     _theme_watch_task: Task<()>,
+    _window_activation_sub: Option<Subscription>,
+}
+
+struct WorkspaceRegistry {
+    windows: Vec<WindowHandle<WorkspaceView>>,
+    last_active: Option<WindowHandle<WorkspaceView>>,
+}
+
+impl Global for WorkspaceRegistry {}
+
+impl WorkspaceRegistry {
+    fn register(cx: &mut App, handle: WindowHandle<WorkspaceView>) {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self {
+                windows: Vec::new(),
+                last_active: None,
+            });
+        }
+        let reg = cx.global_mut::<Self>();
+        if !reg.windows.contains(&handle) {
+            reg.windows.push(handle);
+        }
+        reg.last_active = Some(handle);
+    }
+
+    fn mark_active(cx: &mut App, handle: WindowHandle<WorkspaceView>) {
+        if cx.has_global::<Self>() {
+            cx.global_mut::<Self>().last_active = Some(handle);
+        }
+    }
+
+    fn target_window(cx: &mut App) -> Option<WindowHandle<WorkspaceView>> {
+        if !cx.has_global::<Self>() {
+            return None;
+        }
+        let mut live = Vec::new();
+        let (windows, last_active) = {
+            let reg = cx.global::<Self>();
+            (reg.windows.clone(), reg.last_active)
+        };
+        let mut picked = None;
+        for h in windows {
+            if h.update(cx, |_, _, _| {}).is_ok() {
+                if last_active == Some(h) {
+                    picked = Some(h);
+                }
+                live.push(h);
+            }
+        }
+        if picked.is_none() {
+            picked = live.first().copied();
+        }
+        let reg = cx.global_mut::<Self>();
+        reg.windows = live;
+        reg.last_active = picked;
+        picked
+    }
+}
+
+fn activate_window_now(services: &AppServices, window: &mut Window, startup_id: &str) {
+    if !startup_id.trim().is_empty()
+        && let Some(hook) = &services.activate_window_hook
+    {
+        hook(window, startup_id);
+    }
+    window.activate_window();
+}
+
+/// Starts the app-level dispatcher for `org.freedesktop.FileManager1` and
+/// single-instance `io.github.scriba.Application` commands.
+pub fn start_file_manager_dispatcher(services: AppServices, cx: &mut App) {
+    let rx = services.file_manager_commands.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Ok(cmd) = rx.recv().await {
+            let services = services.clone();
+            cx.update(|cx| {
+                handle_file_manager_command(services, cmd, cx);
+            });
+        }
+    })
+    .detach();
+}
+
+fn handle_file_manager_command(services: AppServices, cmd: FileManagerCommand, cx: &mut App) {
+    match cmd {
+        FileManagerCommand::OpenLocations {
+            mut uris,
+            startup_id,
+            new_window,
+        } => {
+            let target = (!new_window).then(|| WorkspaceRegistry::target_window(cx)).flatten();
+            if let Some(handle) = target {
+                let svc = services.clone();
+                let _ = handle.update(cx, |view, window, cx| {
+                    for u in uris {
+                        view.open_or_focus_tab(u, None, cx);
+                    }
+                    activate_window_now(&svc, window, &startup_id);
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            } else {
+                let initial = if uris.is_empty() {
+                    services.interop.user_dirs().home
+                } else {
+                    uris.remove(0)
+                };
+                open_workspace_window(
+                    services,
+                    initial,
+                    WindowLaunchOptions {
+                        extra_tabs: uris,
+                        initial_activation_token: (!startup_id.is_empty()).then_some(startup_id),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+        }
+        FileManagerCommand::ShowFolders { uris, startup_id } => {
+            if let Some(handle) = WorkspaceRegistry::target_window(cx) {
+                let svc = services.clone();
+                let _ = handle.update(cx, |view, window, cx| {
+                    for u in uris {
+                        view.open_or_focus_tab(u, None, cx);
+                    }
+                    activate_window_now(&svc, window, &startup_id);
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            } else {
+                let mut uris = uris;
+                let initial = if uris.is_empty() {
+                    services.interop.user_dirs().home
+                } else {
+                    uris.remove(0)
+                };
+                open_workspace_window(
+                    services,
+                    initial,
+                    WindowLaunchOptions {
+                        extra_tabs: uris,
+                        initial_activation_token: (!startup_id.is_empty()).then_some(startup_id),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+        }
+        FileManagerCommand::ShowItems { uris, startup_id } => {
+            if let Some(handle) = WorkspaceRegistry::target_window(cx) {
+                let svc = services.clone();
+                let _ = handle.update(cx, |view, window, cx| {
+                    if let Some(u) = uris.first()
+                        && let Some(parent) = u.parent()
+                    {
+                        view.open_or_focus_tab(parent, Some(u.clone()), cx);
+                        view.status_message = Some(format!(
+                            "Highlighted: {}",
+                            u.file_name().unwrap_or_else(|| u.display_path())
+                        ));
+                    }
+                    activate_window_now(&svc, window, &startup_id);
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            } else if let Some(u) = uris.first()
+                && let Some(parent) = u.parent()
+            {
+                open_workspace_window(
+                    services,
+                    parent,
+                    WindowLaunchOptions {
+                        initial_activation_token: (!startup_id.is_empty()).then_some(startup_id),
+                        initial_highlight_uri: Some(u.clone()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+        }
+        FileManagerCommand::ShowItemProperties { uris, startup_id } => {
+            if let Some(handle) = WorkspaceRegistry::target_window(cx) {
+                let svc = services.clone();
+                let _ = handle.update(cx, |view, window, cx| {
+                    if let Some(u) = uris.first() {
+                        if let Some(parent) = u.parent() {
+                            view.open_or_focus_tab(parent, Some(u.clone()), cx);
+                        }
+                        view.open_properties_for_uri(u.clone(), cx);
+                    }
+                    activate_window_now(&svc, window, &startup_id);
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            } else if let Some(u) = uris.first() {
+                let initial = u.parent().unwrap_or_else(|| services.interop.user_dirs().home);
+                open_workspace_window(
+                    services,
+                    initial,
+                    WindowLaunchOptions {
+                        initial_activation_token: (!startup_id.is_empty()).then_some(startup_id),
+                        initial_highlight_uri: Some(u.clone()),
+                        initial_properties_uri: Some(u.clone()),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+        }
+    }
 }
 
 impl Focusable for WorkspaceView {
@@ -248,6 +458,9 @@ pub struct WindowLaunchOptions {
     pub initial_sort: Option<SortSpec>,
     pub initial_show_hidden: Option<bool>,
     pub extra_tabs: Vec<ScribaUri>,
+    pub initial_activation_token: Option<String>,
+    pub initial_highlight_uri: Option<ScribaUri>,
+    pub initial_properties_uri: Option<ScribaUri>,
 }
 
 /// Opens a new top-level Scriba workspace window sharing the injected backend services.
@@ -258,7 +471,9 @@ pub fn open_workspace_window(
     cx: &mut App,
 ) {
     let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-    cx.open_window(
+    let services_for_activate = services.clone();
+    let activation_token = options.initial_activation_token.clone();
+    let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -274,11 +489,32 @@ pub fn open_workspace_window(
         move |window, cx| {
             let view =
                 cx.new(|cx| WorkspaceView::new_with_options(services, initial_uri, options, cx));
+            let handle: WindowHandle<WorkspaceView> = window.window_handle().downcast().expect("workspace handle");
+            WorkspaceRegistry::register(cx, handle);
+            let sub = view.update(cx, |_v, cx| {
+                cx.observe_window_activation(window, move |_this, window, cx| {
+                    if window.is_window_active() {
+                        WorkspaceRegistry::mark_active(cx, handle);
+                    }
+                })
+            });
+            view.update(cx, |v, _cx| {
+                v._window_activation_sub = Some(sub);
+            });
+            if let Some(tok) = activation_token.as_deref() {
+                activate_window_now(&services_for_activate, window, tok);
+            }
             window.focus(&view.read(cx).focus_handle(cx), cx);
             view
         },
-    )
-    .detach_and_log_err(cx);
+    );
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Err(err) = opened.await {
+            eprintln!("scriba: failed to open workspace window: {err}");
+        }
+        let _ = cx;
+    })
+    .detach();
 }
 
 impl WorkspaceView {
@@ -442,47 +678,6 @@ impl WorkspaceView {
             }
         });
 
-        let fm1_rx = services.file_manager_commands.clone();
-        let fm1_watch_task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            while let Ok(cmd) = fm1_rx.recv().await {
-                let ok = this.update(cx, |view, cx| {
-                    let pane = view.active_pane;
-                    match cmd {
-                        FileManagerCommand::ShowFolders { uris, .. } => {
-                            if let Some(u) = uris.first() {
-                                view.navigate_pane(pane, u.clone(), true, cx);
-                            }
-                        }
-                        FileManagerCommand::ShowItems { uris, .. } => {
-                            if let Some(u) = uris.first()
-                                && let Some(parent) = u.parent()
-                            {
-                                view.pane_state_mut(pane).pending_highlight_uri = Some(u.clone());
-                                view.navigate_pane(pane, parent, true, cx);
-                                view.status_message = Some(format!(
-                                    "Highlighted: {}",
-                                    u.file_name().unwrap_or_else(|| u.display_path())
-                                ));
-                            }
-                        }
-                        FileManagerCommand::ShowItemProperties { uris, .. } => {
-                            if let Some(u) = uris.first() {
-                                if let Some(parent) = u.parent() {
-                                    view.pane_state_mut(pane).pending_highlight_uri = Some(u.clone());
-                                    view.navigate_pane(pane, parent, true, cx);
-                                }
-                                view.open_properties_for_uri(u.clone(), cx);
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if ok.is_err() {
-                    break;
-                }
-            }
-        });
-
         let (latest_appearance, theme_rx) = services.theme_events.subscribe();
         let portal_appearance = options.initial_appearance.unwrap_or(latest_appearance);
 
@@ -586,11 +781,17 @@ impl WorkspaceView {
             _op_conflict_task: op_conflict_task,
             _volumes_watch_task: volumes_watch_task,
             _auth_watch_task: auth_watch_task,
-            _fm1_watch_task: fm1_watch_task,
             _theme_watch_task: theme_watch_task,
+            _window_activation_sub: None,
         };
 
+        if let Some(hl) = options.initial_highlight_uri {
+            view.pane_state_mut(PaneId::Left).pending_highlight_uri = Some(hl);
+        }
         view.navigate_pane(PaneId::Left, initial_uri, false, cx);
+        if let Some(prop_uri) = options.initial_properties_uri {
+            view.open_properties_for_uri(prop_uri, cx);
+        }
 
         let gh = view.services.github.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -636,6 +837,47 @@ impl WorkspaceView {
         .detach();
 
         view
+    }
+
+    /// Reuses an existing tab matching `uri` on the active pane or opens a new tab for it.
+    pub fn open_or_focus_tab(
+        &mut self,
+        uri: ScribaUri,
+        highlight: Option<ScribaUri>,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = self.active_pane;
+        let (existing_ix, sort, show_hidden, view_mode) = {
+            let pane = self.pane_state(pane_id);
+            let existing = pane.tabs.iter().position(|t| t.uri == uri);
+            let tab = pane.tab();
+            (
+                existing,
+                tab.model.sort,
+                tab.model.filter.show_hidden,
+                tab.view_mode,
+            )
+        };
+        if let Some(ix) = existing_ix {
+            let pane = self.pane_state_mut(pane_id);
+            pane.active_tab = ix;
+            if let Some(hl) = highlight {
+                pane.pending_highlight_uri = Some(hl);
+            }
+            self.navigate_pane(pane_id, uri, false, cx);
+        } else {
+            let pane = self.pane_state_mut(pane_id);
+            let mut tab = TabState::new(uri.clone());
+            tab.model.sort = sort;
+            tab.model.filter.show_hidden = show_hidden;
+            tab.view_mode = view_mode;
+            pane.tabs.push(tab);
+            pane.active_tab = pane.tabs.len() - 1;
+            if let Some(hl) = highlight {
+                pane.pending_highlight_uri = Some(hl);
+            }
+            self.navigate_pane(pane_id, uri, false, cx);
+        }
     }
 
     pub fn pane_state(&self, id: PaneId) -> &PaneState {
@@ -5593,6 +5835,9 @@ impl WorkspaceView {
                     initial_sort: Some(tab.model.sort),
                     initial_show_hidden: Some(tab.model.filter.show_hidden),
                     extra_tabs: Vec::new(),
+                    initial_activation_token: None,
+                    initial_highlight_uri: None,
+                    initial_properties_uri: None,
                 },
             )
         };

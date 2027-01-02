@@ -34,9 +34,15 @@ pub enum ThumbnailSize {
     Large,
 }
 
-/// Commands received from external apps via `org.freedesktop.FileManager1`.
+/// Commands received from external apps via `org.freedesktop.FileManager1`
+/// or forwarded by a secondary Scriba instance via `io.github.scriba.Application`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileManagerCommand {
+    OpenLocations {
+        uris: Vec<ScribaUri>,
+        startup_id: String,
+        new_window: bool,
+    },
     ShowFolders {
         uris: Vec<ScribaUri>,
         startup_id: String,

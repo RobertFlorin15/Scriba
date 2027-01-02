@@ -4673,6 +4673,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "scriba-core",
  "scriba-integrations",
  "scriba-linux-interop",
@@ -4730,6 +4731,9 @@ dependencies = [
  "smol",
  "tempfile",
  "tracing",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "x11rb 0.14.0",
  "zbus 5.19.0",
 ]
