@@ -81,6 +81,31 @@ pub fn validate_internal_drop(sources: &[(ScribaUri, bool)], dest_dir: &ScribaUr
         .collect()
 }
 
+/// Validates externally dropped local paths against `dest_dir`, rejecting self-drops,
+/// drops into a folder's own descendant, and no-op drops back into the same parent.
+pub fn validate_external_drop(raw_paths: &[std::path::PathBuf], dest_dir: &ScribaUri) -> Vec<ScribaUri> {
+    let dest_local = dest_dir.to_local_path();
+    raw_paths
+        .iter()
+        .filter(|src| {
+            let Some(dp) = dest_local.as_ref() else {
+                return true;
+            };
+            if src.as_path() == dp.as_path() {
+                return false;
+            }
+            if dp.starts_with(src.as_path()) {
+                return false;
+            }
+            if src.parent() == Some(dp.as_path()) {
+                return false;
+            }
+            true
+        })
+        .map(|p| ScribaUri::from_local_path(p))
+        .collect()
+}
+
 fn build_drag_payload(
     this: &WorkspaceView,
     pane_id: PaneId,
@@ -438,32 +463,13 @@ pub fn render_pane(
                 this.open_background_context_menu(pane_id, ev.position, cx);
             }),
         )
+        .drag_over::<ExternalPaths>({
+            let hl = t.border_focused;
+            move |style, _paths, _window, _cx| style.border_1().border_color(hl)
+        })
         .on_drop(cx.listener(move |this, paths: &ExternalPaths, _window, cx| {
             let dest = this.pane_state(pane_id).tab().uri.clone();
-            if dest.scheme() == "gdrive" {
-                let sources: Vec<std::path::PathBuf> = paths.paths().to_vec();
-                if !sources.is_empty() {
-                    this.upload_local_paths_to_gdrive(pane_id, sources, dest, cx);
-                }
-                return;
-            }
-            if !dest.is_local_file() {
-                return;
-            }
-            let sources: Vec<ScribaUri> = paths
-                .paths()
-                .iter()
-                .map(|p| ScribaUri::from_local_path(p))
-                .collect();
-            if !sources.is_empty() {
-                let count = sources.len();
-                this.services.ops.enqueue(FileOperation::Copy {
-                    sources,
-                    destination_dir: dest,
-                });
-                this.status_message = Some(format!("Queued copy of {count} dropped item(s)"));
-                cx.notify();
-            }
+            this.handle_external_drop(paths, dest, cx);
         }))
         .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
             let dest = this.pane_state(pane_id).tab().uri.clone();
@@ -693,6 +699,8 @@ fn render_list(
                 let mode_str = format_unix_mode(entry.unix_mode);
                 let entry_uri = entry.uri.clone();
                 let drop_dir_uri = entry.uri.clone();
+                let drop_dir_uri_ext = entry.uri.clone();
+                let interop_drag = this.services.interop.clone();
                 let drag_payload = build_drag_payload(this, pane_id, row_ix, entry);
                 let drag_badge_label = drag_payload.label.clone();
                 let drag_badge_count = drag_payload.entries.len();
@@ -723,11 +731,15 @@ fn render_list(
                                 theme: t,
                             })
                         })
-                        .external_drag_payload::<DraggedEntries>(|drag, _w, _cx| {
+                        .external_drag_payload::<DraggedEntries>(move |drag, _w, _cx| {
                             let paths: Vec<(std::path::PathBuf, bool)> = drag
                                 .entries
                                 .iter()
-                                .filter_map(|(u, is_d)| u.to_local_path().map(|p| (p, *is_d)))
+                                .filter_map(|(u, is_d)| {
+                                    u.to_local_path()
+                                        .or_else(|| interop_drag.resolve_fuse_path(u))
+                                        .map(|p| (p, *is_d))
+                                })
                                 .collect();
                             (!paths.is_empty())
                                 .then(|| ExternalDragPayload::Files(FileDragPaths::new(paths)))
@@ -738,6 +750,9 @@ fn render_list(
                             el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
                                 style.bg(bg_hl).border_color(hl)
                             })
+                            .drag_over::<ExternalPaths>(move |style, _paths, _w, _cx| {
+                                style.bg(bg_hl).border_color(hl)
+                            })
                             .on_drop(cx.listener(move |this, drag: &DraggedEntries, window, cx| {
                                 this.handle_internal_drop(
                                     drag,
@@ -746,6 +761,9 @@ fn render_list(
                                     window.modifiers().shift,
                                     cx,
                                 );
+                            }))
+                            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _w, cx| {
+                                this.handle_external_drop(paths, drop_dir_uri_ext.clone(), cx);
                             }))
                         })
                         .on_mouse_down(
@@ -947,6 +965,8 @@ fn render_grid(
                     );
                     let entry_uri = entry.uri.clone();
                     let drop_dir_uri = entry.uri.clone();
+                    let drop_dir_uri_ext = entry.uri.clone();
+                    let interop_drag = this.services.interop.clone();
                     let drag_payload = build_drag_payload(this, pane_id, row_ix, &entry);
                     let drag_badge_label = drag_payload.label.clone();
                     let drag_badge_count = drag_payload.entries.len();
@@ -987,11 +1007,15 @@ fn render_grid(
                                     theme: t,
                                 })
                             })
-                            .external_drag_payload::<DraggedEntries>(|drag, _w, _cx| {
+                            .external_drag_payload::<DraggedEntries>(move |drag, _w, _cx| {
                                 let paths: Vec<(std::path::PathBuf, bool)> = drag
                                     .entries
                                     .iter()
-                                    .filter_map(|(u, is_d)| u.to_local_path().map(|p| (p, *is_d)))
+                                    .filter_map(|(u, is_d)| {
+                                        u.to_local_path()
+                                            .or_else(|| interop_drag.resolve_fuse_path(u))
+                                            .map(|p| (p, *is_d))
+                                    })
                                     .collect();
                                 (!paths.is_empty())
                                     .then(|| ExternalDragPayload::Files(FileDragPaths::new(paths)))
@@ -1002,6 +1026,9 @@ fn render_grid(
                                 el.drag_over::<DraggedEntries>(move |style, _drag, _w, _cx| {
                                     style.bg(bg_hl).border_color(hl)
                                 })
+                                .drag_over::<ExternalPaths>(move |style, _paths, _w, _cx| {
+                                    style.bg(bg_hl).border_color(hl)
+                                })
                                 .on_drop(cx.listener(
                                     move |this, drag: &DraggedEntries, window, cx| {
                                         this.handle_internal_drop(
@@ -1009,6 +1036,15 @@ fn render_grid(
                                             drop_dir_uri.clone(),
                                             window.modifiers().control,
                                             window.modifiers().shift,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .on_drop(cx.listener(
+                                    move |this, paths: &ExternalPaths, _w, cx| {
+                                        this.handle_external_drop(
+                                            paths,
+                                            drop_dir_uri_ext.clone(),
                                             cx,
                                         );
                                     },
@@ -1844,5 +1880,25 @@ mod tests {
             validate_internal_drop(&[(file, false)], &child_dir).len(),
             1
         );
+    }
+
+    #[test]
+    fn validate_external_drop_rejects_self_descendant_and_same_parent() {
+        use std::path::PathBuf;
+        let folder = PathBuf::from("/tmp/a/dir");
+        let child_dir_uri = ScribaUri::from_local_path(&PathBuf::from("/tmp/a/dir/sub"));
+        let folder_uri = ScribaUri::from_local_path(&folder);
+        let parent_uri = ScribaUri::from_local_path(&PathBuf::from("/tmp/a"));
+        let sibling_uri = ScribaUri::from_local_path(&PathBuf::from("/tmp/a/other"));
+        let file = PathBuf::from("/tmp/a/file.txt");
+
+        assert!(validate_external_drop(std::slice::from_ref(&folder), &folder_uri).is_empty());
+        assert!(validate_external_drop(std::slice::from_ref(&folder), &child_dir_uri).is_empty());
+        assert!(validate_external_drop(std::slice::from_ref(&file), &parent_uri).is_empty());
+        assert_eq!(
+            validate_external_drop(&[folder, file.clone()], &sibling_uri).len(),
+            2
+        );
+        assert_eq!(validate_external_drop(&[file], &child_dir_uri).len(), 1);
     }
 }

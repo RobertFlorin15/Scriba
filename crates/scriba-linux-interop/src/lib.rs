@@ -9,6 +9,7 @@ pub mod xdg;
 
 use std::path::PathBuf;
 
+use gio::prelude::FileExt;
 use scriba_core::{
     Bookmark, BoxFuture, DesktopApp, DesktopInterop, FileClipboardPayload, InteropError,
     ScribaUri, ThumbnailSize, UserDirs,
@@ -152,6 +153,13 @@ impl DesktopInterop for LinuxDesktopInterop {
 
     fn resolve_file_icon_path(&self, filename: &str, mime_hint: Option<&str>) -> Option<PathBuf> {
         self.icons.resolve(filename, mime_hint)
+    }
+
+    fn resolve_fuse_path(&self, uri: &ScribaUri) -> Option<PathBuf> {
+        if let Some(local) = uri.to_local_path() {
+            return Some(local);
+        }
+        gio::File::for_uri(uri.as_str()).path()
     }
 
     fn open_in_terminal(&self, dir_uri: &ScribaUri) -> BoxFuture<'_, Result<(), InteropError>> {

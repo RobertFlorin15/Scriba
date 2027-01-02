@@ -151,6 +151,12 @@ pub trait DesktopInterop: Send + Sync {
     /// the active system icon theme (Adwaita / Yaru / hicolor), matching Nautilus.
     fn resolve_file_icon_path(&self, filename: &str, mime_hint: Option<&str>) -> Option<PathBuf>;
 
+    /// Resolves a local or GVFS FUSE filesystem path (e.g. `/run/user/$UID/gvfs/...`)
+    /// without blocking network I/O, used for external drag-and-drop and portal URIs.
+    fn resolve_fuse_path(&self, uri: &ScribaUri) -> Option<PathBuf> {
+        uri.to_local_path()
+    }
+
     /// Opens a terminal emulator rooted at `dir_uri` (or its parent directory if `dir_uri` is a file).
     fn open_in_terminal(&self, _dir_uri: &ScribaUri) -> BoxFuture<'_, Result<(), InteropError>> {
         Box::pin(async { Err(InteropError::Other("open_in_terminal not supported".into())) })

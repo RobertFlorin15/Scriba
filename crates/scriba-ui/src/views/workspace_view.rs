@@ -66,7 +66,8 @@ use crate::views::ops_ui::{
     render_properties_modal, render_text_edit_line, render_toast, toggle_permission_bit,
 };
 use crate::views::pane_view::{
-    DraggedEntries, compute_marquee_hits, render_pane, validate_internal_drop,
+    DraggedEntries, compute_marquee_hits, render_pane, validate_external_drop,
+    validate_internal_drop,
 };
 use crate::views::preview_pane::{PreviewContent, PreviewState, render_preview_pane};
 use crate::views::sidebar::render_sidebar;
@@ -3679,10 +3680,10 @@ impl WorkspaceView {
         if !dest_dir.is_local_file() && !is_gvfs_writable_scheme(scheme) {
             return;
         }
-        let sources: Vec<ScribaUri> = raw_paths
-            .iter()
-            .map(|p| ScribaUri::from_local_path(p))
-            .collect();
+        let sources = validate_external_drop(raw_paths, &dest_dir);
+        if sources.is_empty() {
+            return;
+        }
         let count = sources.len();
         self.services.ops.enqueue(FileOperation::Copy {
             sources,
