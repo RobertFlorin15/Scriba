@@ -905,7 +905,7 @@ pub fn render_graph(
                 window.focus(&this.focus_handle, cx);
                 this.dismiss_transient_inputs();
                 this.active_pane = pane_id;
-                this.on_graph_mouse_down(pane_id, ev, cx);
+                this.on_graph_mouse_down(pane_id, ev, window, cx);
                 cx.stop_propagation();
             }),
         )

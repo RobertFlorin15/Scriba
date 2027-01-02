@@ -88,6 +88,7 @@ reload_dbus_config() {
 }
 
 restart_portal_service() {
+    pkill -f '[s]criba --portal-filechooser' >/dev/null 2>&1 || true
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user daemon-reload >/dev/null 2>&1 || true
         systemctl --user restart xdg-desktop-portal >/dev/null 2>&1 || true

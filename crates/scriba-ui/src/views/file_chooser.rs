@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use scriba_core::{FileChooserFilter, FileChooserKind, FileChooserRequest, FileChooserResponse};
 
-use crate::icons::{ICON_CHEVRON_DOWN_SVG, ICON_CLOSE_SM_SVG, render_mono_svg};
+use crate::icons::{ICON_CHEVRON_DOWN_SVG, render_mono_svg};
 use crate::theme::Theme;
 use crate::views::workspace_view::WorkspaceView;
 
@@ -91,6 +91,16 @@ impl FileChooserState {
     pub fn active_filter(&self) -> Option<&FileChooserFilter> {
         self.active_filter_ix
             .and_then(|ix| self.request.filters.get(ix))
+    }
+
+    pub fn mode_badge(&self) -> &'static str {
+        match (self.request.kind, self.request.directory) {
+            (FileChooserKind::OpenFile, true) => "FOLDER",
+            (FileChooserKind::OpenFile, false) if self.request.multiple => "OPEN MULTIPLE",
+            (FileChooserKind::OpenFile, false) => "OPEN",
+            (FileChooserKind::SaveFile, _) => "SAVE AS",
+            (FileChooserKind::SaveFiles, _) => "SAVE FILES",
+        }
     }
 
     pub fn accept_label(&self) -> String {
@@ -183,92 +193,7 @@ impl Drop for FileChooserState {
     }
 }
 
-/// Renders the compact dialog header bar shown when `WorkspaceView` runs in Picker Mode.
-pub fn render_file_chooser_header(
-    view: &WorkspaceView,
-    _window: &mut Window,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let t = view.theme;
-    let Some(fc) = view.file_chooser.as_ref() else {
-        return div().into_any_element();
-    };
-    let mode_badge = match (fc.request.kind, fc.request.directory) {
-        (FileChooserKind::OpenFile, true) => "FOLDER",
-        (FileChooserKind::OpenFile, false) if fc.request.multiple => "OPEN MULTIPLE",
-        (FileChooserKind::OpenFile, false) => "OPEN",
-        (FileChooserKind::SaveFile, _) => "SAVE AS",
-        (FileChooserKind::SaveFiles, _) => "SAVE FILES",
-    };
-
-    div()
-        .h(px(42.0))
-        .w_full()
-        .flex_shrink_0()
-        .px_3()
-        .bg(t.bg_toolbar)
-        .border_b_1()
-        .border_color(t.border)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .window_control_area(WindowControlArea::Drag)
-                .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(4.0))
-                        .bg(t.bg_badge)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_size(px(10.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t.accent)
-                        .child(mode_badge),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(fc.request.title.clone()),
-                ),
-        )
-        .child(
-            div()
-                .id("fc-btn-cancel-top")
-                .h(px(26.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .flex()
-                .items_center()
-                .gap_1()
-                .cursor_pointer()
-                .text_xs()
-                .text_color(t.text_secondary)
-                .border_1()
-                .border_color(t.border)
-                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.cancel_file_chooser(window, cx);
-                }))
-                .child(render_mono_svg(ICON_CLOSE_SM_SVG, 11.0, t.text_secondary))
-                .child("Cancel"),
-        )
-        .into_any_element()
-}
-
-/// Renders the bottom action bar (Filename, Filter, Choices, Overwrite banner, Accept).
+/// Renders the bottom action bar (Mode badge, Filename, Filter, Choices, Overwrite banner, Accept).
 pub fn render_file_chooser_footer(
     view: &WorkspaceView,
     _window: &mut Window,
@@ -585,23 +510,34 @@ pub fn render_file_chooser_footer(
             ))
             .into_any_element(),
         FileChooserKind::OpenFile => {
-            let sel_count = view.active_pane_state().tab().model.selected_rows.len();
+            let selected = view.active_selected_entries();
             let text = if fc.request.directory {
-                format!(
-                    "Folder: {}",
-                    view.active_pane_state().tab().uri.display_path()
-                )
-            } else if sel_count == 0 {
-                "Select a file…".into()
-            } else if sel_count == 1 {
-                view.active_pane_state()
-                    .tab()
-                    .model
-                    .selected_entry()
-                    .map(|e| e.name.clone())
-                    .unwrap_or_else(|| "1 item selected".into())
+                let selected_dirs: Vec<_> =
+                    selected.into_iter().filter(|e| e.is_dir_like()).collect();
+                if selected_dirs.len() > 1 && fc.request.multiple {
+                    format!("{} folders selected", selected_dirs.len())
+                } else if let Some(dir) = selected_dirs.first() {
+                    format!("Folder: {}", dir.uri.display_path())
+                } else {
+                    format!(
+                        "Folder: {}",
+                        view.active_pane_state().tab().uri.display_path()
+                    )
+                }
             } else {
-                format!("{sel_count} files selected")
+                let selected_files: Vec<_> =
+                    selected.into_iter().filter(|e| !e.is_dir_like()).collect();
+                if selected_files.is_empty() {
+                    if fc.request.multiple {
+                        "Select files…".into()
+                    } else {
+                        "Select a file…".into()
+                    }
+                } else if selected_files.len() == 1 || !fc.request.multiple {
+                    selected_files[0].name.clone()
+                } else {
+                    format!("{} files selected", selected_files.len())
+                }
             };
             div()
                 .flex_1()
@@ -626,6 +562,7 @@ pub fn render_file_chooser_footer(
             .child(msg.clone())
     });
 
+    let mode_badge = fc.mode_badge();
     let accept_label = fc.accept_label();
     Some(
         div()
@@ -647,6 +584,20 @@ pub fn render_file_chooser_footer(
                     .items_center()
                     .justify_between()
                     .gap_2p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.0))
+                            .bg(t.bg_badge)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(px(10.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child(mode_badge),
+                    )
                     .child(left_control)
                     .when(!fc.request.choices.is_empty(), |el| el.child(choices_row))
                     .when_some(filter_picker, |el, fp| el.child(fp))
@@ -743,5 +694,37 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_ne!(targets[0], targets[1]);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mode_badge_covers_all_picker_modes() {
+        let make = |kind, directory, multiple| {
+            let req = FileChooserRequest {
+                kind,
+                title: "Pick".into(),
+                accept_label: None,
+                multiple,
+                directory,
+                current_folder: None,
+                current_name: None,
+                current_file: None,
+                save_files: Vec::new(),
+                filters: Vec::new(),
+                current_filter: None,
+                choices: Vec::new(),
+            };
+            let (tx, _rx) = async_channel::bounded(1);
+            FileChooserState::new(req, tx)
+        };
+
+        assert_eq!(make(FileChooserKind::OpenFile, true, false).mode_badge(), "FOLDER");
+        assert_eq!(make(FileChooserKind::OpenFile, true, true).mode_badge(), "FOLDER");
+        assert_eq!(make(FileChooserKind::OpenFile, false, false).mode_badge(), "OPEN");
+        assert_eq!(
+            make(FileChooserKind::OpenFile, false, true).mode_badge(),
+            "OPEN MULTIPLE"
+        );
+        assert_eq!(make(FileChooserKind::SaveFile, false, false).mode_badge(), "SAVE AS");
+        assert_eq!(make(FileChooserKind::SaveFiles, false, false).mode_badge(), "SAVE FILES");
     }
 }

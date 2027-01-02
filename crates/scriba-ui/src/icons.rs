@@ -172,6 +172,11 @@ pub const ICON_CLOSE_SM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"
   <path d="M4.25 4.25L11.75 11.75M11.75 4.25L4.25 11.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
 </svg>"#;
 
+pub const ICON_FOLDER_PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
+  <path d="M2 4.25C2 3.56 2.56 3 3.25 3H6.15L7.6 4.6H12.75C13.44 4.6 14 5.16 14 5.85V11.75C14 12.44 13.44 13 12.75 13H3.25C2.56 13 2 12.44 2 11.75V4.25Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+  <path d="M8 6.8V10.8M6 8.8H10" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
+</svg>"#;
+
 /// Git inspector monochrome icons.
 pub const ICON_GIT_BRANCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
   <circle cx="4.5" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.3"/>

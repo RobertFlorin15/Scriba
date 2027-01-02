@@ -33,10 +33,10 @@ use crate::AppServices;
 use crate::config::{ScribaConfig, ThemeMode};
 use crate::icons::{
     ICON_CHEVRON_DOWN_SVG, ICON_CHEVRON_LEFT_SVG, ICON_CHEVRON_RIGHT_SVG, ICON_CLOSE_SM_SVG,
-    ICON_EXTERNAL_LINK_SVG, ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG, ICON_GRAPH_SVG, ICON_GRID_SVG,
-    ICON_LIST_SVG, ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG, ICON_SIDEBAR_SVG,
-    ICON_STAR_FILLED_SVG, ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG, ICON_WIN_MIN_SVG,
-    ICON_WIN_RESTORE_SVG, render_mono_svg, render_scriba_logo,
+    ICON_EXTERNAL_LINK_SVG, ICON_FOLDER_PLUS_SVG, ICON_GIT_BRANCH_SVG, ICON_GITHUB_SVG,
+    ICON_GRAPH_SVG, ICON_GRID_SVG, ICON_LIST_SVG, ICON_MENU_SVG, ICON_PLUS_SVG, ICON_SEARCH_SVG,
+    ICON_SIDEBAR_SVG, ICON_STAR_FILLED_SVG, ICON_STAR_SVG, ICON_WIN_CLOSE_SVG, ICON_WIN_MAX_SVG,
+    ICON_WIN_MIN_SVG, ICON_WIN_RESTORE_SVG, render_mono_svg, render_scriba_logo,
 };
 use crate::keymap::{
     CancelMode, CloseTab, CompressTarGz, CompressZip, CopySelected, CutSelected, DeletePermanent,
@@ -57,9 +57,7 @@ use crate::theme::{HEADER_BAR_HEIGHT_PX, SIDEBAR_WIDTH_PX, TAB_BAR_HEIGHT_PX, Th
 use crate::views::command_palette::{
     CommandPaletteState, PaletteCommandId, render_command_palette,
 };
-use crate::views::file_chooser::{
-    FileChooserState, render_file_chooser_footer, render_file_chooser_header,
-};
+use crate::views::file_chooser::{FileChooserState, render_file_chooser_footer};
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel, simple_tooltip};
 use crate::views::graph_view::{GraphDragMode, build_fallback_snapshot, build_graph_layout};
@@ -506,17 +504,21 @@ pub fn open_file_chooser_window(
             ..Default::default()
         },
         move |window, cx| {
-            let options = WindowLaunchOptions {
-                initial_view_mode: Some(ViewMode::List),
-                ..Default::default()
-            };
+            let options = WindowLaunchOptions::default();
             let view = cx.new(|cx| {
                 let mut v =
                     WorkspaceView::new_with_options(services, initial_uri, options, cx);
                 v.split_enabled = false;
                 v.preview_visible = false;
                 v.git_panel_visible = false;
+                let directory_only = request.directory;
                 v.file_chooser = Some(FileChooserState::new(request, result_tx));
+                if directory_only {
+                    v.left_pane.tab_mut().graph.include_files = false;
+                    if v.left_pane.tab().view_mode == ViewMode::Graph {
+                        v.refresh_graph_for_pane(PaneId::Left, cx);
+                    }
+                }
                 v
             });
             window.focus(&view.read(cx).focus_handle(cx), cx);
@@ -1717,6 +1719,12 @@ impl WorkspaceView {
         }
         if self.context_menu.is_some() {
             self.context_menu = None;
+            changed = true;
+        }
+        if let Some(fc) = &mut self.file_chooser
+            && fc.filter_menu_open
+        {
+            fc.filter_menu_open = false;
             changed = true;
         }
         changed
@@ -6108,6 +6116,9 @@ impl WorkspaceView {
     }
 
     fn on_toggle_split(&mut self, _: &ToggleSplitPane, _: &mut Window, cx: &mut Context<Self>) {
+        if self.file_chooser.is_some() {
+            return;
+        }
         self.clear_path_edit();
         self.split_enabled = !self.split_enabled;
         if self.split_enabled && self.right_pane.tab().model.entries.is_empty() {
@@ -6148,6 +6159,9 @@ impl WorkspaceView {
     }
 
     fn on_toggle_git_panel(&mut self, _: &ToggleGitPanel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.file_chooser.is_some() {
+            return;
+        }
         if self.git_snapshot.is_none() {
             self.show_toast("Not inside a Git repository", false, None, Duration::from_secs(2), cx);
             return;
@@ -6202,12 +6216,19 @@ impl WorkspaceView {
     }
 
     fn on_focus_path_bar(&mut self, _: &FocusPathBar, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(fc) = &mut self.file_chooser {
+            fc.editing_filename = false;
+            fc.filter_menu_open = false;
+        }
         let buf = self.active_pane_state().tab().uri.display_path();
         self.input_mode = InputMode::path_edit(buf);
         cx.notify();
     }
 
     fn on_new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
+        if self.file_chooser.is_some() {
+            return;
+        }
         self.menu_open = false;
         self.sort_menu_open = false;
         let services = self.services.clone();
@@ -6234,6 +6255,9 @@ impl WorkspaceView {
     }
 
     fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.file_chooser.is_some() {
+            return;
+        }
         let pane_id = self.active_pane;
         let (uri, sort, show_hidden, view_mode) = {
             let tab = self.pane_state(pane_id).tab();
@@ -6255,6 +6279,10 @@ impl WorkspaceView {
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_chooser.is_some() {
+            self.cancel_file_chooser(window, cx);
+            return;
+        }
         let pane_id = self.active_pane;
         let pane = self.pane_state_mut(pane_id);
         if pane.tabs.len() <= 1 {
@@ -6353,6 +6381,10 @@ impl WorkspaceView {
         self.context_menu = None;
         self.fuzzy_finder = None;
         self.command_palette = None;
+        if let Some(fc) = &mut self.file_chooser {
+            fc.editing_filename = false;
+            fc.filter_menu_open = false;
+        }
 
         if matches!(self.input_mode, InputMode::Filter { .. }) {
             if toggle_off_if_active {
@@ -6518,6 +6550,10 @@ impl WorkspaceView {
     }
 
     fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(fc) = &mut self.file_chooser {
+            fc.editing_filename = false;
+            fc.filter_menu_open = false;
+        }
         self.input_mode = InputMode::new_folder();
         cx.notify();
     }
@@ -6622,6 +6658,10 @@ impl WorkspaceView {
     }
 
     pub fn refresh_graph_for_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let picker_dirs_only = self
+            .file_chooser
+            .as_ref()
+            .is_some_and(|fc| fc.request.directory);
         let (uri, show_hidden, max_depth, include_files, fallback_entries, graph_gen) = {
             let pane = self.pane_state_mut(pane_id);
             let graph_gen = pane.next_graph_gen();
@@ -6632,7 +6672,11 @@ impl WorkspaceView {
                 tab.uri.clone(),
                 tab.model.filter.show_hidden,
                 tab.graph.max_depth,
-                tab.graph.include_files,
+                if picker_dirs_only {
+                    false
+                } else {
+                    tab.graph.include_files
+                },
                 tab.model.entries.clone(),
                 graph_gen,
             )
@@ -6687,6 +6731,13 @@ impl WorkspaceView {
     }
 
     pub fn toggle_graph_files(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if self
+            .file_chooser
+            .as_ref()
+            .is_some_and(|fc| fc.request.directory)
+        {
+            return;
+        }
         let tab = self.pane_state_mut(pane_id).tab_mut();
         tab.graph.include_files = !tab.graph.include_files;
         self.refresh_graph_for_pane(pane_id, cx);
@@ -6720,6 +6771,7 @@ impl WorkspaceView {
         &mut self,
         pane_id: PaneId,
         ev: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let action = {
@@ -6764,6 +6816,11 @@ impl WorkspaceView {
                 if let Some(parent) = cur_uri.parent() {
                     self.navigate_pane(pane_id, parent, true, cx);
                 }
+            } else if node.entry.is_dir_like() {
+                self.navigate_pane(pane_id, node.entry.uri, true, cx);
+            } else if self.file_chooser.is_some() {
+                self.on_file_chooser_entry_activate(node.entry.uri, cx);
+                self.confirm_file_chooser(window, cx);
             } else {
                 self.open_entry(pane_id, node.entry, cx);
             }
@@ -6890,6 +6947,12 @@ impl WorkspaceView {
             }
         };
         if let Some(entry_opt) = click_result {
+            if let Some(ref entry) = entry_opt
+                && !entry.is_dir_like()
+                && self.file_chooser.is_some()
+            {
+                self.on_file_chooser_entry_activate(entry.uri.clone(), cx);
+            }
             self.refresh_preview_for_entry(entry_opt, cx);
             cx.notify();
         }
@@ -6940,6 +7003,8 @@ impl WorkspaceView {
         let editing_path = matches!(self.input_mode, InputMode::PathEdit { .. });
         let filtering = matches!(self.input_mode, InputMode::Filter { .. });
         let match_count = tab.model.visible_indices.len();
+        let picker_title = self.file_chooser.as_ref().map(|fc| fc.request.title.clone());
+        let is_picker = picker_title.is_some();
 
         let path_pill_content: AnyElement = if let InputMode::PathEdit(edit) = &self.input_mode {
             div()
@@ -7085,7 +7150,23 @@ impl WorkspaceView {
                         this.toggle_live_search(true, w, cx);
                     }),
                 ))
-                .child(
+                .child(if let Some(title) = picker_title {
+                    div()
+                        .id("hdr-picker-title")
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .window_control_area(WindowControlArea::Drag)
+                        .tooltip(simple_tooltip(title.clone(), t))
+                        .child(div().min_w_0().truncate().child(title))
+                        .into_any_element()
+                } else {
                     div()
                         .flex_1()
                         .h_full()
@@ -7098,8 +7179,9 @@ impl WorkspaceView {
                         .text_color(t.text_primary)
                         .window_control_area(WindowControlArea::Drag)
                         .child(render_scriba_logo(17.0, t.is_dark))
-                        .child("Scriba"),
-                )
+                        .child("Scriba")
+                        .into_any_element()
+                })
                 .child(header_icon_btn(
                     "hdr-menu",
                     ICON_MENU_SVG,
@@ -7110,6 +7192,9 @@ impl WorkspaceView {
                     cx.listener(|this, _ev, _w, cx| {
                         this.sort_menu_open = false;
                         this.github_account_menu_open = false;
+                        if let Some(fc) = &mut this.file_chooser {
+                            fc.filter_menu_open = false;
+                        }
                         this.menu_open = !this.menu_open;
                         cx.notify();
                     }),
@@ -7168,6 +7253,9 @@ impl WorkspaceView {
                             cx.listener(|this, _ev, _w, cx| {
                                 this.sort_menu_open = false;
                                 this.github_account_menu_open = false;
+                                if let Some(fc) = &mut this.file_chooser {
+                                    fc.filter_menu_open = false;
+                                }
                                 this.menu_open = !this.menu_open;
                                 cx.notify();
                             }),
@@ -7232,6 +7320,10 @@ impl WorkspaceView {
                     .on_click(cx.listener(|this, _ev, window, cx| {
                         window.focus(&this.focus_handle, cx);
                         this.menu_open = false;
+                        if let Some(fc) = &mut this.file_chooser {
+                            fc.editing_filename = false;
+                            fc.filter_menu_open = false;
+                        }
                         if !matches!(
                             this.input_mode,
                             InputMode::PathEdit { .. } | InputMode::Filter { .. }
@@ -7242,7 +7334,7 @@ impl WorkspaceView {
                         }
                     }))
                     .child(path_pill_content)
-                    .when(!editing_path && !filtering, |el| {
+                    .when(!is_picker && !editing_path && !filtering, |el| {
                         el.child(
                             div()
                                 .id("hdr-star")
@@ -7285,48 +7377,77 @@ impl WorkspaceView {
                     .items_center()
                     .gap_1p5()
                     .flex_shrink_0()
-                    .when_some(self.git_snapshot.as_ref(), |el, snap| {
-                        let dirty = snap.total_dirty();
-                        let label = if dirty > 0 {
-                            format!("{} · {dirty}", snap.branch)
-                        } else {
-                            snap.branch.clone()
-                        };
-                        let active = self.git_panel_visible;
+                    .when(is_picker, |el| {
                         el.child(
                             div()
-                                .id("hdr-git-pill")
+                                .id("fc-btn-new-folder")
+                                .w(px(28.0))
                                 .h(px(28.0))
-                                .px_2()
+                                .flex_shrink_0()
                                 .rounded(px(6.0))
-                                .border_1()
-                                .border_color(if active { t.accent } else { t.border })
-                                .bg(if active { t.bg_selected } else { t.bg_input })
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .justify_center()
                                 .cursor_pointer()
-                                .text_xs()
-                                .text_color(if active {
-                                    t.text_primary
-                                } else {
-                                    t.text_secondary
-                                })
-                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
-                                .tooltip(simple_tooltip("Toggle Git Inspector (Ctrl+G)", t))
+                                .tooltip(simple_tooltip("New Folder (Ctrl+Shift+N)", t))
+                                .hover(|s| s.bg(t.bg_hover))
                                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                                     cx.stop_propagation();
                                 })
                                 .on_click(cx.listener(|this, _ev, w, cx| {
-                                    this.on_toggle_git_panel(&ToggleGitPanel, w, cx);
+                                    this.on_new_folder(&NewFolder, w, cx);
                                 }))
                                 .child(render_mono_svg(
-                                    ICON_GIT_BRANCH_SVG,
-                                    12.0,
-                                    if active { t.accent } else { t.text_secondary },
-                                ))
-                                .child(div().max_w(px(120.0)).truncate().child(label)),
+                                    ICON_FOLDER_PLUS_SVG,
+                                    15.0,
+                                    t.text_secondary,
+                                )),
                         )
+                    })
+                    .when(!is_picker, |el| {
+                        el.when_some(self.git_snapshot.as_ref(), |el, snap| {
+                            let dirty = snap.total_dirty();
+                            let label = if dirty > 0 {
+                                format!("{} · {dirty}", snap.branch)
+                            } else {
+                                snap.branch.clone()
+                            };
+                            let active = self.git_panel_visible;
+                            el.child(
+                                div()
+                                    .id("hdr-git-pill")
+                                    .h(px(28.0))
+                                    .px_2()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(if active { t.accent } else { t.border })
+                                    .bg(if active { t.bg_selected } else { t.bg_input })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(if active {
+                                        t.text_primary
+                                    } else {
+                                        t.text_secondary
+                                    })
+                                    .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                    .tooltip(simple_tooltip("Toggle Git Inspector (Ctrl+G)", t))
+                                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _ev, w, cx| {
+                                        this.on_toggle_git_panel(&ToggleGitPanel, w, cx);
+                                    }))
+                                    .child(render_mono_svg(
+                                        ICON_GIT_BRANCH_SVG,
+                                        12.0,
+                                        if active { t.accent } else { t.text_secondary },
+                                    ))
+                                    .child(div().max_w(px(120.0)).truncate().child(label)),
+                            )
+                        })
                     })
                     .child(
                         div()
@@ -7351,6 +7472,7 @@ impl WorkspaceView {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
+                                    .tooltip(simple_tooltip("Grid View (Ctrl+1)", t))
                                     .when(view_mode == ViewMode::Grid, |el| {
                                         el.bg(t.bg_selected)
                                     })
@@ -7380,6 +7502,7 @@ impl WorkspaceView {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
+                                    .tooltip(simple_tooltip("List View (Ctrl+2)", t))
                                     .when(view_mode == ViewMode::List, |el| {
                                         el.bg(t.bg_selected)
                                     })
@@ -7409,6 +7532,7 @@ impl WorkspaceView {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
+                                    .tooltip(simple_tooltip("Graph View (Ctrl+3)", t))
                                     .when(view_mode == ViewMode::Graph, |el| {
                                         el.bg(t.bg_selected)
                                     })
@@ -7451,6 +7575,9 @@ impl WorkspaceView {
                                         this.menu_open = false;
                                         this.github_account_menu_open = false;
                                         this.context_menu = None;
+                                        if let Some(fc) = &mut this.file_chooser {
+                                            fc.filter_menu_open = false;
+                                        }
                                         this.sort_menu_open = !this.sort_menu_open;
                                         cx.notify();
                                     }))
@@ -7466,7 +7593,34 @@ impl WorkspaceView {
                             }),
                     )
                     .child(div().w(px(1.0)).h(px(16.0)).mx_0p5().bg(t.border))
-                    .child({
+                    .when(is_picker, |el| {
+                        el.child(
+                            div()
+                                .id("fc-btn-cancel-top")
+                                .h(px(28.0))
+                                .px_2p5()
+                                .flex_shrink_0()
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(t.text_secondary)
+                                .border_1()
+                                .border_color(t.border)
+                                .hover(|s| s.bg(t.bg_hover).text_color(t.text_primary))
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.cancel_file_chooser(window, cx);
+                                }))
+                                .child(render_mono_svg(ICON_CLOSE_SM_SVG, 11.0, t.text_secondary))
+                                .child("Cancel"),
+                        )
+                    })
+                    .when(!is_picker, |el| {
                         let signed_in_user = self.github_status.username().map(ToOwned::to_owned);
                         let avatar_path = self.github_avatar_path.clone();
                         let menu_open = self.github_account_menu_open;
@@ -7516,69 +7670,72 @@ impl WorkspaceView {
                                 render_mono_svg(ICON_GITHUB_SVG, 15.0, t.text_secondary)
                             }
                         };
-                        div()
-                            .id("hdr-github-avatar")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .tooltip(simple_tooltip(tip, t))
-                            .when(menu_open, |el| el.bg(t.bg_selected))
-                            .when(!menu_open, |el| el.hover(|s| s.bg(t.bg_hover)))
-                            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                if this.github_status.is_signed_in() {
-                                    this.menu_open = false;
-                                    this.sort_menu_open = false;
-                                    this.github_account_menu_open = !this.github_account_menu_open;
-                                    cx.notify();
-                                } else {
-                                    this.open_github_login_modal(cx);
-                                }
-                            }))
-                            .child(avatar_inner)
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .flex_shrink_0()
-                            .child(win_ctrl_btn(
-                                "win-min",
-                                ICON_WIN_MIN_SVG,
-                                WindowControlArea::Min,
-                                false,
-                                t,
-                                |_ev, window, _cx| window.minimize_window(),
-                            ))
-                            .child(win_ctrl_btn(
-                                "win-max",
-                                if is_maximized {
-                                    ICON_WIN_RESTORE_SVG
-                                } else {
-                                    ICON_WIN_MAX_SVG
-                                },
-                                WindowControlArea::Max,
-                                false,
-                                t,
-                                |_ev, window, _cx| window.zoom_window(),
-                            ))
-                            .child(win_ctrl_btn(
-                                "win-close",
-                                ICON_WIN_CLOSE_SVG,
-                                WindowControlArea::Close,
-                                true,
-                                t,
-                                |_ev, window, _cx| window.remove_window(),
-                            )),
-                    ),
+                        el.child(
+                            div()
+                                .id("hdr-github-avatar")
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .tooltip(simple_tooltip(tip, t))
+                                .when(menu_open, |el| el.bg(t.bg_selected))
+                                .when(!menu_open, |el| el.hover(|s| s.bg(t.bg_hover)))
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    if this.github_status.is_signed_in() {
+                                        this.menu_open = false;
+                                        this.sort_menu_open = false;
+                                        this.github_account_menu_open =
+                                            !this.github_account_menu_open;
+                                        cx.notify();
+                                    } else {
+                                        this.open_github_login_modal(cx);
+                                    }
+                                }))
+                                .child(avatar_inner),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .flex_shrink_0()
+                                .child(win_ctrl_btn(
+                                    "win-min",
+                                    ICON_WIN_MIN_SVG,
+                                    WindowControlArea::Min,
+                                    false,
+                                    t,
+                                    |_ev, window, _cx| window.minimize_window(),
+                                ))
+                                .child(win_ctrl_btn(
+                                    "win-max",
+                                    if is_maximized {
+                                        ICON_WIN_RESTORE_SVG
+                                    } else {
+                                        ICON_WIN_MAX_SVG
+                                    },
+                                    WindowControlArea::Max,
+                                    false,
+                                    t,
+                                    |_ev, window, _cx| window.zoom_window(),
+                                ))
+                                .child(win_ctrl_btn(
+                                    "win-close",
+                                    ICON_WIN_CLOSE_SVG,
+                                    WindowControlArea::Close,
+                                    true,
+                                    t,
+                                    |_ev, window, _cx| window.remove_window(),
+                                )),
+                        )
+                    }),
             );
 
         div()
@@ -7736,6 +7893,7 @@ impl WorkspaceView {
         let show_hidden = self.active_pane_state().tab().model.filter.show_hidden;
         let zoom_pct = self.grid_zoom().percent;
         let active_theme_mode = self.theme_mode;
+        let is_picker = self.file_chooser.is_some();
 
         let divider = || div().my_1().mx_1().h(px(1.0)).bg(t.border);
 
@@ -7832,30 +7990,32 @@ impl WorkspaceView {
                     ),
             )
             .child(divider())
-            .child(menu_row(
-                "menu-new-window",
-                "New Window",
-                "Ctrl+N",
-                false,
-                mono.clone(),
-                t,
-                cx.listener(|this, _ev, w, cx| {
-                    this.menu_open = false;
-                    this.on_new_window(&NewWindow, w, cx);
-                }),
-            ))
-            .child(menu_row(
-                "menu-new-tab",
-                "New Tab",
-                "Ctrl+T",
-                false,
-                mono.clone(),
-                t,
-                cx.listener(|this, _ev, w, cx| {
-                    this.menu_open = false;
-                    this.on_new_tab(&NewTab, w, cx);
-                }),
-            ))
+            .when(!is_picker, |el| {
+                el.child(menu_row(
+                    "menu-new-window",
+                    "New Window",
+                    "Ctrl+N",
+                    false,
+                    mono.clone(),
+                    t,
+                    cx.listener(|this, _ev, w, cx| {
+                        this.menu_open = false;
+                        this.on_new_window(&NewWindow, w, cx);
+                    }),
+                ))
+                .child(menu_row(
+                    "menu-new-tab",
+                    "New Tab",
+                    "Ctrl+T",
+                    false,
+                    mono.clone(),
+                    t,
+                    cx.listener(|this, _ev, w, cx| {
+                        this.menu_open = false;
+                        this.on_new_tab(&NewTab, w, cx);
+                    }),
+                ))
+            })
             .child(menu_row(
                 "menu-new-folder",
                 "New Folder",
@@ -7869,18 +8029,20 @@ impl WorkspaceView {
                 }),
             ))
             .child(divider())
-            .child(menu_row(
-                "menu-split",
-                "Dual-Pane Split",
-                "Ctrl+\\",
-                self.split_enabled,
-                mono.clone(),
-                t,
-                cx.listener(|this, _ev, w, cx| {
-                    this.menu_open = false;
-                    this.on_toggle_split(&ToggleSplitPane, w, cx);
-                }),
-            ))
+            .when(!is_picker, |el| {
+                el.child(menu_row(
+                    "menu-split",
+                    "Dual-Pane Split",
+                    "Ctrl+\\",
+                    self.split_enabled,
+                    mono.clone(),
+                    t,
+                    cx.listener(|this, _ev, w, cx| {
+                        this.menu_open = false;
+                        this.on_toggle_split(&ToggleSplitPane, w, cx);
+                    }),
+                ))
+            })
             .child(menu_row(
                 "menu-preview",
                 "Quick Preview",
@@ -7893,7 +8055,7 @@ impl WorkspaceView {
                     this.on_toggle_preview(&TogglePreview, w, cx);
                 }),
             ))
-            .when(self.git_snapshot.is_some(), |el| {
+            .when(!is_picker && self.git_snapshot.is_some(), |el| {
                 el.child(menu_row(
                     "menu-git-panel",
                     "Git Panel",
@@ -8040,10 +8202,16 @@ impl WorkspaceView {
             ""
         };
 
+        let zoom_pct = self.grid_zoom().percent;
+        let sort_menu_mr = if self.file_chooser.is_some() {
+            104.0
+        } else {
+            140.0
+        };
         let card = div()
             .id("sort-menu-popover")
             .mt(px(HEADER_BAR_HEIGHT_PX + 2.0))
-            .mr(px(140.0))
+            .mr(px(sort_menu_mr))
             .w(px(228.0))
             .p_1p5()
             .rounded(px(8.0))
@@ -8057,6 +8225,81 @@ impl WorkspaceView {
             .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                 cx.stop_propagation();
             })
+            .child(
+                div()
+                    .h(px(28.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(div().text_color(t.text_secondary).child("Icon Size"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("sort-zoom-out")
+                                    .w(px(24.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(t.text_primary)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.adjust_grid_zoom(-1, cx);
+                                    }))
+                                    .child("−"),
+                            )
+                            .child(
+                                div()
+                                    .id("sort-zoom-reset")
+                                    .w(px(42.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .font_family(mono.clone())
+                                    .text_color(t.text_primary)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.reset_grid_zoom(cx);
+                                    }))
+                                    .child(format!("{zoom_pct}%")),
+                            )
+                            .child(
+                                div()
+                                    .id("sort-zoom-in")
+                                    .w(px(24.0))
+                                    .h(px(22.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.bg_input)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(t.text_primary)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.adjust_grid_zoom(1, cx);
+                                    }))
+                                    .child("+"),
+                            ),
+                    ),
+            )
+            .child(divider())
             .child(
                 div()
                     .px_2()
@@ -8872,11 +9115,7 @@ impl Render for WorkspaceView {
                         ])
                     })
             })
-            .child(if self.file_chooser.is_some() {
-                render_file_chooser_header(self, window, cx)
-            } else {
-                self.render_header_bar(window, cx)
-            })
+            .child(self.render_header_bar(window, cx))
             .child(
                 div()
                     .id("scriba-pane-host")
