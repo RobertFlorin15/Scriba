@@ -4669,7 +4669,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scriba-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "gpui",
@@ -4687,7 +4687,7 @@ dependencies = [
 
 [[package]]
 name = "scriba-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "percent-encoding",
@@ -4697,7 +4697,7 @@ dependencies = [
 
 [[package]]
 name = "scriba-integrations"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -4716,7 +4716,7 @@ dependencies = [
 
 [[package]]
 name = "scriba-linux-interop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "chrono",
@@ -4744,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "scriba-ui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "chrono",
@@ -4757,7 +4757,7 @@ dependencies = [
 
 [[package]]
 name = "scriba-vfs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-channel",
  "flate2",

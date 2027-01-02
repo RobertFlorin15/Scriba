@@ -17,6 +17,7 @@ use serde::Deserialize;
 use crate::secrets::KeyringStore;
 
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const GITHUB_USER_AGENT: &str = concat!("Scriba/", env!("CARGO_PKG_VERSION"));
 const KEYRING_SERVICE: &str = "github";
 const KEYRING_ACCOUNT: &str = "token";
 const AVATAR_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
@@ -510,7 +511,7 @@ impl GitHubProvider {
         let mut req = self
             .agent
             .get(url)
-            .header("User-Agent", "Scriba/0.1")
+            .header("User-Agent", GITHUB_USER_AGENT)
             .header("Accept", accept)
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(tok) = token {
@@ -547,7 +548,7 @@ impl GitHubProvider {
         let mut req = self
             .agent
             .get(url)
-            .header("User-Agent", "Scriba/0.1")
+            .header("User-Agent", GITHUB_USER_AGENT)
             .header("Accept", "application/vnd.github.raw+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(tok) = token {
@@ -825,7 +826,7 @@ impl GitHubProvider {
         let resp = self
             .agent
             .get(&url)
-            .header("User-Agent", "Scriba/0.1")
+            .header("User-Agent", GITHUB_USER_AGENT)
             .call()
             .ok()?;
         if resp.status().as_u16() >= 400 {

@@ -8,7 +8,7 @@ use image::RgbaImage;
 use md5::{Digest, Md5};
 use scriba_core::{InteropError, ScribaUri, ThumbnailSize};
 
-const FAIL_SUBDIR: &str = "scriba-0.1";
+const FAIL_SUBDIR: &str = concat!("scriba-", env!("CARGO_PKG_VERSION"));
 static NEXT_THUMB_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Returns the Freedesktop thumbnail cache root (`$XDG_CACHE_HOME/thumbnails` or `~/.cache/thumbnails`).
@@ -98,7 +98,7 @@ pub fn is_failed_thumbnail(cache_root: &Path, uri: &ScribaUri, mtime: u64) -> bo
     is_valid_cached_thumbnail(&fail_path, uri, mtime)
 }
 
-/// Records a 1x1 transparent PNG failure marker in `cache_root/fail/scriba-0.1/<md5>.png`.
+/// Records a 1x1 transparent PNG failure marker in `cache_root/fail/scriba-<version>/<md5>.png`.
 pub fn write_failed_thumbnail(
     cache_root: &Path,
     uri: &ScribaUri,
