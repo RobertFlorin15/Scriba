@@ -22,10 +22,11 @@ use gpui::{
 use scriba_core::{
     ArchiveFormat, AuthPromptKind, AuthRequest, AuthResponse, Bookmark, ClipboardAction,
     CloudAccountStatus, ConflictRequest, ConflictResolution, DesktopApp, DriveStorageQuota,
-    FileClipboardPayload, FileKind, FileManagerCommand, FileOperation, GitHubRepoSummary,
-    GitRepoSnapshot, OpId, OpProgress, OpState, PortalAppearance, PortalThemePreference, ScribaUri,
-    SortDirection, SortField, SortSpec, ThumbnailSize, UserDirs, VfsEntry, VolumeInfo,
-    compute_search_indices, is_archive_filename,
+    FileChooserKind, FileChooserRequest, FileChooserResponse, FileClipboardPayload, FileKind,
+    FileManagerCommand, FileOperation, GitHubRepoSummary, GitRepoSnapshot, OpId, OpProgress,
+    OpState, PortalAppearance, PortalThemePreference, ScribaUri, SortDirection, SortField,
+    SortSpec, ThumbnailSize, UserDirs, VfsEntry, VolumeInfo, compute_search_indices,
+    is_archive_filename,
 };
 
 use crate::AppServices;
@@ -55,6 +56,9 @@ use crate::state::{
 use crate::theme::{HEADER_BAR_HEIGHT_PX, SIDEBAR_WIDTH_PX, TAB_BAR_HEIGHT_PX, Theme};
 use crate::views::command_palette::{
     CommandPaletteState, PaletteCommandId, render_command_palette,
+};
+use crate::views::file_chooser::{
+    FileChooserState, render_file_chooser_footer, render_file_chooser_header,
 };
 use crate::views::fuzzy_finder::{FuzzyFinderState, rank_entries, render_fuzzy_finder};
 use crate::views::git_panel::{GitPanelState, GitPanelTab, render_git_panel, simple_tooltip};
@@ -224,6 +228,7 @@ pub struct WorkspaceView {
     pub context_menu: Option<ContextMenuState>,
     pub properties_modal: Option<PropertiesModalState>,
     pub properties_gen: u64,
+    pub file_chooser: Option<FileChooserState>,
     pub suppress_next_pane_mouse_down: bool,
     _bookmarks_watch_task: Task<()>,
     _op_progress_task: Task<()>,
@@ -461,6 +466,70 @@ pub struct WindowLaunchOptions {
     pub initial_activation_token: Option<String>,
     pub initial_highlight_uri: Option<ScribaUri>,
     pub initial_properties_uri: Option<ScribaUri>,
+}
+
+/// Opens a standalone GPUI FileChooser Picker Mode window for `org.freedesktop.impl.portal.FileChooser`.
+pub fn open_file_chooser_window(
+    services: AppServices,
+    request: FileChooserRequest,
+    result_tx: async_channel::Sender<FileChooserResponse>,
+    cx: &mut App,
+) {
+    let initial_path = request
+        .current_folder
+        .clone()
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            request
+                .current_file
+                .as_deref()
+                .and_then(|p| p.parent())
+                .filter(|p| p.is_dir())
+                .map(PathBuf::from)
+        });
+    let initial_uri = initial_path
+        .map(|p| ScribaUri::from_local_path(&p))
+        .unwrap_or_else(|| services.interop.user_dirs().home);
+    let title = request.title.clone();
+    let bounds = Bounds::centered(None, size(px(1040.0), px(680.0)), cx);
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            window_decorations: Some(WindowDecorations::Client),
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("io.github.scriba.Scriba".into()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let options = WindowLaunchOptions {
+                initial_view_mode: Some(ViewMode::List),
+                ..Default::default()
+            };
+            let view = cx.new(|cx| {
+                let mut v =
+                    WorkspaceView::new_with_options(services, initial_uri, options, cx);
+                v.split_enabled = false;
+                v.preview_visible = false;
+                v.git_panel_visible = false;
+                v.file_chooser = Some(FileChooserState::new(request, result_tx));
+                v
+            });
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+            view
+        },
+    );
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Err(err) = opened.await {
+            eprintln!("scriba: failed to open file chooser window: {err}");
+        }
+        let _ = cx;
+    })
+    .detach();
 }
 
 /// Opens a new top-level Scriba workspace window sharing the injected backend services.
@@ -775,6 +844,7 @@ impl WorkspaceView {
             context_menu: None,
             properties_modal: None,
             properties_gen: 0,
+            file_chooser: None,
             suppress_next_pane_mouse_down: false,
             _bookmarks_watch_task: bookmarks_watch_task,
             _op_progress_task: op_progress_task,
@@ -877,6 +947,211 @@ impl WorkspaceView {
                 pane.pending_highlight_uri = Some(hl);
             }
             self.navigate_pane(pane_id, uri, false, cx);
+        }
+    }
+
+    pub fn cancel_file_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(fc) = &mut self.file_chooser {
+            fc.finish(FileChooserResponse::cancelled());
+        }
+        window.remove_window();
+        cx.notify();
+    }
+
+    pub fn set_file_chooser_filter(
+        &mut self,
+        filter_ix: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(fc) = &mut self.file_chooser {
+            fc.active_filter_ix = filter_ix;
+            fc.filter_menu_open = false;
+        }
+        let pane_id = self.active_pane;
+        self.schedule_sort(pane_id, None, cx);
+    }
+
+    pub fn on_file_chooser_entry_activate(
+        &mut self,
+        entry_uri: ScribaUri,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fc) = &mut self.file_chooser else {
+            return;
+        };
+        if fc.request.kind == FileChooserKind::SaveFile
+            && let Some(name) = entry_uri.file_name()
+        {
+            fc.filename_buf = name;
+            fc.confirm_overwrite = None;
+            fc.error_message = None;
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_file_chooser_overwrite(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .file_chooser
+            .as_mut()
+            .and_then(|fc| fc.confirm_overwrite.take());
+        if let Some(path) = target
+            && let Some(fc) = &mut self.file_chooser
+        {
+            let uri = ScribaUri::from_local_path(&path).as_str().to_string();
+            let resp = fc.build_response(vec![uri]);
+            fc.finish(resp);
+            window.remove_window();
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_file_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, directory, multiple)) = self
+            .file_chooser
+            .as_ref()
+            .map(|fc| (fc.request.kind, fc.request.directory, fc.request.multiple))
+        else {
+            return;
+        };
+        let cur_uri = self.active_pane_state().tab().uri.clone();
+        let cur_local = cur_uri
+            .to_local_path()
+            .or_else(|| self.services.interop.resolve_fuse_path(&cur_uri));
+
+        match kind {
+            FileChooserKind::OpenFile if directory => {
+                let mut uris = Vec::new();
+                for entry in self.active_selected_entries() {
+                    if entry.is_dir_like()
+                        && let Some(p) = entry
+                            .uri
+                            .to_local_path()
+                            .or_else(|| self.services.interop.resolve_fuse_path(&entry.uri))
+                    {
+                        uris.push(ScribaUri::from_local_path(&p).as_str().to_string());
+                        if !multiple {
+                            break;
+                        }
+                    }
+                }
+                if uris.is_empty()
+                    && let Some(dir_path) = cur_local
+                {
+                    uris.push(ScribaUri::from_local_path(&dir_path).as_str().to_string());
+                }
+                if uris.is_empty() {
+                    if let Some(fc) = &mut self.file_chooser {
+                        fc.error_message = Some("Choose a local or mounted folder".into());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(fc) = &mut self.file_chooser {
+                    let resp = fc.build_response(uris);
+                    fc.finish(resp);
+                }
+                window.remove_window();
+            }
+            FileChooserKind::OpenFile => {
+                let selected = self.active_selected_entries();
+                if selected.len() == 1 && selected[0].is_dir_like() {
+                    let dir_uri = selected[0].uri.clone();
+                    let pane_id = self.active_pane;
+                    self.navigate_pane(pane_id, dir_uri, true, cx);
+                    return;
+                }
+                let mut uris = Vec::new();
+                for entry in selected {
+                    if !entry.is_dir_like()
+                        && let Some(p) = entry
+                            .uri
+                            .to_local_path()
+                            .or_else(|| self.services.interop.resolve_fuse_path(&entry.uri))
+                    {
+                        uris.push(ScribaUri::from_local_path(&p).as_str().to_string());
+                        if !multiple {
+                            break;
+                        }
+                    }
+                }
+                if uris.is_empty() {
+                    if let Some(fc) = &mut self.file_chooser {
+                        fc.error_message = Some("Select one or more local files".into());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(fc) = &mut self.file_chooser {
+                    let resp = fc.build_response(uris);
+                    fc.finish(resp);
+                }
+                window.remove_window();
+            }
+            FileChooserKind::SaveFile => {
+                let Some(dir_path) = cur_local else {
+                    if let Some(fc) = &mut self.file_chooser {
+                        fc.error_message = Some("Save into a local or mounted folder".into());
+                    }
+                    cx.notify();
+                    return;
+                };
+                let target = match self
+                    .file_chooser
+                    .as_ref()
+                    .expect("checked above")
+                    .resolve_save_target(&dir_path)
+                {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        if let Some(fc) = &mut self.file_chooser {
+                            fc.error_message = Some(msg);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                if target.exists() {
+                    if let Some(fc) = &mut self.file_chooser {
+                        fc.error_message = None;
+                        fc.confirm_overwrite = Some(target);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(fc) = &mut self.file_chooser {
+                    let uri = ScribaUri::from_local_path(&target).as_str().to_string();
+                    let resp = fc.build_response(vec![uri]);
+                    fc.finish(resp);
+                }
+                window.remove_window();
+            }
+            FileChooserKind::SaveFiles => {
+                let Some(dir_path) = cur_local else {
+                    if let Some(fc) = &mut self.file_chooser {
+                        fc.error_message = Some("Choose a local or mounted folder".into());
+                    }
+                    cx.notify();
+                    return;
+                };
+                let targets = self
+                    .file_chooser
+                    .as_ref()
+                    .expect("checked above")
+                    .resolve_save_files_targets(&dir_path);
+                let uris: Vec<String> = targets
+                    .iter()
+                    .map(|p| ScribaUri::from_local_path(p).as_str().to_string())
+                    .collect();
+                if let Some(fc) = &mut self.file_chooser {
+                    let resp = fc.build_response(uris);
+                    fc.finish(resp);
+                }
+                window.remove_window();
+            }
         }
     }
 
@@ -3178,7 +3453,10 @@ impl WorkspaceView {
         scroll_to_top_on_filter: bool,
         cx: &mut Context<Self>,
     ) {
-        let (sort_gen, entries, search_entries, root_uri, sort, filter) = {
+        let (sort_gen, entries, search_entries, root_uri, sort, filter, picker_filter) = {
+            let picker_filter = self.file_chooser.as_ref().map(|fc| {
+                (fc.request.directory, fc.active_filter().cloned())
+            });
             let pane = self.pane_state_mut(pane_id);
             let sort_gen = pane.next_sort_gen();
             let tab = pane.tab();
@@ -3190,6 +3468,7 @@ impl WorkspaceView {
                 tab.uri.clone(),
                 model.sort,
                 model.filter.clone(),
+                picker_filter,
             )
         };
 
@@ -3197,7 +3476,29 @@ impl WorkspaceView {
         let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let indices = bg
                 .spawn(async move {
-                    compute_search_indices(&entries, &search_entries, &root_uri, &sort, &filter)
+                    let mut idx =
+                        compute_search_indices(&entries, &search_entries, &root_uri, &sort, &filter);
+                    if let Some((dirs_only, active_filter)) = picker_filter {
+                        let base_len = entries.len();
+                        idx.retain(|&raw_ix| {
+                            let entry = if raw_ix < base_len {
+                                entries.get(raw_ix)
+                            } else {
+                                search_entries.get(raw_ix - base_len)
+                            };
+                            let Some(e) = entry else { return false };
+                            if e.is_dir_like() {
+                                return true;
+                            }
+                            if dirs_only {
+                                return false;
+                            }
+                            active_filter
+                                .as_ref()
+                                .is_none_or(|f| f.matches_entry(&e.name, e.mime_type.as_deref()))
+                        });
+                    }
+                    idx
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -5049,6 +5350,87 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
+        if self
+            .file_chooser
+            .as_ref()
+            .is_some_and(|fc| fc.editing_filename && fc.request.kind == FileChooserKind::SaveFile)
+            && !self.input_mode.is_active()
+            && self.fuzzy_finder.is_none()
+            && self.command_palette.is_none()
+        {
+            let key = ev.keystroke.key.as_str();
+            let mods = ev.keystroke.modifiers;
+            match key {
+                "escape" => {
+                    if let Some(fc) = &mut self.file_chooser {
+                        if fc.confirm_overwrite.is_some() {
+                            fc.confirm_overwrite = None;
+                            cx.notify();
+                        } else {
+                            fc.editing_filename = false;
+                            cx.notify();
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    self.confirm_file_chooser(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    if let Some(fc) = &mut self.file_chooser {
+                        fc.filename_buf.pop();
+                        fc.confirm_overwrite = None;
+                        fc.error_message = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "u" if mods.control => {
+                    if let Some(fc) = &mut self.file_chooser {
+                        fc.filename_buf.clear();
+                        fc.confirm_overwrite = None;
+                        fc.error_message = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" if mods.control => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                        && let Some(fc) = &mut self.file_chooser
+                    {
+                        let clean = text.replace(['\r', '\n', '/'], "");
+                        fc.filename_buf.push_str(&clean);
+                        fc.confirm_overwrite = None;
+                        fc.error_message = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch) = &ev.keystroke.key_char
+                        && !ch.is_empty()
+                        && !ch.chars().all(|c| c.is_control())
+                        && let Some(fc) = &mut self.file_chooser
+                    {
+                        if ch != "/" {
+                            fc.filename_buf.push_str(ch);
+                            fc.confirm_overwrite = None;
+                            fc.error_message = None;
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if self.fuzzy_finder.is_some() {
             let key = ev.keystroke.key.as_str();
             let mods = ev.keystroke.modifiers;
@@ -5643,8 +6025,12 @@ impl WorkspaceView {
         self.move_selection(PAGE_STEP as isize, false, cx);
     }
 
-    fn on_open_selected(&mut self, _: &OpenSelected, _: &mut Window, cx: &mut Context<Self>) {
-        self.open_selected(cx);
+    fn on_open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_chooser.is_some() {
+            self.confirm_file_chooser(window, cx);
+        } else {
+            self.open_selected(cx);
+        }
     }
 
     fn on_open_with_modal(&mut self, _: &OpenWithModal, _: &mut Window, cx: &mut Context<Self>) {
@@ -5986,7 +6372,7 @@ impl WorkspaceView {
         self.toggle_live_search(false, window, cx);
     }
 
-    fn on_cancel_mode(&mut self, _: &CancelMode, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_cancel_mode(&mut self, _: &CancelMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.context_menu.take().is_some() {
             cx.notify();
             return;
@@ -6053,6 +6439,26 @@ impl WorkspaceView {
         } else if self.input_mode.is_active() {
             self.input_mode = InputMode::None;
             cx.notify();
+        } else if self
+            .file_chooser
+            .as_ref()
+            .is_some_and(|fc| fc.filter_menu_open)
+        {
+            if let Some(fc) = &mut self.file_chooser {
+                fc.filter_menu_open = false;
+            }
+            cx.notify();
+        } else if self
+            .file_chooser
+            .as_ref()
+            .is_some_and(|fc| fc.confirm_overwrite.is_some())
+        {
+            if let Some(fc) = &mut self.file_chooser {
+                fc.confirm_overwrite = None;
+            }
+            cx.notify();
+        } else if self.file_chooser.is_some() {
+            self.cancel_file_chooser(window, cx);
         } else if !self.active_pane_state().tab().model.filter.query.is_empty() {
             self.update_filter_query(self.active_pane, String::new(), cx);
         } else {
@@ -8363,6 +8769,10 @@ impl Render for WorkspaceView {
             && (self.git_panel.branch_picker_open || self.git_panel.editing_commit);
         let inner_context = if self.input_mode.is_active()
             || git_input_active
+            || self
+                .file_chooser
+                .as_ref()
+                .is_some_and(|fc| fc.editing_filename)
             || self.github_login_modal.is_some()
             || self.github_clone_modal.is_some()
             || self.gdrive_login_modal.is_some()
@@ -8462,7 +8872,11 @@ impl Render for WorkspaceView {
                         ])
                     })
             })
-            .child(self.render_header_bar(window, cx))
+            .child(if self.file_chooser.is_some() {
+                render_file_chooser_header(self, window, cx)
+            } else {
+                self.render_header_bar(window, cx)
+            })
             .child(
                 div()
                     .id("scriba-pane-host")
@@ -8501,6 +8915,9 @@ impl Render for WorkspaceView {
                     .child(content),
             )
             .when_some(ops_drawer, |el, drawer| el.child(drawer))
+            .when_some(render_file_chooser_footer(self, window, cx), |el, bar| {
+                el.child(bar)
+            })
             .child(render_status_bar(self))
             .when_some(conflict_modal, |el, m| el.child(m))
             .when_some(open_with_modal, |el, m| el.child(m))

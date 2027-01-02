@@ -1,18 +1,20 @@
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{App, QuitMode};
 use gpui_platform::application;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use scriba_core::{DesktopInterop, ScribaUri};
+use scriba_core::{FileChooserRequest, FileChooserResponse, ScribaUri};
 use scriba_integrations::{GitHubProvider, GoogleDriveProvider, LocalGitProvider};
 use scriba_linux_interop::{
     LinuxDesktopInterop, LinuxVolumeManager, TrashVfsProvider, activate_wayland_surface_with_token,
-    start_file_manager1_service, try_forward_to_running_instance, watch_portal_appearance,
+    run_file_chooser_portal_daemon, start_file_manager1_service, try_forward_to_running_instance,
+    watch_portal_appearance,
 };
 use scriba_ui::{
     AppServices, ThemeBroadcaster, WindowActivateHook, WindowLaunchOptions, keymap,
-    open_workspace_window, start_file_manager_dispatcher,
+    open_file_chooser_window, open_workspace_window, start_file_manager_dispatcher,
 };
 use scriba_vfs::{CompositeVfsRouter, GvfsProvider, LocalFsProvider, OpQueueEngine};
 
@@ -20,6 +22,8 @@ use scriba_vfs::{CompositeVfsRouter, GvfsProvider, LocalFsProvider, OpQueueEngin
 enum CliAction {
     Help,
     Version,
+    PortalFileChooser,
+    FileChooserDialog,
     Open {
         paths: Vec<String>,
         new_window: bool,
@@ -40,6 +44,8 @@ fn parse_cli_args(args: impl IntoIterator<Item = String>) -> CliAction {
         match arg.as_str() {
             "-h" | "--help" => return CliAction::Help,
             "-V" | "--version" => return CliAction::Version,
+            "--portal-filechooser" => return CliAction::PortalFileChooser,
+            "--file-chooser-dialog" => return CliAction::FileChooserDialog,
             "-n" | "--new-window" => new_window = true,
             "--standalone" => standalone = true,
             "--" => after_double_dash = true,
@@ -61,21 +67,126 @@ fn resolve_arg_to_uri(raw: String) -> Option<ScribaUri> {
     })
 }
 
+fn build_services(with_fm1: bool) -> AppServices {
+    let interop = Arc::new(LinuxDesktopInterop::new());
+    let volumes = Arc::new(LinuxVolumeManager::new());
+    let gvfs = Arc::new(GvfsProvider::new());
+    let auth_requests = gvfs.subscribe_auth_requests();
+    let file_manager_commands = if with_fm1 {
+        start_file_manager1_service()
+    } else {
+        let (_tx, rx) = async_channel::bounded(1);
+        rx
+    };
+    let theme_events = ThemeBroadcaster::new(watch_portal_appearance());
+
+    let mut router = CompositeVfsRouter::new(Arc::new(LocalFsProvider::new()));
+    let github = Arc::new(GitHubProvider::new());
+    let gdrive = Arc::new(GoogleDriveProvider::new());
+    router.register_provider(Arc::new(TrashVfsProvider::new()));
+    router.register_provider(github.clone());
+    router.register_provider(gdrive.clone());
+    router.register_provider(gvfs);
+    let vfs = Arc::new(router);
+    let ops = Arc::new(OpQueueEngine::with_vfs(interop.clone(), vfs.clone()));
+    let git = Arc::new(LocalGitProvider::new());
+
+    let ui_font = resolve_system_font("sans-serif", "Noto Sans");
+    let mono_font = resolve_system_font("monospace", "DejaVu Sans Mono");
+
+    let activate_window_hook: WindowActivateHook = Arc::new(|window, token| {
+        let (Ok(dh), Ok(wh)) = (
+            HasDisplayHandle::display_handle(window),
+            HasWindowHandle::window_handle(window),
+        ) else {
+            return;
+        };
+        if let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) =
+            (dh.as_raw(), wh.as_raw())
+        {
+            let _ = unsafe {
+                activate_wayland_surface_with_token(d.display.as_ptr(), w.surface.as_ptr(), token)
+            };
+        }
+    });
+
+    AppServices {
+        vfs,
+        interop,
+        volumes,
+        ops,
+        git,
+        github,
+        gdrive,
+        auth_requests,
+        file_manager_commands,
+        theme_events,
+        activate_window_hook: Some(activate_window_hook),
+        ui_font,
+        mono_font,
+    }
+}
+
+fn run_file_chooser_dialog() {
+    let mut raw = Vec::new();
+    if std::io::stdin().read_to_end(&mut raw).is_err() {
+        let _ = serde_json::to_writer(std::io::stdout(), &FileChooserResponse::cancelled());
+        return;
+    }
+    let Ok(request) = serde_json::from_slice::<FileChooserRequest>(&raw) else {
+        let _ = serde_json::to_writer(std::io::stdout(), &FileChooserResponse::cancelled());
+        return;
+    };
+
+    let (tx, rx) = async_channel::bounded::<FileChooserResponse>(1);
+    let services = build_services(false);
+    application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            keymap::register_keybindings(cx);
+            open_file_chooser_window(services, request, tx, cx);
+        });
+
+    let response = rx
+        .try_recv()
+        .unwrap_or_else(|_| FileChooserResponse::cancelled());
+    let _ = serde_json::to_writer(std::io::stdout(), &response);
+}
+
 fn main() {
     let (raw_args, new_window, standalone) = match parse_cli_args(std::env::args().skip(1)) {
         CliAction::Help => {
             println!(
                 "scriba {} — GPU-accelerated Linux file manager\n\n\
                  USAGE:\n  scriba [OPTIONS] [PATH|URI]...\n\n\
-                 OPTIONS:\n  -n, --new-window   Open in a new window (reuses running instance)\n  \
-                 --standalone       Start an independent process\n  \
-                 -h, --help         Show this help message\n  -V, --version      Show version",
+                 OPTIONS:\n  -n, --new-window        Open in a new window (reuses running instance)\n  \
+                 --standalone            Start an independent process\n  \
+                 --portal-filechooser    Run headless XDG FileChooser portal backend\n  \
+                 --file-chooser-dialog   Run standalone FileChooser picker dialog (JSON stdio)\n  \
+                 -h, --help              Show this help message\n  -V, --version           Show version",
                 env!("CARGO_PKG_VERSION")
             );
             return;
         }
         CliAction::Version => {
             println!("scriba {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        CliAction::PortalFileChooser => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,scriba=info")),
+                )
+                .init();
+            if let Err(err) = run_file_chooser_portal_daemon() {
+                eprintln!("scriba portal daemon error: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        CliAction::FileChooserDialog => {
+            run_file_chooser_dialog();
             return;
         }
         CliAction::Open {
@@ -111,26 +222,9 @@ fn main() {
         )
         .init();
 
-    let interop = Arc::new(LinuxDesktopInterop::new());
-    let volumes = Arc::new(LinuxVolumeManager::new());
-    let gvfs = Arc::new(GvfsProvider::new());
-    let auth_requests = gvfs.subscribe_auth_requests();
-    let file_manager_commands = start_file_manager1_service();
-    let theme_events = ThemeBroadcaster::new(watch_portal_appearance());
-
-    let mut router = CompositeVfsRouter::new(Arc::new(LocalFsProvider::new()));
-    let github = Arc::new(GitHubProvider::new());
-    let gdrive = Arc::new(GoogleDriveProvider::new());
-    router.register_provider(Arc::new(TrashVfsProvider::new()));
-    router.register_provider(github.clone());
-    router.register_provider(gdrive.clone());
-    router.register_provider(gvfs);
-    let vfs = Arc::new(router);
-    let ops = Arc::new(OpQueueEngine::with_vfs(interop.clone(), vfs.clone()));
-    let git = Arc::new(LocalGitProvider::new());
-
+    let services = build_services(true);
     let initial_uri = if resolved_uris.is_empty() {
-        interop.user_dirs().home
+        services.interop.user_dirs().home
     } else {
         resolved_uris.remove(0)
     };
@@ -138,45 +232,6 @@ fn main() {
         extra_tabs: resolved_uris,
         initial_activation_token: (!startup_id.is_empty()).then_some(startup_id),
         ..Default::default()
-    };
-
-    let ui_font = resolve_system_font("sans-serif", "Noto Sans");
-    let mono_font = resolve_system_font("monospace", "DejaVu Sans Mono");
-
-    let activate_window_hook: WindowActivateHook = Arc::new(|window, token| {
-            let (Ok(dh), Ok(wh)) = (
-                HasDisplayHandle::display_handle(window),
-                HasWindowHandle::window_handle(window),
-            ) else {
-                return;
-            };
-            if let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) =
-                (dh.as_raw(), wh.as_raw())
-            {
-                let _ = unsafe {
-                    activate_wayland_surface_with_token(
-                        d.display.as_ptr(),
-                        w.surface.as_ptr(),
-                        token,
-                    )
-                };
-            }
-        });
-
-    let services = AppServices {
-        vfs,
-        interop,
-        volumes,
-        ops,
-        git,
-        github,
-        gdrive,
-        auth_requests,
-        file_manager_commands,
-        theme_events,
-        activate_window_hook: Some(activate_window_hook),
-        ui_font,
-        mono_font,
     };
 
     application()
@@ -209,6 +264,14 @@ mod tests {
     fn parses_cli_flags_double_dash_and_multiple_uris() {
         assert_eq!(parse_cli_args(["-h".into()]), CliAction::Help);
         assert_eq!(parse_cli_args(["--version".into()]), CliAction::Version);
+        assert_eq!(
+            parse_cli_args(["--portal-filechooser".into()]),
+            CliAction::PortalFileChooser
+        );
+        assert_eq!(
+            parse_cli_args(["--file-chooser-dialog".into()]),
+            CliAction::FileChooserDialog
+        );
         assert_eq!(
             parse_cli_args(["/tmp".into(), "file:///home".into()]),
             CliAction::Open {

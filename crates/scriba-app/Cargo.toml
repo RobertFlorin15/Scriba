@@ -16,6 +16,7 @@ wayland = ["gpui_platform/wayland", "scriba-linux-interop/wayland"]
 x11 = ["gpui_platform/x11", "scriba-linux-interop/x11"]
 
 [dependencies]
+async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 raw-window-handle = "0.6"
@@ -24,6 +25,7 @@ scriba-integrations.workspace = true
 scriba-linux-interop.workspace = true
 scriba-ui.workspace = true
 scriba-vfs.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

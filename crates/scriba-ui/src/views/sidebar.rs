@@ -27,11 +27,12 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
 
     // ---- Group 1: Core Places ----
     let mut group_core = div().flex().flex_col().gap_0p5();
+    let is_picker = view.file_chooser.is_some();
     let core_entries: Vec<(&'static str, ScribaUri, &'static [u8], bool)> = [
         ("Home", Some(view.user_dirs.home.clone()), ICON_HOME_SVG, false),
-        ("Recent", ScribaUri::parse("recent:///").ok(), ICON_RECENT_SVG, true),
-        ("Network", ScribaUri::parse("network:///").ok(), ICON_NETWORK_SVG, true),
-        ("Trash", ScribaUri::parse("trash:///").ok(), ICON_TRASH_SVG, true),
+        ("Recent", (!is_picker).then(|| ScribaUri::parse("recent:///").ok()).flatten(), ICON_RECENT_SVG, true),
+        ("Network", (!is_picker).then(|| ScribaUri::parse("network:///").ok()).flatten(), ICON_NETWORK_SVG, true),
+        ("Trash", (!is_picker).then(|| ScribaUri::parse("trash:///").ok()).flatten(), ICON_TRASH_SVG, true),
     ]
     .into_iter()
     .filter_map(|(label, uri, icon, scheme_match)| Some((label, uri?, icon, scheme_match)))
@@ -60,6 +61,9 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
     let mut folder_items: Vec<(String, ScribaUri)> = Vec::new();
     if !view.bookmarks.is_empty() {
         for bm in &view.bookmarks {
+            if is_picker && !bm.uri.is_local_file() {
+                continue;
+            }
             if seen.insert(bm.uri.clone()) {
                 folder_items.push((bm.label.clone(), bm.uri.clone()));
             }
@@ -339,8 +343,9 @@ pub fn render_sidebar(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -> 
             el.child(sidebar_divider(t.border))
                 .child(group_folders)
         })
-        .child(sidebar_divider(t.border))
-        .child(group_cloud)
+        .when(!is_picker, |el| {
+            el.child(sidebar_divider(t.border)).child(group_cloud)
+        })
         .when(has_volumes, |el| {
             el.child(sidebar_divider(t.border))
                 .child(group_volumes)

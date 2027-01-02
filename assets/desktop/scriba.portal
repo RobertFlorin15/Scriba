@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.scriba
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+UseIn=gnome;ubuntu;

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Bookmark, BoxFuture, InteropError, ScribaUri, UserDirs};
 
 /// Clipboard transfer semantics matching `x-special/gnome-copied-files`.
@@ -166,5 +168,220 @@ pub trait DesktopInterop: Send + Sync {
     /// Opens a terminal emulator rooted at `dir_uri` (or its parent directory if `dir_uri` is a file).
     fn open_in_terminal(&self, _dir_uri: &ScribaUri) -> BoxFuture<'_, Result<(), InteropError>> {
         Box::pin(async { Err(InteropError::Other("open_in_terminal not supported".into())) })
+    }
+}
+
+/// Operation kind requested via `org.freedesktop.impl.portal.FileChooser`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileChooserKind {
+    OpenFile,
+    SaveFile,
+    SaveFiles,
+}
+
+/// Single filter rule inside a Freedesktop FileChooser filter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileFilterRule {
+    Glob(String),
+    Mime(String),
+}
+
+/// Named file filter sent by `org.freedesktop.impl.portal.FileChooser`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChooserFilter {
+    pub name: String,
+    pub rules: Vec<FileFilterRule>,
+}
+
+impl FileChooserFilter {
+    /// Returns `true` when `rules` is empty or any rule matches the entry's filename/MIME type.
+    pub fn matches_entry(&self, name: &str, mime: Option<&str>) -> bool {
+        if self.rules.is_empty() {
+            return true;
+        }
+        self.rules.iter().any(|rule| match rule {
+            FileFilterRule::Glob(pat) => glob_matches(pat, name),
+            FileFilterRule::Mime(pat) => mime.is_some_and(|m| mime_matches(pat, m)),
+        })
+    }
+}
+
+fn mime_matches(pattern: &str, candidate: &str) -> bool {
+    let pat = pattern.trim().to_ascii_lowercase();
+    let cand = candidate.trim().to_ascii_lowercase();
+    if pat == "*/*" || pat == cand {
+        return true;
+    }
+    if let Some(prefix) = pat.strip_suffix("/*") {
+        return cand
+            .split_once('/')
+            .is_some_and(|(kind, _)| kind == prefix);
+    }
+    false
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice(pat: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && pat[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(&pat[pi..], text[ti]) {
+                if matched {
+                    pi += next_pi;
+                    ti += 1;
+                } else if let Some(sp) = star_pi {
+                    pi = sp + 1;
+                    star_ti += 1;
+                    ti = star_ti;
+                } else {
+                    return false;
+                }
+            } else if pat[pi] == text[ti] {
+                pi += 1;
+                ti += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        } else if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
+    let mut i = 1usize;
+    if i >= pat.len() {
+        return None;
+    }
+    let negated = pat[i] == '!' || pat[i] == '^';
+    if negated {
+        i += 1;
+    }
+    let start = i;
+    let mut matched = false;
+    while i < pat.len() {
+        if pat[i] == ']' && i > start {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            if ch >= pat[i] && ch <= pat[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if ch == pat[i] {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Optional extra combobox or boolean checkbox shown in the FileChooser footer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChooserChoice {
+    pub id: String,
+    pub label: String,
+    /// Empty list indicates a boolean toggle (`"true"` / `"false"`).
+    pub options: Vec<(String, String)>,
+    pub initial: String,
+}
+
+/// IPC payload sent from the headless FileChooser portal daemon to the GPUI picker dialog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChooserRequest {
+    pub kind: FileChooserKind,
+    pub title: String,
+    pub accept_label: Option<String>,
+    pub multiple: bool,
+    pub directory: bool,
+    pub current_folder: Option<PathBuf>,
+    pub current_name: Option<String>,
+    pub current_file: Option<PathBuf>,
+    pub save_files: Vec<String>,
+    pub filters: Vec<FileChooserFilter>,
+    pub current_filter: Option<FileChooserFilter>,
+    pub choices: Vec<FileChooserChoice>,
+}
+
+/// IPC payload returned from the GPUI picker dialog to the headless FileChooser portal daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChooserResponse {
+    pub cancelled: bool,
+    pub uris: Vec<String>,
+    pub choices: Vec<(String, String)>,
+    pub current_filter: Option<FileChooserFilter>,
+}
+
+impl FileChooserResponse {
+    pub fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            uris: Vec::new(),
+            choices: Vec::new(),
+            current_filter: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_chooser_filter_matches_globs_classes_and_mimes() {
+        let images = FileChooserFilter {
+            name: "Images".into(),
+            rules: vec![
+                FileFilterRule::Glob("*.[iI][cC][oO]".into()),
+                FileFilterRule::Glob("photo?.jpg".into()),
+                FileFilterRule::Mime("image/png".into()),
+                FileFilterRule::Mime("image/*".into()),
+            ],
+        };
+        assert!(images.matches_entry("favicon.ICO", None));
+        assert!(images.matches_entry("app.ico", None));
+        assert!(images.matches_entry("photo1.jpg", None));
+        assert!(!images.matches_entry("photo10.jpg", None));
+        assert!(images.matches_entry("unnamed", Some("image/webp")));
+        assert!(!images.matches_entry("notes.txt", Some("text/plain")));
+
+        let empty = FileChooserFilter {
+            name: "All".into(),
+            rules: Vec::new(),
+        };
+        assert!(empty.matches_entry("anything.bin", None));
     }
 }

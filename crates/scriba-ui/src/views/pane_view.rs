@@ -697,6 +697,7 @@ fn render_list(
                 let size_str = format_size(entry.size, is_dir);
                 let mod_str = format_modified(entry.modified);
                 let mode_str = format_unix_mode(entry.unix_mode);
+                let is_picker = this.file_chooser.is_some();
                 let entry_uri = entry.uri.clone();
                 let drop_dir_uri = entry.uri.clone();
                 let drop_dir_uri_ext = entry.uri.clone();
@@ -732,6 +733,9 @@ fn render_list(
                             })
                         })
                         .external_drag_payload::<DraggedEntries>(move |drag, _w, _cx| {
+                            if is_picker {
+                                return None;
+                            }
                             let paths: Vec<(std::path::PathBuf, bool)> = drag
                                 .entries
                                 .iter()
@@ -786,10 +790,16 @@ fn render_list(
                                 if ev.click_count >= 2 {
                                     if is_dir {
                                         this.navigate_pane(pane_id, entry_uri.clone(), true, cx);
+                                    } else if this.file_chooser.is_some() {
+                                        this.on_file_chooser_entry_activate(entry_uri.clone(), cx);
+                                        this.confirm_file_chooser(window, cx);
                                     } else {
                                         this.open_selected(cx);
                                     }
                                 } else {
+                                    if !is_dir && this.file_chooser.is_some() {
+                                        this.on_file_chooser_entry_activate(entry_uri.clone(), cx);
+                                    }
                                     this.refresh_preview(cx);
                                     cx.notify();
                                 }
@@ -963,6 +973,7 @@ fn render_grid(
                         zoom.icon_px,
                         t,
                     );
+                    let is_picker = this.file_chooser.is_some();
                     let entry_uri = entry.uri.clone();
                     let drop_dir_uri = entry.uri.clone();
                     let drop_dir_uri_ext = entry.uri.clone();
@@ -1008,6 +1019,9 @@ fn render_grid(
                                 })
                             })
                             .external_drag_payload::<DraggedEntries>(move |drag, _w, _cx| {
+                                if is_picker {
+                                    return None;
+                                }
                                 let paths: Vec<(std::path::PathBuf, bool)> = drag
                                     .entries
                                     .iter()
@@ -1071,10 +1085,16 @@ fn render_grid(
                                     if ev.click_count >= 2 {
                                         if is_dir {
                                             this.navigate_pane(pane_id, entry_uri.clone(), true, cx);
+                                        } else if this.file_chooser.is_some() {
+                                            this.on_file_chooser_entry_activate(entry_uri.clone(), cx);
+                                            this.confirm_file_chooser(window, cx);
                                         } else {
                                             this.open_selected(cx);
                                         }
                                     } else {
+                                        if !is_dir && this.file_chooser.is_some() {
+                                            this.on_file_chooser_entry_activate(entry_uri.clone(), cx);
+                                        }
                                         this.refresh_preview(cx);
                                         cx.notify();
                                     }

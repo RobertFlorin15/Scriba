@@ -24,6 +24,8 @@ percent-encoding.workspace = true
 png.workspace = true
 rustix.workspace = true
 scriba-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 smol.workspace = true
 tracing.workspace = true
 wayland-backend = { version = "0.3", features = ["client_system"], optional = true }

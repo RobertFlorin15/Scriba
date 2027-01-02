@@ -25,8 +25,10 @@ pub use git::{
     GitFileState, GitProvider, GitRepoSnapshot,
 };
 pub use interop::{
-    ClipboardAction, DesktopApp, DesktopInterop, FileClipboardPayload, FileManagerCommand,
-    PortalAppearance, PortalThemePreference, RgbColor, ThumbnailSize,
+    ClipboardAction, DesktopApp, DesktopInterop, FileChooserChoice, FileChooserFilter,
+    FileChooserKind, FileChooserRequest, FileChooserResponse, FileClipboardPayload,
+    FileFilterRule, FileManagerCommand, PortalAppearance, PortalThemePreference, RgbColor,
+    ThumbnailSize,
 };
 pub use node::{FileKind, VfsEntry, VfsNode};
 pub use ops::{

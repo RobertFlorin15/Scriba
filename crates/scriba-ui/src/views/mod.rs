@@ -1,4 +1,5 @@
 pub mod command_palette;
+pub mod file_chooser;
 pub mod fuzzy_finder;
 pub mod git_panel;
 pub mod graph_view;

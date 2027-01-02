@@ -18,7 +18,7 @@ use scriba_core::{
 
 pub use clipboard::LinuxClipboard;
 pub use dbus_service::{start_file_manager1_service, try_forward_to_running_instance};
-pub use portal::watch_portal_appearance;
+pub use portal::{run_file_chooser_portal_daemon, watch_portal_appearance};
 pub use thumbnails::ThumbnailService;
 pub use volumes::LinuxVolumeManager;
 pub use wayland_activation::activate_wayland_surface_with_token;

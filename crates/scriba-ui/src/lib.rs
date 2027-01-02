@@ -16,7 +16,8 @@ use scriba_core::{
 
 pub use config::{ScribaConfig, ThemeMode};
 pub use views::workspace_view::{
-    WindowLaunchOptions, WorkspaceView, open_workspace_window, start_file_manager_dispatcher,
+    WindowLaunchOptions, WorkspaceView, open_file_chooser_window, open_workspace_window,
+    start_file_manager_dispatcher,
 };
 
 type ThemeBroadcasterState = (PortalAppearance, Vec<async_channel::Sender<PortalAppearance>>);
